@@ -180,6 +180,15 @@ enum class MessageDeliveryStatus {
     SEEN
 }
 
+enum class ChatMessageType {
+    TEXT,
+    MISSED_VOICE_CALL,
+    MISSED_VIDEO_CALL;
+
+    val isMissedCall: Boolean
+        get() = this == MISSED_VOICE_CALL || this == MISSED_VIDEO_CALL
+}
+
 data class ChatMessage(
     val id: String,
     val senderId: String,
@@ -191,8 +200,12 @@ data class ChatMessage(
     val photoAttachment: PhotoAttachment? = null,
     val deliveryStatus: MessageDeliveryStatus = if (isOutgoing) MessageDeliveryStatus.SENDING else MessageDeliveryStatus.DELIVERED,
     val deliveredAtMillis: Long? = null,
-    val seenAtMillis: Long? = null
-)
+    val seenAtMillis: Long? = null,
+    val messageType: ChatMessageType = ChatMessageType.TEXT
+) {
+    val isMissedCall: Boolean
+        get() = messageType.isMissedCall
+}
 
 data class PeerDpDownloadState(
     val peerId: String,

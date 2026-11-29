@@ -20,6 +20,9 @@ object PhotoTransferConfig {
     const val PREVIEW_MAX_EDGE_PX: Int = 120
     const val PREVIEW_MAX_TARGET_BYTES: Int = 15 * 1024
     const val AP_START_TIMEOUT_MS: Long = 15_000L
+    const val PHOTO_PREVIEW_ACK_RETRY_INTERVAL_MS: Long = 3_500L
+    const val PHOTO_PREVIEW_FINAL_ACK_WAIT_MS: Long = 5_000L
+    const val MAX_PHOTO_PREVIEW_SEND_ATTEMPTS: Int = 3
     const val DOWNLOAD_REQUEST_RETRY_INTERVAL_MS: Long = 4_000L
     const val POST_FINAL_RETRY_WAIT_MS: Long = 7_000L
     const val MAX_DOWNLOAD_REQUEST_ATTEMPTS: Int = 3

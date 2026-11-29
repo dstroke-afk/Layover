@@ -1,6 +1,10 @@
 package com.intj.layover.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.BitmapFactory
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material3.Card
@@ -37,10 +42,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.intj.layover.calling.OnlineIdVisibilityPolicy
+import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.model.NearbyPeer
 import com.intj.layover.model.PeerDpDownloadState
 import com.intj.layover.model.formatPeerNameWithBadge
@@ -270,6 +280,70 @@ fun PeerProfileScreen(
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (resolvedAge != null) colors.lightText else colors.mutedText
+                            )
+                        }
+                    }
+
+                    if (OnlineIdVisibilityPolicy.shouldShowPeerOnlineId(OnlineIdVisibilityPolicy.ScreenSurface.PEER_PROFILE)) {
+                        val localContext = LocalContext.current
+                        val peerOnlineIdText = OnlineIdVisibilityPolicy.formatPeerOnlineId(peer?.onlineKey)
+                        val hasValidOnlineId = peer?.onlineKey?.let { OnlineIdentityRules.isValidOnlineKey(it.trim().lowercase()) } == true
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.darkBackground)
+                                .border(1.dp, colors.incomingBubble, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Online ID",
+                                    fontSize = 12.sp,
+                                    color = colors.mutedText,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                if (hasValidOnlineId) {
+                                    IconButton(
+                                        onClick = {
+                                            val cm = localContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Online ID", peerOnlineIdText))
+                                            Toast.makeText(localContext, "Online ID copied", Toast.LENGTH_SHORT).show()
+                                        },
+                                        modifier = Modifier.size(24.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.ContentCopy,
+                                            contentDescription = "Copy peer online ID",
+                                            tint = colors.cyanPrimary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = "Read-only field",
+                                        tint = colors.mutedText,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = peerOnlineIdText,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = if (hasValidOnlineId) FontFamily.Monospace else FontFamily.Default,
+                                color = if (hasValidOnlineId) colors.cyanPrimary else colors.mutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }

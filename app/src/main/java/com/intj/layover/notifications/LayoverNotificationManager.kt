@@ -317,6 +317,15 @@ object LayoverNotificationManager {
         }
     }
 
+    /**
+     * Dismisses any chat/missed-call notifications associated with [peerId] (or its aliases)
+     * when the user opens that peer's chat, without touching an unrelated active incoming call
+     * notification ([NOTIFICATION_ID_INCOMING_CALL]).
+     */
+    fun cancelMissedCallNotification(context: Context, peerId: String) {
+        cancelMessageNotification(context, peerId)
+    }
+
     fun cancelConnectionRequestNotification(context: Context, peerId: String) {
         if (peerId.isBlank()) return
         val manager = NotificationManagerCompat.from(context)

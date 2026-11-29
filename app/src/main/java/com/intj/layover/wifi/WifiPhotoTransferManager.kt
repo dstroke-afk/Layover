@@ -84,7 +84,10 @@ class WifiPhotoTransferManager(
     ) -> Unit = { _, _, _ -> },
     private val downloadRequestRetryIntervalMs: Long = PhotoTransferConfig.DOWNLOAD_REQUEST_RETRY_INTERVAL_MS,
     private val postFinalRetryWaitMs: Long = PhotoTransferConfig.POST_FINAL_RETRY_WAIT_MS,
-    private val maxDownloadRequestAttempts: Int = PhotoTransferConfig.MAX_DOWNLOAD_REQUEST_ATTEMPTS
+    private val maxDownloadRequestAttempts: Int = PhotoTransferConfig.MAX_DOWNLOAD_REQUEST_ATTEMPTS,
+    private val previewAckRetryIntervalMs: Long = PhotoTransferConfig.PHOTO_PREVIEW_ACK_RETRY_INTERVAL_MS,
+    private val previewFinalAckWaitMs: Long = PhotoTransferConfig.PHOTO_PREVIEW_FINAL_ACK_WAIT_MS,
+    private val maxPreviewSendAttempts: Int = PhotoTransferConfig.MAX_PHOTO_PREVIEW_SEND_ATTEMPTS
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val hotspotController = LocalOnlyHotspotController(context)
@@ -120,12 +123,14 @@ class WifiPhotoTransferManager(
     private val pendingDpMetaByTransferId = ConcurrentHashMap<String, PendingDpDownloadMeta>()
     private val pendingEarlyWifiApReadyByTransferId = ConcurrentHashMap<String, Pair<String, WireFrame.WifiApReady>>()
     private val activeTransferJobs = ConcurrentHashMap<String, Job>()
+    private val activePreviewAckJobs = ConcurrentHashMap<String, Job>()
     private val activeApTimeoutJobs = ConcurrentHashMap<String, Job>()
     private val activeServers = ConcurrentHashMap<String, DirectPhotoSocketServer>()
     private val activeHotspotSessions = ConcurrentHashMap<String, StartedHotspotSession>()
     private val activeClientConnections = ConcurrentHashMap<String, HotspotClientConnection>()
     private val terminalFailureNotified = ConcurrentHashMap.newKeySet<String>()
     private val senderRespondedTransfers = ConcurrentHashMap.newKeySet<String>()
+    private val acknowledgedOutgoingPreviews = ConcurrentHashMap.newKeySet<String>()
 
     private fun isDpTransferId(transferId: String): Boolean = transferId.startsWith("dp_")
 
@@ -239,43 +244,184 @@ class WifiPhotoTransferManager(
                     )
                     onOutgoingPhotoCreated(peerId, pendingMsg)
 
-                    val channelReady = ensureEncryptedChannelReady(peerId)
-                    if (!channelReady) {
-                        LayoverFileLogger.logError(
-                            "Photo send aborted: GATT/E2EE handshake did not complete for peerId=$peerId, transferId=$transferId"
-                        )
-                        onPhotoValidationError(peerId, "Unable to establish encrypted connection — tap photo to retry")
-                        onPhotoStateUpdated(
-                            transferId,
-                            PhotoTransferState.FAILED,
-                            0f,
-                            cachedOriginalFile.absolutePath,
-                            "Send failed"
-                        )
-                        return@launch
-                    }
-
-                    val previewBundle = EncryptedPhotoStreamProtocol.encodePreviewBundle(
-                        fileSizeBytes = payload.bytes.size.toLong(),
-                        mimeType = payload.mimeType,
-                        sha256Hex = sha256Hex,
-                        transferKey = transferKey,
+                    dispatchOutgoingPhotoPreviewWithRetry(
+                        peerId = peerId,
+                        outgoing = session,
                         previewBytes = previewBytes
                     )
-                    val encryptedBundle = encryptBytesForPeer(peerId, previewBundle)
-                    if (encryptedBundle == null) {
-                        LayoverFileLogger.logError(
-                            "Photo send failed: encryptBytesForPeer returned null after E2EE wait for peerId=$peerId, transferId=$transferId"
-                        )
-                        onPhotoValidationError(peerId, "Encrypted session unavailable — tap photo to retry")
+                }
+            }
+        }
+    }
+
+    /**
+     * Marks an outgoing `PHOTO_PREVIEW` as acknowledged by the remote peer (triggered either by
+     * `MESSAGE_DELIVERED`/`MESSAGE_SEEN` for `"photo_<transferId>"` or by an incoming
+     * `PHOTO_DOWNLOAD_REQUEST` for `<transferId>`), cancelling any pending preview retry loop.
+     */
+    fun onPhotoPreviewAcknowledged(transferId: String) {
+        if (transferId.isBlank()) return
+        val firstAck = acknowledgedOutgoingPreviews.add(transferId)
+        activePreviewAckJobs.remove(transferId)?.cancel()
+        val outgoing = outgoingPhotos[transferId] ?: return
+        if (firstAck) {
+            LayoverFileLogger.log(
+                "Outgoing PHOTO_PREVIEW acknowledged by peer: transferId=$transferId, peerId=${outgoing.recipientPeerId}"
+            )
+            onClearPhotoError(outgoing.recipientPeerId)
+            onPhotoStateUpdated(
+                transferId,
+                PhotoTransferState.COMPLETED,
+                1f,
+                outgoing.originalFilePath,
+                null
+            )
+        }
+    }
+
+    /**
+     * Sends an encrypted `PHOTO_PREVIEW` over BLE using [GattRoutePreference.BOTH_IF_AVAILABLE]
+     * and monitors for remote peer acknowledgement (`MESSAGE_DELIVERED` or `PHOTO_DOWNLOAD_REQUEST`).
+     *
+     * If the multi-chunk preview is not acknowledged within [previewAckRetryIntervalMs] (for
+     * example because a GATT Server notification was dropped or sent on a stale link with
+     * `fallback=NONE`), proactively calls [refreshPeerChannelForRetry] to establish/refresh an
+     * ATT-acknowledged GATT Client write channel, re-encrypts with the current E2EE session key,
+     * and retries up to [maxPreviewSendAttempts] times.
+     */
+    private fun dispatchOutgoingPhotoPreviewWithRetry(
+        peerId: String,
+        outgoing: OutgoingPhotoSession,
+        previewBytes: ByteArray
+    ) {
+        val transferId = outgoing.transferId
+        acknowledgedOutgoingPreviews.remove(transferId)
+        activePreviewAckJobs.remove(transferId)?.cancel()
+
+        val previewBundle = EncryptedPhotoStreamProtocol.encodePreviewBundle(
+            fileSizeBytes = outgoing.fileSizeBytes,
+            mimeType = outgoing.mimeType,
+            sha256Hex = outgoing.sha256Hex,
+            transferKey = outgoing.transferKey,
+            previewBytes = previewBytes
+        )
+
+        val job = scope.launch {
+            val thisJob = coroutineContext[Job]
+            try {
+                deliverOutgoingPhotoPreviewWithRetry(
+                    transferId = transferId,
+                    peerId = peerId,
+                    origBytes = outgoing.fileSizeBytes,
+                    previewBytesSize = previewBytes.size,
+                    sha256Prefix = outgoing.sha256Hex.take(12),
+                    previewBundle = previewBundle,
+                    localPeerIdProvider = localPeerIdProvider,
+                    isAcknowledged = { acknowledgedOutgoingPreviews.contains(transferId) },
+                    ensureEncryptedChannelReady = ensureEncryptedChannelReady,
+                    refreshPeerChannelForRetry = refreshPeerChannelForRetry,
+                    encryptBytesForPeer = encryptBytesForPeer,
+                    sendBleFrameWithRoute = sendBleFrameWithRoute,
+                    onStatusUpdate = { state, detail ->
                         onPhotoStateUpdated(
                             transferId,
-                            PhotoTransferState.FAILED,
-                            0f,
-                            cachedOriginalFile.absolutePath,
-                            "Send failed"
+                            state,
+                            if (state == PhotoTransferState.COMPLETED) 1f else 0f,
+                            outgoing.originalFilePath,
+                            detail
                         )
-                        return@launch
+                    },
+                    onError = { message -> onPhotoValidationError(peerId, message) },
+                    onClearError = { onClearPhotoError(peerId) },
+                    maxAttempts = maxPreviewSendAttempts,
+                    retryIntervalMs = previewAckRetryIntervalMs,
+                    finalWaitMs = previewFinalAckWaitMs
+                )
+            } finally {
+                if (thisJob != null) {
+                    activePreviewAckJobs.remove(transferId, thisJob)
+                }
+            }
+        }
+        activePreviewAckJobs[transferId] = job
+    }
+
+    companion object {
+        /**
+         * Pure-coroutine coordinator for reliable outgoing `PHOTO_PREVIEW` delivery:
+         * - Sends with [GattRoutePreference.BOTH_IF_AVAILABLE] so all live GATT routes/clients are reached.
+         * - Waits for remote peer acknowledgement (`MESSAGE_DELIVERED` or `PHOTO_DOWNLOAD_REQUEST`).
+         * - On timeout without ACK, refreshes the GATT channel via [refreshPeerChannelForRetry]
+         *   (upgrading a server-only link to an ATT-acknowledged `CLIENT_WRITE` link when available),
+         *   re-encrypts with the current E2EE session key, and retries up to [maxAttempts] times.
+         * - Transitions cleanly to [PhotoTransferState.FAILED] if all attempts remain unacknowledged.
+         */
+        internal suspend fun deliverOutgoingPhotoPreviewWithRetry(
+            transferId: String,
+            peerId: String,
+            origBytes: Long,
+            previewBytesSize: Int,
+            sha256Prefix: String,
+            previewBundle: ByteArray,
+            localPeerIdProvider: () -> String,
+            isAcknowledged: () -> Boolean,
+            ensureEncryptedChannelReady: suspend (String) -> Boolean,
+            refreshPeerChannelForRetry: suspend (String) -> Boolean,
+            encryptBytesForPeer: (String, ByteArray) -> EncryptedPayload?,
+            sendBleFrameWithRoute: (String, String, GattRoutePreference) -> Boolean,
+            onStatusUpdate: (PhotoTransferState, String?) -> Unit,
+            onError: (String) -> Unit,
+            onClearError: () -> Unit,
+            maxAttempts: Int = PhotoTransferConfig.MAX_PHOTO_PREVIEW_SEND_ATTEMPTS,
+            retryIntervalMs: Long = PhotoTransferConfig.PHOTO_PREVIEW_ACK_RETRY_INTERVAL_MS,
+            finalWaitMs: Long = PhotoTransferConfig.PHOTO_PREVIEW_FINAL_ACK_WAIT_MS,
+            logInfo: (String) -> Unit = { LayoverFileLogger.log(it) },
+            logError: (String, Throwable?) -> Unit = { msg, err -> LayoverFileLogger.logError(msg, err) }
+        ): Boolean {
+            try {
+                val channelReady = ensureEncryptedChannelReady(peerId)
+                if (!channelReady) {
+                    logError(
+                        "Photo send aborted: GATT/E2EE handshake did not complete for peerId=$peerId, transferId=$transferId",
+                        null
+                    )
+                    onError("Unable to establish encrypted connection — tap photo to retry")
+                    onStatusUpdate(PhotoTransferState.FAILED, "Send failed")
+                    return false
+                }
+
+                val totalAttempts = maxAttempts.coerceAtLeast(1)
+                for (attempt in 1..totalAttempts) {
+                    if (!currentCoroutineContext().isActive || isAcknowledged()) {
+                        return isAcknowledged()
+                    }
+
+                    if (attempt >= 2) {
+                        logInfo(
+                            "Outgoing PHOTO_PREVIEW not yet acknowledged for transferId=$transferId after attempt ${attempt - 1}; " +
+                                "refreshing GATT channel (CLIENT_WRITE fallback) before retry $attempt/$totalAttempts."
+                        )
+                        onStatusUpdate(PhotoTransferState.CONNECTING_WIFI, "Retrying photo send...")
+                        refreshPeerChannelForRetry(peerId)
+                        if (!currentCoroutineContext().isActive || isAcknowledged()) {
+                            return isAcknowledged()
+                        }
+                    }
+
+                    val encryptedBundle = encryptBytesForPeer(peerId, previewBundle)
+                    if (encryptedBundle == null) {
+                        logError(
+                            "Photo send failed on attempt $attempt/$totalAttempts: encryptBytesForPeer returned null " +
+                                "for peerId=$peerId, transferId=$transferId",
+                            null
+                        )
+                        if (attempt == totalAttempts) {
+                            onError("Encrypted session unavailable — tap photo to retry")
+                            onStatusUpdate(PhotoTransferState.FAILED, "Send failed")
+                            return false
+                        }
+                        delay(retryIntervalMs)
+                        continue
                     }
 
                     val localId = localPeerIdProvider().ifBlank { "user" }
@@ -284,36 +430,63 @@ class WifiPhotoTransferManager(
                         senderId = localId,
                         encryptedPreviewBundle = encryptedBundle
                     )
-                    val sent = sendBleFrame(peerId, previewFrame)
+                    val sent = sendBleFrameWithRoute(
+                        peerId,
+                        previewFrame,
+                        GattRoutePreference.BOTH_IF_AVAILABLE
+                    )
+                    logInfo(
+                        "Sent encrypted PHOTO_PREVIEW over BLE (attempt $attempt/$totalAttempts, route=BOTH_IF_AVAILABLE): " +
+                            "transferId=$transferId, peerId=$peerId, origBytes=$origBytes, " +
+                            "previewBytes=$previewBytesSize, sha256=$sha256Prefix, sent=$sent"
+                    )
+
                     if (sent) {
-                        LayoverFileLogger.log(
-                            "Sent encrypted PHOTO_PREVIEW over BLE: transferId=$transferId, peerId=$peerId, " +
-                                "origBytes=${session.fileSizeBytes}, previewBytes=${previewBytes.size}, " +
-                                "sha256=${sha256Hex.take(12)}, sent=true"
-                        )
-                        onClearPhotoError(peerId)
-                        onPhotoStateUpdated(
-                            transferId,
-                            PhotoTransferState.COMPLETED,
-                            1f,
-                            cachedOriginalFile.absolutePath,
+                        onClearError()
+                        if (!isAcknowledged()) {
+                            onStatusUpdate(
+                                PhotoTransferState.CONNECTING_WIFI,
+                                if (attempt == 1) "Sending photo..." else "Retrying photo send..."
+                            )
+                        }
+                    } else if (attempt == totalAttempts) {
+                        logError(
+                            "Failed to send encrypted PHOTO_PREVIEW over BLE on final attempt $attempt/$totalAttempts: " +
+                                "transferId=$transferId, peerId=$peerId, sent=false",
                             null
                         )
-                    } else {
-                        LayoverFileLogger.logError(
-                            "Failed to send encrypted PHOTO_PREVIEW over BLE: transferId=$transferId, " +
-                                "peerId=$peerId, origBytes=${session.fileSizeBytes}, previewBytes=${previewBytes.size}, sent=false"
-                        )
-                        onPhotoValidationError(peerId, "Failed to send photo — tap photo to retry")
-                        onPhotoStateUpdated(
-                            transferId,
-                            PhotoTransferState.FAILED,
-                            0f,
-                            cachedOriginalFile.absolutePath,
-                            "Send failed"
-                        )
+                        onError("Failed to send photo — tap photo to retry")
+                        onStatusUpdate(PhotoTransferState.FAILED, "Send failed")
+                        return false
+                    }
+
+                    val waitMs = if (attempt < totalAttempts) retryIntervalMs else finalWaitMs
+                    delay(waitMs)
+
+                    if (isAcknowledged()) {
+                        return true
                     }
                 }
+
+                if (currentCoroutineContext().isActive && !isAcknowledged()) {
+                    logError(
+                        "Outgoing PHOTO_PREVIEW was not acknowledged after $totalAttempts attempts: " +
+                            "transferId=$transferId, peerId=$peerId",
+                        null
+                    )
+                    onError("Photo not delivered — tap photo to retry")
+                    onStatusUpdate(PhotoTransferState.FAILED, "Send failed")
+                }
+                return isAcknowledged()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logError("Unexpected error sending PHOTO_PREVIEW $transferId", e)
+                if (!isAcknowledged()) {
+                    onError("Failed to send photo — tap photo to retry")
+                    onStatusUpdate(PhotoTransferState.FAILED, "Send failed")
+                }
+                return isAcknowledged()
             }
         }
     }
@@ -582,46 +755,11 @@ class WifiPhotoTransferManager(
                 outgoing.originalFilePath,
                 "Securing connection..."
             )
-
-            val channelReady = ensureEncryptedChannelReady(peerId)
-            if (!channelReady) {
-                LayoverFileLogger.logError("Retry photo send failed: GATT/E2EE handshake timed out for $peerId")
-                onPhotoValidationError(peerId, "Unable to establish encrypted connection — tap photo to retry")
-                onPhotoStateUpdated(outgoing.transferId, PhotoTransferState.FAILED, 0f, outgoing.originalFilePath, "Send failed")
-                return@launch
-            }
-
-            val bundle = EncryptedPhotoStreamProtocol.encodePreviewBundle(
-                fileSizeBytes = outgoing.fileSizeBytes,
-                mimeType = outgoing.mimeType,
-                sha256Hex = outgoing.sha256Hex,
-                transferKey = outgoing.transferKey,
+            dispatchOutgoingPhotoPreviewWithRetry(
+                peerId = peerId,
+                outgoing = outgoing,
                 previewBytes = previewBytes
             )
-            val encryptedBundle = encryptBytesForPeer(peerId, bundle)
-            if (encryptedBundle == null) {
-                LayoverFileLogger.logError("Retry photo send failed: E2EE session unavailable for $peerId")
-                onPhotoValidationError(peerId, "Encrypted session unavailable — tap photo to retry")
-                onPhotoStateUpdated(outgoing.transferId, PhotoTransferState.FAILED, 0f, outgoing.originalFilePath, "Send failed")
-                return@launch
-            }
-
-            val localId = localPeerIdProvider().ifBlank { "user" }
-            val previewFrame = WireFrameCodec.encodePhotoPreview(
-                transferId = outgoing.transferId,
-                senderId = localId,
-                encryptedPreviewBundle = encryptedBundle
-            )
-            val sent = sendBleFrame(peerId, previewFrame)
-            if (sent) {
-                LayoverFileLogger.log("Retried encrypted PHOTO_PREVIEW succeeded: transferId=${outgoing.transferId}, peerId=$peerId")
-                onClearPhotoError(peerId)
-                onPhotoStateUpdated(outgoing.transferId, PhotoTransferState.COMPLETED, 1f, outgoing.originalFilePath, null)
-            } else {
-                LayoverFileLogger.logError("Retried encrypted PHOTO_PREVIEW failed: transferId=${outgoing.transferId}, peerId=$peerId, sent=false")
-                onPhotoValidationError(peerId, "Failed to send photo — tap photo to retry")
-                onPhotoStateUpdated(outgoing.transferId, PhotoTransferState.FAILED, 0f, outgoing.originalFilePath, "Send failed")
-            }
         }
     }
 
@@ -645,6 +783,8 @@ class WifiPhotoTransferManager(
             )
             return
         }
+        // Receiving PHOTO_DOWNLOAD_REQUEST confirms the peer already received PHOTO_PREVIEW.
+        onPhotoPreviewAcknowledged(frame.transferId)
         val transferId = outgoing.transferId
         val targetPeerId = requesterPeerId.ifBlank { outgoing.recipientPeerId }
         if (activeTransferJobs[transferId]?.isActive == true) {
@@ -656,9 +796,10 @@ class WifiPhotoTransferManager(
         if (!originalFile.exists()) {
             LayoverFileLogger.logError("Cached original photo missing for transferId=${frame.transferId}")
             val localId = localPeerIdProvider().ifBlank { "user" }
-            sendBleFrame(
+            sendBleFrameWithRoute(
                 requesterPeerId,
-                WireFrameCodec.encodePhotoTransferDone(frame.transferId, localId, success = false)
+                WireFrameCodec.encodePhotoTransferDone(frame.transferId, localId, success = false),
+                GattRoutePreference.BOTH_IF_AVAILABLE
             )
             return
         }
@@ -773,7 +914,11 @@ class WifiPhotoTransferManager(
                     senderId = localId,
                     encryptedPreviewBundle = encryptedMetadata
                 )
-                val metaSent = sendBleFrame(requesterPeerId, metaFrame)
+                val metaSent = sendBleFrameWithRoute(
+                    requesterPeerId,
+                    metaFrame,
+                    GattRoutePreference.BOTH_IF_AVAILABLE
+                )
                 if (!metaSent) {
                     LayoverFileLogger.logError("Failed to send DP metadata PHOTO_PREVIEW over BLE for $transferId -> $requesterPeerId")
                     notifyPeerFailureOnce(transferId, requesterPeerId)
@@ -839,7 +984,11 @@ class WifiPhotoTransferManager(
                 hostIp = hotspotSession.hostIp.orEmpty(),
                 isReceiverFallbackHost = false
             )
-            val readySent = sendBleFrame(targetPeerId, readyFrame)
+            val readySent = sendBleFrameWithRoute(
+                targetPeerId,
+                readyFrame,
+                GattRoutePreference.BOTH_IF_AVAILABLE
+            )
             if (!readySent) {
                 LayoverFileLogger.logError("Failed to send WIFI_AP_READY over BLE for $transferId -> $targetPeerId")
                 throw IllegalStateException("Failed to send WIFI_AP_READY over BLE")
@@ -868,13 +1017,14 @@ class WifiPhotoTransferManager(
                     "Sender-as-AP failed before hotspot started for $transferId (${e.message}); notifying receiver for 1-on-1 fallback."
                 )
                 val localId = localPeerIdProvider().ifBlank { "user" }
-                sendBleFrame(
+                sendBleFrameWithRoute(
                     targetPeerId,
                     WireFrameCodec.encodeWifiApFallback(
                         transferId = transferId,
                         senderId = localId,
                         reason = e.message ?: "sender_hotspot_failed"
-                    )
+                    ),
+                    GattRoutePreference.BOTH_IF_AVAILABLE
                 )
             } else {
                 LayoverFileLogger.logError(
@@ -1002,10 +1152,17 @@ class WifiPhotoTransferManager(
 
     fun cancelTransfer(transferId: String) {
         LayoverFileLogger.log("Cancelling photo transfer $transferId")
+        val hadPendingPreviewJob = activePreviewAckJobs.remove(transferId)?.let {
+            it.cancel()
+            true
+        } ?: false
         val cancelOutcome = downloadQueueStateMachine.cancel(transferId)
         teardownTransferResources(transferId, notifyPeer = cancelOutcome.wasActive)
         if (incomingPhotos.containsKey(transferId) || pendingDpMetaByTransferId.containsKey(transferId)) {
             emitTransferStateUpdate(transferId, PhotoTransferState.AVAILABLE, 0f, null, null)
+        } else if (hadPendingPreviewJob && !acknowledgedOutgoingPreviews.contains(transferId)) {
+            val outgoing = outgoingPhotos[transferId]
+            onPhotoStateUpdated(transferId, PhotoTransferState.FAILED, 0f, outgoing?.originalFilePath, "Send cancelled")
         }
         cancelOutcome.nextDownload?.let { next ->
             startReceiverDownloadRequest(next.transferId, next.senderPeerId)
@@ -1057,15 +1214,12 @@ class WifiPhotoTransferManager(
                         return@launch
                     }
 
-                    val routePref = when (attempt) {
-                        1 -> GattRoutePreference.AUTO
-                        else -> GattRoutePreference.BOTH_IF_AVAILABLE
-                    }
+                    val routePref = GattRoutePreference.BOTH_IF_AVAILABLE
 
-                    if (attempt == totalAttempts && totalAttempts >= 3 && !senderRespondedTransfers.contains(transferId)) {
+                    if (attempt >= 2 && !senderRespondedTransfers.contains(transferId)) {
                         LayoverFileLogger.log(
                             "No sender response for $transferId after attempt ${attempt - 1}; " +
-                                "refreshing GATT channel before final PHOTO_DOWNLOAD_REQUEST retry."
+                                "refreshing GATT channel before PHOTO_DOWNLOAD_REQUEST retry $attempt/$totalAttempts."
                         )
                         refreshPeerChannelForRetry(senderPeerId)
                         if (!isActive || downloadQueueStateMachine.activeTransferId() != transferId) {
@@ -1496,9 +1650,10 @@ class WifiPhotoTransferManager(
         }
 
         val localId = localPeerIdProvider().ifBlank { "user" }
-        sendBleFrame(
+        sendBleFrameWithRoute(
             incoming.senderPeerId,
-            WireFrameCodec.encodePhotoTransferDone(incoming.transferId, localId, success = true)
+            WireFrameCodec.encodePhotoTransferDone(incoming.transferId, localId, success = true),
+            GattRoutePreference.BOTH_IF_AVAILABLE
         )
 
         val nextQueued = downloadQueueStateMachine.markCompleted(incoming.transferId)
@@ -1546,9 +1701,10 @@ class WifiPhotoTransferManager(
             ?: pendingDpMetaByTransferId[transferId]?.peerId
             ?: outgoingPhotos[transferId]?.recipientPeerId
         if (!peerId.isNullOrBlank()) {
-            sendBleFrame(
+            sendBleFrameWithRoute(
                 peerId,
-                WireFrameCodec.encodePhotoTransferDone(transferId, localId, success = false)
+                WireFrameCodec.encodePhotoTransferDone(transferId, localId, success = false),
+                GattRoutePreference.BOTH_IF_AVAILABLE
             )
         }
     }
@@ -1591,6 +1747,8 @@ class WifiPhotoTransferManager(
     fun cleanup() {
         activeApTimeoutJobs.values.forEach { it.cancel() }
         activeApTimeoutJobs.clear()
+        activePreviewAckJobs.values.forEach { it.cancel() }
+        activePreviewAckJobs.clear()
         activeTransferJobs.values.forEach { it.cancel() }
         activeTransferJobs.clear()
         activeServers.values.forEach { runCatching { it.close() } }
@@ -1601,6 +1759,7 @@ class WifiPhotoTransferManager(
         activeClientConnections.clear()
         pendingEarlyWifiApReadyByTransferId.clear()
         senderRespondedTransfers.clear()
+        acknowledgedOutgoingPreviews.clear()
         terminalFailureNotified.clear()
         hotspotController.stopHotspot()
         downloadQueueStateMachine.clearAll()

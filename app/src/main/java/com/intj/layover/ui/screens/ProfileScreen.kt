@@ -6,8 +6,11 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.media.ExifInterface
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -34,6 +37,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
@@ -74,15 +78,19 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.intj.layover.ble.BlePermissionHelper
+import com.intj.layover.calling.OnlineIdVisibilityPolicy
+import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.LayoverUiState
 import com.intj.layover.model.UserProfile
@@ -828,6 +836,69 @@ fun ProfileScreen(
                                 fontSize = 16.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = if (selectedAge != null) colors.lightText else colors.mutedText
+                            )
+                        }
+                    }
+
+                    if (OnlineIdVisibilityPolicy.shouldShowOwnOnlineId(OnlineIdVisibilityPolicy.ScreenSurface.PROFILE)) {
+                        val ownOnlineIdText = OnlineIdVisibilityPolicy.formatOwnOnlineId(profile.onlineKey)
+                        val hasValidOnlineId = profile.onlineKey?.let { OnlineIdentityRules.isValidOnlineKey(it.trim().lowercase()) } == true
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(colors.darkBackground)
+                                .border(1.dp, colors.incomingBubble, RoundedCornerShape(14.dp))
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Online ID",
+                                    fontSize = 12.sp,
+                                    color = colors.mutedText,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                if (hasValidOnlineId) {
+                                    IconButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            cm?.setPrimaryClip(ClipData.newPlainText("Online ID", ownOnlineIdText))
+                                            Toast.makeText(context, "Online ID copied", Toast.LENGTH_SHORT).show()
+                                        },
+                                        modifier = Modifier.size(24.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.ContentCopy,
+                                            contentDescription = "Copy online ID",
+                                            tint = colors.cyanPrimary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = "Online ID read-only",
+                                        tint = colors.mutedText,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = ownOnlineIdText,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = if (hasValidOnlineId) FontFamily.Monospace else FontFamily.Default,
+                                color = if (hasValidOnlineId) colors.cyanPrimary else colors.mutedText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }

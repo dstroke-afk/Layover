@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.PhoneMissed
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.BluetoothDisabled
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -70,6 +72,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.intj.layover.ble.BlePermissionHelper
 import com.intj.layover.ble.PeerAliasRegistry
+import com.intj.layover.calling.MissedCallPolicy
+import com.intj.layover.calling.PeerSearchAndReconnectPolicy
 import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.ConnectionStatus
 import com.intj.layover.model.GenderOption
@@ -78,6 +82,7 @@ import com.intj.layover.model.NearbyPeer
 import com.intj.layover.model.PeerDpDownloadState
 import com.intj.layover.model.formatPeerNameWithBadge
 import com.intj.layover.navigation.LayoverBackground
+import com.intj.layover.navigation.resolveChatMessagesForPeer
 import com.intj.layover.notifications.UnreadMessageTracker
 import com.intj.layover.ui.components.PeerFullResAvatarViewerDialog
 import com.intj.layover.ui.components.decodeSampledImageBitmap
@@ -120,6 +125,12 @@ private fun peersShareIdentity(
     bAliases: Set<String>
 ): Boolean {
     if (aAliases.any { aId -> bAliases.any { bId -> aId.equals(bId, ignoreCase = true) } }) {
+        return true
+    }
+    if (!a.onlineKey.isNullOrBlank() &&
+        !b.onlineKey.isNullOrBlank() &&
+        a.onlineKey.equals(b.onlineKey, ignoreCase = true)
+    ) {
         return true
     }
     val aRealName = a.displayName.trim().takeUnless(::isPlaceholderPeerName)
@@ -275,6 +286,7 @@ fun PeopleAroundScreen(
     blePermissionDeniedOrDismissed: Boolean = false,
     onConnectPeer: (String) -> Unit,
     onOpenChat: (String) -> Unit,
+    onReconnectByOnlineId: (String) -> Unit = {},
     onToggleBlockPeer: (String) -> Unit,
     onToggleMutePeer: (String) -> Unit,
     onRequestPeerFullResDp: (peerId: String, avatarDigest: String) -> Unit = { peerId, digest ->
@@ -318,11 +330,26 @@ fun PeopleAroundScreen(
         DiagnosticsDialog(uiState = uiState, onDismiss = { showDiagnosticsDialog = false })
     }
 
-    val filteredPeers = remember(uiState.nearbyPeers, searchQuery, uiState.blockedPeerIds) {
-        canonicalDeduplicatePeers(uiState.nearbyPeers).filter { peer ->
-            searchQuery.isBlank() ||
-                    peer.displayName.contains(searchQuery, ignoreCase = true) ||
-                    (peer.handle.isNotEmpty() && peer.handle.contains(searchQuery, ignoreCase = true))
+    val canonicalPeers = remember(uiState.nearbyPeers) {
+        canonicalDeduplicatePeers(uiState.nearbyPeers)
+    }
+    val filteredPeers = remember(canonicalPeers, searchQuery, uiState.blockedPeerIds) {
+        PeerSearchAndReconnectPolicy.filterPeers(canonicalPeers, searchQuery)
+    }
+    val onlineIdReconnectCandidate = remember(
+        searchActive,
+        searchQuery,
+        uiState.userProfile.onlineKey,
+        canonicalPeers
+    ) {
+        if (!searchActive) {
+            null
+        } else {
+            PeerSearchAndReconnectPolicy.resolveOnlineIdReconnectCandidate(
+                rawQuery = searchQuery,
+                selfOnlineKey = uiState.userProfile.onlineKey,
+                existingPeers = canonicalPeers
+            )
         }
     }
 
@@ -436,7 +463,15 @@ fun PeopleAroundScreen(
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text("Filter nearby people...", color = colors.mutedText) },
+                    placeholder = {
+                        Text(
+                            text = PeerSearchAndReconnectPolicy.SEARCH_BAR_PLACEHOLDER,
+                            color = colors.mutedText,
+                            fontSize = 13.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     colors = OutlinedTextFieldDefaults.colors(
@@ -493,6 +528,19 @@ fun PeopleAroundScreen(
                     }
                 }
 
+                if (onlineIdReconnectCandidate != null) {
+                    item(key = "online_id_reconnect_card") {
+                        OnlineIdReconnectCard(
+                            suggestedDisplayName = onlineIdReconnectCandidate.suggestedDisplayName,
+                            onReconnect = {
+                                val targetKey = onlineIdReconnectCandidate.normalizedOnlineKey
+                                searchQuery = ""
+                                onReconnectByOnlineId(targetKey)
+                            }
+                        )
+                    }
+                }
+
                 items(filteredPeers, key = { it.id }) { peer ->
                     val stablePeerIds = listOfNotNull(
                         peer.id.takeIf { it.isNotBlank() },
@@ -509,6 +557,15 @@ fun PeopleAroundScreen(
                         peer.displayName.takeIf { it.isNotBlank() }
                     )
                     val expandedPeerIds = UnreadMessageTracker.expandIdentifiers(peerCandidates)
+                    val peerMessages = remember(uiState.chatMessages, expandedPeerIds, peerStableAliases) {
+                        resolveChatMessagesForPeer(
+                            chatMessages = uiState.chatMessages,
+                            candidateAliases = expandedPeerIds + peerStableAliases
+                        )
+                    }
+                    val hasLatestMissedCall = remember(peerMessages) {
+                        MissedCallPolicy.isLatestEventMissedCall(peerMessages)
+                    }
                     val isBlocked = PeerAliasRegistry.matchesBlocklist(
                         candidates = stablePeerIds,
                         blocklist = uiState.blockedPeerIds
@@ -545,6 +602,7 @@ fun PeopleAroundScreen(
                         isBlockedByPeer = isBlockedByPeer,
                         isMuted = isMuted,
                         unreadCount = unreadCount,
+                        hasLatestMissedCall = hasLatestMissedCall,
                         avatarDigest = avatarDigest,
                         dpDownloadState = dpDownloadState,
                         resolveCachedFullResDpPath = { digest ->
@@ -619,12 +677,90 @@ fun BlePermissionRecoveryCard(
 }
 
 @Composable
+private fun OnlineIdReconnectCard(
+    suggestedDisplayName: String,
+    onReconnect: () -> Unit
+) {
+    val colors = LayoverTheme.colors
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onReconnect() },
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.5.dp, colors.cyanPrimary.copy(alpha = 0.7f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(colors.incomingBubble)
+                        .border(1.5.dp, colors.cyanPrimary, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PersonAdd,
+                        contentDescription = null,
+                        tint = colors.cyanPrimary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = suggestedDisplayName,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.lightText,
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "Reconnect with this peer",
+                        color = colors.cyanAccent,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                modifier = Modifier.clickable { onReconnect() },
+                color = colors.cyanPrimary,
+                shape = RoundedCornerShape(20.dp)
+            ) {
+                Text(
+                    text = "Reconnect",
+                    color = colors.darkBackground,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun PeerListItemCard(
     peer: NearbyPeer,
     isBlocked: Boolean,
     isBlockedByPeer: Boolean = false,
     isMuted: Boolean,
     unreadCount: Int = 0,
+    hasLatestMissedCall: Boolean = false,
     avatarDigest: String? = null,
     dpDownloadState: PeerDpDownloadState? = null,
     resolveCachedFullResDpPath: (avatarDigest: String) -> String? = { null },
@@ -770,6 +906,44 @@ fun PeerListItemCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        hasLatestMissedCall -> {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.PhoneMissed,
+                                    contentDescription = MissedCallPolicy.PEOPLE_AROUND_MISSED_CALL_SUBTEXT,
+                                    tint = Color(0xFFF87171),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = MissedCallPolicy.PEOPLE_AROUND_MISSED_CALL_SUBTEXT,
+                                    color = Color(0xFFF87171),
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (isMuted) {
+                                    Text(
+                                        text = "\u2022",
+                                        color = colors.mutedText,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.VolumeOff,
+                                        contentDescription = "Muted",
+                                        tint = colors.mutedText,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                        }
                         isMuted -> {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -884,6 +1058,7 @@ fun PeerListItemCard(
 
                         ConnectionStatus.REQUESTED -> {
                             Surface(
+                                modifier = Modifier.clickable { onConnect() },
                                 color = colors.incomingBubble,
                                 shape = RoundedCornerShape(20.dp)
                             ) {

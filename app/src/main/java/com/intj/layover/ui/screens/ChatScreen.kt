@@ -44,6 +44,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MissedVideoCall
+import androidx.compose.material.icons.automirrored.filled.PhoneMissed
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
@@ -107,7 +109,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import com.intj.layover.R
 import com.intj.layover.ble.BlePermissionHelper
+import com.intj.layover.calling.MissedCallPolicy
 import com.intj.layover.model.ChatMessage
+import com.intj.layover.model.ChatMessageType
 import com.intj.layover.model.MessageDeliveryStatus
 import com.intj.layover.model.NearbyPeer
 import com.intj.layover.model.PhotoAttachment
@@ -654,7 +658,7 @@ fun ChatScreen(
                         message = msg,
                         onReply = {
                             chatTrace("ChatScreen:MSG_REPLY_CLICK", "msgId=${msg.id}, locked=$isChatLocked")
-                            if (!isChatLocked && msg.text.isNotBlank()) {
+                            if (!isChatLocked && !msg.isMissedCall && msg.text.isNotBlank()) {
                                 replyingToMessage = msg
                             }
                         },
@@ -1289,6 +1293,74 @@ fun ChatMessageBubble(
 ) {
     chatTrace("ChatMessageBubble:ENTRY", "msgId=${message.id}, isOutgoing=${message.isOutgoing}, hasReply=${message.replyToText != null}, textLen=${message.text.length}")
     val colors = LayoverTheme.colors
+    if (message.isMissedCall) {
+        val isVideoMissed = message.messageType == ChatMessageType.MISSED_VIDEO_CALL
+        val missedLabel = message.text.ifBlank {
+            if (isVideoMissed) MissedCallPolicy.MISSED_VIDEO_CALL_LABEL else MissedCallPolicy.MISSED_VOICE_CALL_LABEL
+        }
+        val missedAccent = Color(0xFFF87171)
+        val missedBubbleShape = RoundedCornerShape(
+            topStart = 16.dp,
+            topEnd = 16.dp,
+            bottomStart = 4.dp,
+            bottomEnd = 16.dp
+        )
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.Start
+        ) {
+            Surface(
+                color = if (colors.isDark) Color(0xFF2D1920) else Color(0xFFFFF1F2),
+                shape = missedBubbleShape,
+                modifier = Modifier
+                    .widthIn(min = 140.dp, max = 280.dp)
+                    .clip(missedBubbleShape)
+                    .border(1.dp, missedAccent.copy(alpha = 0.65f), missedBubbleShape)
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = { onLongPress() }
+                    )
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(CircleShape)
+                                .background(missedAccent.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isVideoMissed) {
+                                    Icons.AutoMirrored.Filled.MissedVideoCall
+                                } else {
+                                    Icons.AutoMirrored.Filled.PhoneMissed
+                                },
+                                contentDescription = missedLabel,
+                                tint = missedAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = missedLabel,
+                            color = missedAccent,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = formatMessageBubbleTimestamp(message.timestampMillis),
+                        color = colors.mutedText,
+                        fontSize = 10.sp,
+                        modifier = Modifier.align(Alignment.End)
+                    )
+                }
+            }
+        }
+        return
+    }
     val isOutgoing = message.isOutgoing
     val outgoingTextColor = if (colors.isDark) colors.darkBackground else Color.White
 

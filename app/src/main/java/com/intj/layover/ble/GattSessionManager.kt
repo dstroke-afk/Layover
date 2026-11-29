@@ -85,6 +85,18 @@ class GattSessionManager(
         const val MAX_OUTBOUND_FRAME_BYTES = 65_536
         const val MAX_BLE_COMPACT_AVATAR_TRANSFER_BYTES = 24 * 1024
         const val STALE_INCOMING_BUFFER_MS = 3_500L
+        const val SERVER_MULTI_CHUNK_PACING_MS = 12L
+        const val SERVER_LARGE_MULTI_CHUNK_PACING_MS = 4L
+
+        /**
+         * Resolves the safe ATT MTU to use when sending GATT Server notifications to a client.
+         * Never falls back to an unrelated outbound GATT Client's [negotiatedClientMtu], because
+         * using a larger MTU than the inbound client negotiated causes silent BLE truncation on
+         * multi-chunk frames such as `PHOTO_PREVIEW`.
+         */
+        fun resolveServerClientMtu(knownServerMtu: Int?): Int {
+            return knownServerMtu?.takeIf { it >= DEFAULT_ATT_MTU } ?: DEFAULT_ATT_MTU
+        }
 
         /**
          * Wraps raw compact avatar bytes with the 4-byte big-endian length prefix expected by
@@ -299,13 +311,19 @@ class GattSessionManager(
         }
 
         /**
-         * Orders subscribed GATT Server client addresses so addresses matching the target peer's
-         * known aliases/MACs are notified first (newest subscription first), followed by any other
-         * active subscribed clients as a resilience fallback across unlinked RPA MAC rotations.
+         * Orders subscribed GATT Server client addresses so live connected addresses matching the
+         * target peer's known aliases/MACs are notified first (preferring [mostRecentInboundAddress]
+         * and newest subscriptions), followed by any other live subscribed clients as a resilience
+         * fallback across unlinked RPA MAC rotations.
+         *
+         * When [connectedAddresses] is non-empty and intersects [subscribedAddresses], disconnected
+         * stale entries are excluded so notifications are never wasted on dead MACs.
          */
         fun selectServerNotificationTargets(
             subscribedAddresses: List<String>,
-            preferredAliases: Set<String>
+            preferredAliases: Set<String>,
+            connectedAddresses: Set<String> = emptySet(),
+            mostRecentInboundAddress: String? = null
         ): List<String> {
             if (subscribedAddresses.isEmpty()) return emptyList()
             val dedupedNewestFirst = LinkedHashMap<String, String>()
@@ -315,27 +333,67 @@ class GattSessionManager(
                     dedupedNewestFirst.putIfAbsent(clean.lowercase(), clean)
                 }
             }
-            val ordered = dedupedNewestFirst.values.toList()
-            if (preferredAliases.isEmpty()) return ordered
+            val orderedAll = dedupedNewestFirst.values.toList()
+            val normalizedConnected = connectedAddresses
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val liveCandidates = if (normalizedConnected.isNotEmpty()) {
+                orderedAll.filter { it.lowercase() in normalizedConnected }.ifEmpty { orderedAll }
+            } else {
+                orderedAll
+            }
+
+            val normalizedRecent = mostRecentInboundAddress?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            fun promoteMostRecent(list: List<String>): List<String> {
+                if (normalizedRecent == null || list.size <= 1) return list
+                val recent = list.firstOrNull { it.lowercase() == normalizedRecent } ?: return list
+                return listOf(recent) + list.filterNot { it.lowercase() == normalizedRecent }
+            }
+
+            if (preferredAliases.isEmpty()) return promoteMostRecent(liveCandidates)
             val normalizedAliases = preferredAliases.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
-            val matching = ordered.filter { it.lowercase() in normalizedAliases }
-            val others = ordered.filterNot { it.lowercase() in normalizedAliases }
+            val matching = promoteMostRecent(liveCandidates.filter { it.lowercase() in normalizedAliases })
+            val others = promoteMostRecent(liveCandidates.filterNot { it.lowercase() in normalizedAliases })
             return matching + others
         }
 
         /**
-         * Enqueues an outbound frame while deduplicating stale queued KEY_EXCHANGE and PROFILE_SYNC
-         * frames and prioritizing the latest KEY_EXCHANGE ahead of control/encrypted payloads.
+         * Enqueues an outbound frame while deduplicating stale queued KEY_EXCHANGE, connection
+         * control frames, PROFILE_SYNC, and retried per-transfer photo frames:
+         * - Latest KEY_EXCHANGE is prioritized at the very front.
+         * - CONNECTION_REQUEST / CONNECTION_ACCEPT / CONNECTION_DECLINE are placed immediately
+         *   after any leading KEY_EXCHANGE and ALWAYS ahead of large multi-chunk PROFILE_SYNC
+         *   and bulk frames so connection handshakes are never head-of-line blocked.
          */
         fun enqueueOutboundFrame(queue: ConcurrentLinkedDeque<String>, frame: String) {
-            if (frame.startsWith("KEY_EXCHANGE|")) {
+            val frameType = frame.substringBefore("|")
+            if (frameType == "KEY_EXCHANGE") {
                 queue.removeIf { it.startsWith("KEY_EXCHANGE|") }
                 queue.addFirst(frame)
-            } else if (frame.startsWith("PROFILE_SYNC|")) {
+            } else if (ConnectionRequestPolicy.isConnectionControlFrame(frameType)) {
+                val prefix = "$frameType|"
+                queue.removeIf { it.startsWith(prefix) }
+                val leadingKeyExchanges = mutableListOf<String>()
+                while (queue.peekFirst()?.startsWith("KEY_EXCHANGE|") == true) {
+                    queue.pollFirst()?.let { leadingKeyExchanges.add(it) }
+                }
+                queue.addFirst(frame)
+                for (i in leadingKeyExchanges.lastIndex downTo 0) {
+                    queue.addFirst(leadingKeyExchanges[i])
+                }
+            } else if (frameType == "PROFILE_SYNC") {
                 queue.removeIf { it.startsWith("PROFILE_SYNC|") }
                 queue.addLast(frame)
-            } else if (frame.startsWith("PHOTO_DOWNLOAD_REQUEST|")) {
+            } else if (frameType == "PHOTO_DOWNLOAD_REQUEST") {
                 queue.removeIf { it == frame }
+                queue.addLast(frame)
+            } else if (frameType == "PHOTO_PREVIEW" || frameType == "WIFI_AP_READY") {
+                val parts = frame.split("|", limit = 3)
+                if (parts.size >= 2 && parts[1].isNotBlank()) {
+                    val transferPrefix = "${parts[0]}|${parts[1]}|"
+                    queue.removeIf { it.startsWith(transferPrefix) }
+                }
                 queue.addLast(frame)
             } else {
                 queue.addLast(frame)
@@ -355,7 +413,7 @@ class GattSessionManager(
     private val _isGattReady = MutableStateFlow(false)
     val isGattReady: StateFlow<Boolean> = _isGattReady.asStateFlow()
 
-    private val _incomingMessages = MutableSharedFlow<P2PMessageFrame>()
+    private val _incomingMessages = MutableSharedFlow<P2PMessageFrame>(extraBufferCapacity = 128)
     val incomingMessages: SharedFlow<P2PMessageFrame> = _incomingMessages.asSharedFlow()
 
     var onGattReady: (() -> Unit)? = null
@@ -609,7 +667,7 @@ class GattSessionManager(
                     val addr = device?.address
                     if (addr != null) {
                         avatarReadOffsets.remove(addr)
-                        serverClientMtuByAddress.remove(addr)
+                        serverClientMtuByAddress.remove(addr.uppercase())
                         incomingBuffers.remove(addr)
                         incomingBufferLastAppendMs.remove(addr)
                     }
@@ -650,7 +708,7 @@ class GattSessionManager(
 
             override fun onMtuChanged(device: BluetoothDevice?, mtu: Int) {
                 if (device != null && mtu > DEFAULT_ATT_MTU) {
-                    serverClientMtuByAddress[device.address] = mtu
+                    serverClientMtuByAddress[device.address.uppercase()] = mtu
                     LayoverFileLogger.log("GATT Server: Client MTU updated for ${device.address}: mtu=$mtu")
                 }
             }
@@ -665,7 +723,7 @@ class GattSessionManager(
                 if (characteristic?.uuid?.equals(LAYOVER_AVATAR_CHAR_UUID) == true) {
                     val rawAvatar = resolveCurrentLocalAvatarBytes()
                     val framedPayload = buildFramedAvatarPayload(rawAvatar)
-                    val chunkSize = computeAvatarReadChunkSize(serverClientMtuByAddress[targetDevice.address])
+                    val chunkSize = computeAvatarReadChunkSize(serverClientMtuByAddress[targetDevice.address.uppercase()])
 
                     val trackedOffset = avatarReadOffsets[targetDevice.address]
                     val effectiveOffset = when {
@@ -1043,7 +1101,9 @@ class GattSessionManager(
         val previousClient = activeGattClient
         activeGattClient = null
         resetClientReadinessFlags()
-        _isGattReady.value = false
+        if (!(serverHasSubscribedClient && gattServer != null)) {
+            _isGattReady.value = false
+        }
         writeCompletion?.complete(false)
         writeCompletion = null
 
@@ -1159,8 +1219,22 @@ class GattSessionManager(
                         } else {
                             LayoverFileLogger.logError("GATT Services discovery failed: Layover service/RX not found after retries.")
                             resetClientReadinessFlags()
-                            setConnectionState(RfcommConnectionState.FAILED, "Layover service/RX not found")
-                            _isGattReady.value = false
+                            activeGattClient = null
+                            try {
+                                gatt.disconnect()
+                                gatt.close()
+                            } catch (_: Exception) {
+                            }
+                            if (serverHasSubscribedClient && gattServer != null) {
+                                LayoverFileLogger.log("GATT Client service discovery missing; falling back to active GATT Server with subscribed client(s).")
+                                connectedDevice = synchronized(subscribedClients) { subscribedClients.lastOrNull() }
+                                setConnectionState(RfcommConnectionState.CONNECTED, "Fallback to active GATT Server")
+                                _isGattReady.value = true
+                                flushQueue()
+                            } else {
+                                setConnectionState(RfcommConnectionState.FAILED, "Layover service/RX not found")
+                                _isGattReady.value = false
+                            }
                             return
                         }
                     }
@@ -1185,8 +1259,22 @@ class GattSessionManager(
                     serviceDiscoveryRetryCount = 0
                     LayoverFileLogger.logError("GATT Services discovery failed with status: $status")
                     resetClientReadinessFlags()
-                    setConnectionState(RfcommConnectionState.FAILED, "Services discovery status $status")
-                    _isGattReady.value = false
+                    activeGattClient = null
+                    try {
+                        gatt.disconnect()
+                        gatt.close()
+                    } catch (_: Exception) {
+                    }
+                    if (serverHasSubscribedClient && gattServer != null) {
+                        LayoverFileLogger.log("GATT Client service discovery status=$status; falling back to active GATT Server with subscribed client(s).")
+                        connectedDevice = synchronized(subscribedClients) { subscribedClients.lastOrNull() }
+                        setConnectionState(RfcommConnectionState.CONNECTED, "Fallback to active GATT Server")
+                        _isGattReady.value = true
+                        flushQueue()
+                    } else {
+                        setConnectionState(RfcommConnectionState.FAILED, "Services discovery status $status")
+                        _isGattReady.value = false
+                    }
                 }
             }
 
@@ -1291,8 +1379,16 @@ class GattSessionManager(
         } catch (e: Exception) {
             LayoverFileLogger.logError("Exception connecting GATT client", e)
             resetClientReadinessFlags()
-            setConnectionState(RfcommConnectionState.FAILED, e.message)
-            _isGattReady.value = false
+            activeGattClient = null
+            if (serverHasSubscribedClient && gattServer != null) {
+                connectedDevice = synchronized(subscribedClients) { subscribedClients.lastOrNull() }
+                setConnectionState(RfcommConnectionState.CONNECTED, "Fallback to active GATT Server")
+                _isGattReady.value = true
+                flushQueue()
+            } else {
+                setConnectionState(RfcommConnectionState.FAILED, e.message)
+                _isGattReady.value = false
+            }
         }
     }
 
@@ -1409,8 +1505,11 @@ class GattSessionManager(
         for (text in emittedFrames) {
             val frameType = text.substringBefore("|")
             LayoverFileLogger.log("GATT frame parsed successfully: type=$frameType, length=${text.toByteArray(Charsets.UTF_8).size}")
-            scope.launch {
-                _incomingMessages.emit(P2PMessageFrame(senderId = remoteId, text = text))
+            val frame = P2PMessageFrame(senderId = remoteId, text = text)
+            if (!_incomingMessages.tryEmit(frame)) {
+                scope.launch {
+                    _incomingMessages.emit(frame)
+                }
             }
         }
     }
@@ -1714,9 +1813,18 @@ class GattSessionManager(
         val rxChar = service?.getCharacteristic(LAYOVER_RX_CHAR_UUID) ?: service?.characteristics?.find { it.uuid.equals(LAYOVER_RX_CHAR_UUID) }
             ?: return false.also { LayoverFileLogger.logError("GATT RX characteristic null on server.") }
 
+        val liveConnectedAddresses = runCatching {
+            bluetoothManager?.getConnectedDevices(BluetoothProfile.GATT_SERVER)
+                ?.mapNotNull { it.address }
+                ?.toSet()
+                .orEmpty()
+        }.getOrDefault(emptySet())
+
         val prioritizedAddresses = selectServerNotificationTargets(
             subscribedAddresses = subscribedSnapshot.map { it.address },
-            preferredAliases = targetAliases
+            preferredAliases = targetAliases,
+            connectedAddresses = liveConnectedAddresses,
+            mostRecentInboundAddress = lastServerInboundMac
         )
         val orderedTargets = prioritizedAddresses.mapNotNull { addr ->
             subscribedSnapshot.lastOrNull { it.address.equals(addr, ignoreCase = true) }
@@ -1728,14 +1836,17 @@ class GattSessionManager(
 
         var anySuccess = false
         for (targetDevice in orderedTargets) {
-            val deviceMtu = serverClientMtuByAddress[targetDevice.address] ?: negotiatedClientMtu
+            val deviceMtu = resolveServerClientMtu(serverClientMtuByAddress[targetDevice.address.uppercase()])
             val chunkSize = computeSafeChunkSize(deviceMtu)
             val chunks = chunkGattPacket(fullPacket, chunkSize)
             val isExplicitAliasMatch = targetDevice.address.lowercase() in matchedTargetAddresses
+            val isMostRecentInbound = lastServerInboundMac?.equals(targetDevice.address, ignoreCase = true) == true
+            val chunkPacingMs = if (chunks.size > 60) SERVER_LARGE_MULTI_CHUNK_PACING_MS else SERVER_MULTI_CHUNK_PACING_MS
             LayoverFileLogger.log(
                 "GATT Server attempting notify: type=$frameType, size=$payloadSize, " +
-                    "chunks=${chunks.size}, maxChunk=${chunkSize}B, targetCharUUID=$LAYOVER_RX_CHAR_UUID, " +
-                    "remoteMac=${targetDevice.address}, aliasMatch=$isExplicitAliasMatch, notifyAll=$notifyAllSubscribed"
+                    "mtu=$deviceMtu, chunks=${chunks.size}, maxChunk=${chunkSize}B, targetCharUUID=$LAYOVER_RX_CHAR_UUID, " +
+                    "remoteMac=${targetDevice.address}, aliasMatch=$isExplicitAliasMatch, recentInbound=$isMostRecentInbound, " +
+                    "liveConnected=${liveConnectedAddresses.size}, notifyAll=$notifyAllSubscribed"
             )
             var allChunksSent = true
             for ((chunkIndex, chunk) in chunks.withIndex()) {
@@ -1796,12 +1907,20 @@ class GattSessionManager(
                     allChunksSent = false
                     break
                 }
+
+                if (chunks.size > 1 && chunkIndex < chunks.lastIndex) {
+                    delay(chunkPacingMs)
+                }
             }
             if (allChunksSent) {
                 anySuccess = true
-                // If we matched an explicit alias target and delivered all chunks cleanly, stop here
-                // unless notifyAllSubscribed is explicitly requested (e.g. control-frame retry across RPA rotation).
-                if (isExplicitAliasMatch && !notifyAllSubscribed) break
+                // Only stop after the first matched target when notifyAllSubscribed is false AND
+                // either it is the sole live target or it is the confirmed most-recent inbound MAC.
+                if (isExplicitAliasMatch && !notifyAllSubscribed &&
+                    (orderedTargets.size == 1 || isMostRecentInbound)
+                ) {
+                    break
+                }
             }
         }
 
@@ -1831,10 +1950,20 @@ class GattSessionManager(
             return false
         }
 
-        if (frameType == "KEY_EXCHANGE" || frameType == "PROFILE_SYNC") {
+        if (frameType == "KEY_EXCHANGE" ||
+            frameType == "PROFILE_SYNC" ||
+            ConnectionRequestPolicy.isConnectionControlFrame(frameType)
+        ) {
             val prefix = "$frameType|"
             frameTargetAliases.keys.removeIf { it.startsWith(prefix) }
             frameRoutePreferences.keys.removeIf { it.startsWith(prefix) }
+        } else if (frameType == "PHOTO_PREVIEW" || frameType == "WIFI_AP_READY") {
+            val parts = text.split("|", limit = 3)
+            if (parts.size >= 2 && parts[1].isNotBlank()) {
+                val transferPrefix = "${parts[0]}|${parts[1]}|"
+                frameTargetAliases.keys.removeIf { it.startsWith(transferPrefix) }
+                frameRoutePreferences.keys.removeIf { it.startsWith(transferPrefix) }
+            }
         }
         if (targetAliases.isNotEmpty()) {
             frameTargetAliases[text] = targetAliases

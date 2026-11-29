@@ -1,5 +1,6 @@
 package com.intj.layover
 
+import com.intj.layover.ble.GattRoutePreference
 import com.intj.layover.ble.GattSessionManager
 import com.intj.layover.crypto.EncryptedPayload
 import com.intj.layover.crypto.SessionCryptoManager
@@ -14,9 +15,12 @@ import com.intj.layover.wifi.PhotoPreviewGenerator
 import com.intj.layover.wifi.PhotoSizeValidationResult
 import com.intj.layover.wifi.PhotoSizeValidator
 import com.intj.layover.wifi.PhotoTransferConfig
+import com.intj.layover.wifi.WifiPhotoTransferManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -693,5 +697,110 @@ class DirectWifiPhotoTransferTest {
                 PhotoTransferConfig.POST_FINAL_RETRY_WAIT_MS
         assertEquals(3, PhotoTransferConfig.MAX_DOWNLOAD_REQUEST_ATTEMPTS)
         assertEquals(15_000L, totalWaitBudgetMs)
+    }
+
+    @Test
+    fun outgoingPhotoPreview_retriesWithChannelRefreshAndReencryptionUntilAcknowledged() = runBlocking {
+        val acked = AtomicBoolean(false)
+        val refreshCount = AtomicInteger(0)
+        val encryptCount = AtomicInteger(0)
+        val sentFrames = mutableListOf<Pair<String, GattRoutePreference>>()
+        val statusEvents = mutableListOf<Pair<PhotoTransferState, String?>>()
+        val errors = mutableListOf<String>()
+
+        val succeeded = WifiPhotoTransferManager.deliverOutgoingPhotoPreviewWithRetry(
+            transferId = "ph_retry_01",
+            peerId = "dev_android13",
+            origBytes = 128_000L,
+            previewBytesSize = 8_500,
+            sha256Prefix = "abcdef123456",
+            previewBundle = byteArrayOf(1, 2, 3, 4),
+            localPeerIdProvider = { "dev_android16" },
+            isAcknowledged = { acked.get() },
+            ensureEncryptedChannelReady = { true },
+            refreshPeerChannelForRetry = {
+                refreshCount.incrementAndGet()
+                true
+            },
+            encryptBytesForPeer = { _, _ ->
+                val attemptNum = encryptCount.incrementAndGet()
+                EncryptedPayload(
+                    iv = ByteArray(12) { attemptNum.toByte() },
+                    ciphertext = ByteArray(24) { (attemptNum * 7).toByte() }
+                )
+            },
+            sendBleFrameWithRoute = { _, frame, pref ->
+                sentFrames.add(frame to pref)
+                // Simulate attempt 1 silently dropped on stale server notification; attempt 2 ACKed!
+                if (sentFrames.size == 2) {
+                    acked.set(true)
+                }
+                true
+            },
+            onStatusUpdate = { state, detail -> statusEvents.add(state to detail) },
+            onError = { errors.add(it) },
+            onClearError = {},
+            maxAttempts = 3,
+            retryIntervalMs = 25L,
+            finalWaitMs = 25L,
+            logInfo = {},
+            logError = { _, _ -> }
+        )
+
+        assertTrue("Expected preview delivery to succeed after retry ACK", succeeded)
+        assertEquals(2, sentFrames.size)
+        assertEquals(1, refreshCount.get())
+        assertEquals(2, encryptCount.get())
+        assertTrue(sentFrames.all { it.second == GattRoutePreference.BOTH_IF_AVAILABLE })
+        // Each retry must re-encrypt so a refreshed E2EE session key is always honored
+        assertFalse(sentFrames[0].first == sentFrames[1].first)
+        assertTrue(errors.isEmpty())
+    }
+
+    @Test
+    fun outgoingPhotoPreview_marksFailedWhenAllAttemptsGoUnacknowledged() = runBlocking {
+        val refreshCount = AtomicInteger(0)
+        val sendCount = AtomicInteger(0)
+        val statusEvents = mutableListOf<Pair<PhotoTransferState, String?>>()
+        val errors = mutableListOf<String>()
+
+        val succeeded = WifiPhotoTransferManager.deliverOutgoingPhotoPreviewWithRetry(
+            transferId = "ph_unacked_01",
+            peerId = "dev_android13",
+            origBytes = 64_000L,
+            previewBytesSize = 7_000,
+            sha256Prefix = "123456abcdef",
+            previewBundle = byteArrayOf(9, 8, 7, 6),
+            localPeerIdProvider = { "dev_android16" },
+            isAcknowledged = { false },
+            ensureEncryptedChannelReady = { true },
+            refreshPeerChannelForRetry = {
+                refreshCount.incrementAndGet()
+                true
+            },
+            encryptBytesForPeer = { _, _ ->
+                EncryptedPayload(iv = ByteArray(12) { 1 }, ciphertext = ByteArray(16) { 2 })
+            },
+            sendBleFrameWithRoute = { _, _, pref ->
+                assertEquals(GattRoutePreference.BOTH_IF_AVAILABLE, pref)
+                sendCount.incrementAndGet()
+                true
+            },
+            onStatusUpdate = { state, detail -> statusEvents.add(state to detail) },
+            onError = { errors.add(it) },
+            onClearError = {},
+            maxAttempts = 3,
+            retryIntervalMs = 20L,
+            finalWaitMs = 20L,
+            logInfo = {},
+            logError = { _, _ -> }
+        )
+
+        assertFalse("Expected unacknowledged preview to report failure", succeeded)
+        assertEquals(3, sendCount.get())
+        assertEquals(2, refreshCount.get())
+        assertEquals(PhotoTransferState.FAILED, statusEvents.last().first)
+        assertEquals("Send failed", statusEvents.last().second)
+        assertEquals("Photo not delivered — tap photo to retry", errors.last())
     }
 }

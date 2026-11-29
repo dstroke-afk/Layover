@@ -161,7 +161,11 @@ fun LayoverNavGraph(
     onStartVideoCallForPeer: (peerId: String, displayName: String, aliases: Collection<String>) -> Unit = { _, _, _ -> },
     onAnswerIncomingCall: () -> Unit = {},
     onDeclineIncomingCall: () -> Unit = {},
-    onDismissVoiceCallBanner: () -> Unit = {}
+    onDismissVoiceCallBanner: () -> Unit = {},
+    onConnectPeerRequest: ((String) -> Unit)? = null,
+    onReconnectByOnlineId: (String) -> String? = { null },
+    peerOnlineKeyResolver: (Collection<String>) -> String? = { null },
+    onOpenChatPeer: (String) -> Unit = {}
 ) {
     val toggleBlockPeer = { rawPeerId: String ->
         val queryAliases = PeerAliasRegistry.resolveStableIdentifiers(rawPeerId).ifEmpty { setOf(rawPeerId.trim()) }
@@ -312,6 +316,10 @@ fun LayoverNavGraph(
                 uiState = uiState,
                 initialSearchActive = uiState.isSearchActive,
                 onConnectPeer = { peerId ->
+                    if (onConnectPeerRequest != null) {
+                        onConnectPeerRequest(peerId)
+                        return@PeopleAroundScreen
+                    }
                     val queryAliases = PeerAliasRegistry.resolveAliases(peerId) + peerId
                     val matchingPeers = uiState.nearbyPeers.filter { peer ->
                         queryAliases.any { q ->
@@ -320,9 +328,7 @@ fun LayoverNavGraph(
                         }
                     }
                     val targetPeer = matchingPeers.firstOrNull()
-                    if (targetPeer?.status == ConnectionStatus.REQUESTED ||
-                        targetPeer?.status == ConnectionStatus.ACCEPTED
-                    ) {
+                    if (targetPeer?.status == ConnectionStatus.ACCEPTED) {
                         return@PeopleAroundScreen
                     }
                     PeerAliasRegistry.linkAliases(
@@ -348,7 +354,15 @@ fun LayoverNavGraph(
                     onUpdateUiState(uiState.copy(nearbyPeers = updatedPeers))
                 },
                 onOpenChat = { peerId ->
+                    onOpenChatPeer(peerId)
                     navController.navigate(LayoverRoute.Chat.createRoute(peerId))
+                },
+                onReconnectByOnlineId = { rawOnlineKey ->
+                    val reconnectedPeerId = onReconnectByOnlineId(rawOnlineKey)
+                    if (!reconnectedPeerId.isNullOrBlank()) {
+                        onOpenChatPeer(reconnectedPeerId)
+                        navController.navigate(LayoverRoute.Chat.createRoute(reconnectedPeerId))
+                    }
                 },
                 onToggleBlockPeer = toggleBlockPeer,
                 onToggleMutePeer = toggleMutePeer,
@@ -383,6 +397,11 @@ fun LayoverNavGraph(
             arguments = listOf(navArgument("peerId") { type = NavType.StringType })
         ) { backStackEntry ->
             val peerId = backStackEntry.arguments?.getString("peerId") ?: ""
+            androidx.compose.runtime.LaunchedEffect(peerId) {
+                if (peerId.isNotBlank()) {
+                    onOpenChatPeer(peerId)
+                }
+            }
             val queryAliases = PeerAliasRegistry.resolveAliases(peerId) + peerId
             val matchingPeers = uiState.nearbyPeers.filter { p ->
                 queryAliases.any { q ->
@@ -580,26 +599,30 @@ fun LayoverNavGraph(
                 .firstNotNullOfOrNull { it.age?.takeIf { ageVal -> ageVal > 0 } }
             val resolvedPeerGender = matchingTargetPeers
                 .firstNotNullOfOrNull { it.gender }
-            val enrichedTargetPeer = targetPeer?.copy(
-                age = targetPeer.age ?: resolvedPeerAge,
-                gender = targetPeer.gender ?: resolvedPeerGender
-            )
 
             val peerProfileStableIds = listOfNotNull(
                 targetPeerId.takeIf { it.isNotBlank() },
                 targetPeer?.id?.takeIf { it.isNotBlank() },
                 targetPeer?.handle?.takeIf { it.isNotBlank() }
             )
-            val peerBlocked = PeerAliasRegistry.matchesBlocklist(peerProfileStableIds, uiState.blockedPeerIds)
-            val peerBlockedByPeer = PeerAliasRegistry.matchesBlocklist(peerProfileStableIds, uiState.blockedByPeerIds)
-
-            val peerProfileContext = LocalContext.current
-            val resolvedTargetId = targetPeer?.id?.takeIf { it.isNotBlank() } ?: targetPeerId
             val peerProfileAliases = remember(targetPeerId, targetPeer?.id, targetPeer?.handle) {
                 (PeerAliasRegistry.resolveStableIdentifiers(peerProfileStableIds) + peerProfileStableIds)
                     .filter { it.isNotBlank() }
                     .toSet()
             }
+            val resolvedPeerOnlineKey = matchingTargetPeers
+                .firstNotNullOfOrNull { it.onlineKey?.takeIf { key -> key.isNotBlank() } }
+                ?: peerOnlineKeyResolver(peerProfileAliases + listOfNotNull(targetPeer?.displayName))
+            val enrichedTargetPeer = targetPeer?.copy(
+                age = targetPeer.age ?: resolvedPeerAge,
+                gender = targetPeer.gender ?: resolvedPeerGender,
+                onlineKey = targetPeer.onlineKey ?: resolvedPeerOnlineKey
+            )
+            val peerBlocked = PeerAliasRegistry.matchesBlocklist(peerProfileStableIds, uiState.blockedPeerIds)
+            val peerBlockedByPeer = PeerAliasRegistry.matchesBlocklist(peerProfileStableIds, uiState.blockedByPeerIds)
+
+            val peerProfileContext = LocalContext.current
+            val resolvedTargetId = targetPeer?.id?.takeIf { it.isNotBlank() } ?: targetPeerId
             val currentAvatarDigest = remember(targetAvatarBytes) {
                 com.intj.layover.wifi.PeerDpCacheStore.computeAvatarDigest(targetAvatarBytes)
             }

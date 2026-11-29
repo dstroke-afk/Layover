@@ -11,12 +11,20 @@ import android.util.Base64
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.intj.layover.calling.CallMediaType
+import com.intj.layover.calling.DialTargetValidationResult
+import com.intj.layover.calling.MissedCallEvent
+import com.intj.layover.calling.MissedCallPolicy
 import com.intj.layover.calling.OnlineIdentity
 import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.calling.OnlineVoiceCallController
+import com.intj.layover.calling.PeerSearchAndReconnectPolicy
 import com.intj.layover.calling.VoiceCallE2eeHandshake
+import com.intj.layover.data.ChatMessageEntity
+import com.intj.layover.data.KnownPeerEntity
+import com.intj.layover.data.LayoverDatabase
 import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.ChatMessage
+import com.intj.layover.model.ChatMessageType
 import com.intj.layover.model.ConnectionStatus
 import com.intj.layover.model.GenderOption
 import com.intj.layover.model.LayoverUiState
@@ -94,7 +102,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     }
                     val deliveredAtPart = msg.deliveredAtMillis?.toString() ?: ""
                     val seenAtPart = msg.seenAtMillis?.toString() ?: ""
-                    lines.add("$base|$photoPart|${msg.deliveryStatus.name}|$deliveredAtPart|$seenAtPart")
+                    lines.add("$base|$photoPart|${msg.deliveryStatus.name}|$deliveredAtPart|$seenAtPart|${msg.messageType.name}")
                 }
             }
             return lines.joinToString("\n")
@@ -157,6 +165,10 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                         ?: defaultStatus
                     val deliveredAtMillis = parts.getOrNull(13)?.takeIf { it.isNotBlank() }?.toLongOrNull()
                     val seenAtMillis = parts.getOrNull(14)?.takeIf { it.isNotBlank() }?.toLongOrNull()
+                    val messageType = parts.getOrNull(15)
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { runCatching { ChatMessageType.valueOf(it) }.getOrNull() }
+                        ?: ChatMessageType.TEXT
                     if (peerKey.isNotBlank() && msgId.isNotBlank()) {
                         val list = result.getOrPut(peerKey) { mutableListOf() }
                         if (list.none { it.id == msgId }) {
@@ -172,7 +184,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                     photoAttachment = photoAttachment,
                                     deliveryStatus = deliveryStatus,
                                     deliveredAtMillis = deliveredAtMillis,
-                                    seenAtMillis = seenAtMillis
+                                    seenAtMillis = seenAtMillis,
+                                    messageType = messageType
                                 )
                             )
                         }
@@ -368,6 +381,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     val bleDiscoveryManager: BleDiscoveryManager
     val bleTransport: BleProximityTransport
     val peerDpCacheStore = PeerDpCacheStore(appContext)
+    val database: LayoverDatabase = LayoverDatabase.getInstance(appContext)
+    private val chatMessageDao = database.chatMessageDao()
+    private val knownPeerDao = database.knownPeerDao()
     val wifiPhotoTransferManager: WifiPhotoTransferManager
     val onlineVoiceCallController: OnlineVoiceCallController
     val notificationEvaluator = NotificationEligibilityEvaluator()
@@ -393,11 +409,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     private val _uiState: MutableStateFlow<LayoverUiState>
     val uiState: StateFlow<LayoverUiState>
 
-    private val _incomingRequestPeer = MutableStateFlow<Pair<String, String>?>(null)
-    val incomingRequestPeer: StateFlow<Pair<String, String>?> = _incomingRequestPeer.asStateFlow()
+    private val connectionEventSeq = java.util.concurrent.atomic.AtomicLong(0L)
 
-    private val _acceptedRequestPeer = MutableStateFlow<String?>(null)
-    val acceptedRequestPeer: StateFlow<String?> = _acceptedRequestPeer.asStateFlow()
+    private val _incomingRequestPeer = MutableStateFlow<IncomingConnectionRequestUi?>(null)
+    val incomingRequestPeer: StateFlow<IncomingConnectionRequestUi?> = _incomingRequestPeer.asStateFlow()
+
+    private val _acceptedRequestPeer = MutableStateFlow<AcceptedConnectionRequestUi?>(null)
+    val acceptedRequestPeer: StateFlow<AcceptedConnectionRequestUi?> = _acceptedRequestPeer.asStateFlow()
 
     private val _isAppInForeground = MutableStateFlow(false)
     val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
@@ -451,7 +469,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             onPeerIdentityKeyVerified = { onlineKey, identityPubKeyB64 ->
                 pinPeerIdentityPublicKey(onlineKey, identityPubKeyB64)
             },
-            onLocalIdentityReady = { identity -> handleLocalOnlineIdentityReady(identity) }
+            onLocalIdentityReady = { identity -> handleLocalOnlineIdentityReady(identity) },
+            onMissedIncomingCall = { event -> recordMissedIncomingCall(event) }
         )
 
         val savedDeviceId = prefs.getString("device_id", null) ?: run {
@@ -679,6 +698,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
         registerBluetoothReceiver()
         wireTransportCollectors()
+        hydrateHistoryAndKnownPeersFromRoom()
         // Phase 2 online WebRTC E2EE voice calling: restore/generate persisted online_key & register
         onlineVoiceCallController.syncUsernameAndConnect(if (usernameAlreadySet) savedName else "")
         _isRuntimeReady.value = true
@@ -723,6 +743,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             _activeChatPeerId.value = null
         } else {
             _activeChatPeerId.value?.let { activePeer ->
+                clearMissedCallsForPeer(activePeer)
                 sendPendingSeenAcksForChat(activePeer)
             }
         }
@@ -739,9 +760,96 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 listOfNotNull(clean, matchedPeer?.id, matchedPeer?.handle, matchedPeer?.displayName)
             )
             _uiState.update { it.copy(unreadCountsByPeerId = updatedUnread) }
+            clearMissedCallsForPeer(clean)
             if (_isAppInForeground.value) {
                 sendPendingSeenAcksForChat(clean)
             }
+        }
+    }
+
+    /**
+     * Marks all unseen missed-call entries for [peerId] (and its resolved stable/online aliases)
+     * as seen in both in-memory UI state and Room/SharedPreferences persistence, immediately
+     * clearing the "Missed call" subtext on PeopleAroundScreen and dismissing peer notifications.
+     */
+    fun clearMissedCallsForPeer(peerId: String) {
+        val clean = peerId.trim()
+        if (clean.isEmpty()) return
+
+        val stateSnapshot = _uiState.value
+        val matchedPeers = findAllMatchingPeers(stateSnapshot.nearbyPeers, clean)
+        val candidateOnlineKeys = LinkedHashSet<String>()
+        fun collectOnlineKey(alias: String?) {
+            if (alias.isNullOrBlank()) return
+            peerOnlineKeyByAlias[alias.trim().lowercase()]?.let { candidateOnlineKeys.add(it.lowercase()) }
+        }
+        collectOnlineKey(clean)
+        matchedPeers.forEach { peer ->
+            peer.onlineKey?.trim()?.takeIf { it.isNotEmpty() }?.let { candidateOnlineKeys.add(it.lowercase()) }
+            collectOnlineKey(peer.id)
+            collectOnlineKey(peer.handle)
+        }
+
+        val targetAliases = LinkedHashSet<String>()
+        fun addIfNotBlank(value: String?) {
+            if (!value.isNullOrBlank()) targetAliases.add(value.trim())
+        }
+        addIfNotBlank(clean)
+        PeerAliasRegistry.resolveStableIdentifiers(clean).forEach { addIfNotBlank(it) }
+        matchedPeers.forEach { peer ->
+            addIfNotBlank(peer.id)
+            addIfNotBlank(peer.handle)
+            PeerAliasRegistry.resolveStableIdentifiers(peer.id).forEach { addIfNotBlank(it) }
+            if (peer.handle.isNotBlank()) {
+                PeerAliasRegistry.resolveStableIdentifiers(peer.handle).forEach { addIfNotBlank(it) }
+            }
+        }
+        candidateOnlineKeys.forEach { onlineKey ->
+            addIfNotBlank("peer_online_$onlineKey")
+            peerOnlineKeyByAlias.entries
+                .filter { it.value.equals(onlineKey, ignoreCase = true) && PeerAliasRegistry.isStablePeerIdentifier(it.key) }
+                .forEach { addIfNotBlank(it.key) }
+        }
+
+        targetAliases.forEach { alias ->
+            LayoverNotificationManager.cancelMissedCallNotification(appContext, alias)
+        }
+
+        val seenAtMillis = System.currentTimeMillis()
+        var markedIds: Set<String> = emptySet()
+        _uiState.update { state ->
+            val result = MissedCallPolicy.markMissedCallsSeenForPeer(
+                chatMessages = state.chatMessages,
+                peerAliases = targetAliases,
+                seenAtMillis = seenAtMillis
+            )
+            if (result.modified) {
+                markedIds = result.markedMessageIds
+                persistChatHistory(result.updatedChatMessages)
+                state.copy(chatMessages = result.updatedChatMessages)
+            } else {
+                state
+            }
+        }
+
+        val normalizedKeys = targetAliases.map { it.lowercase() }.distinct()
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                if (markedIds.isNotEmpty()) {
+                    chatMessageDao.markMissedCallsSeenByIds(markedIds.toList(), seenAtMillis)
+                }
+                if (normalizedKeys.isNotEmpty()) {
+                    chatMessageDao.markMissedCallsSeenForPeerKeys(normalizedKeys, seenAtMillis)
+                }
+            }.onFailure { err ->
+                LayoverFileLogger.logError("Room: failed to mark missed calls seen for peerId=$clean", err)
+            }
+        }
+
+        if (markedIds.isNotEmpty()) {
+            LayoverFileLogger.log(
+                "Cleared missed call indicator for peerId=$clean: markedIds=$markedIds, aliases=$targetAliases"
+            )
         }
     }
 
@@ -872,25 +980,29 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         if (matchedPeers.isNotEmpty()) {
             val matchedIds = matchedPeers.map { it.id }.toSet()
             _uiState.update { current ->
-                current.copy(
-                    nearbyPeers = canonicalDeduplicatePeers(
-                        current.nearbyPeers.map { peer ->
-                            if (peer.id in matchedIds) {
-                                peer.copy(
-                                    onlineKey = normalizedKey,
-                                    onlinePublicKey = peerPinnedPublicKeyByOnlineKey[normalizedKey]
-                                        ?: canonicalPubKey
-                                        ?: peer.onlinePublicKey
-                                )
-                            } else {
-                                peer
-                            }
+                val updatedPeers = canonicalDeduplicatePeers(
+                    current.nearbyPeers.map { peer ->
+                        if (peer.id in matchedIds) {
+                            peer.copy(
+                                onlineKey = normalizedKey,
+                                onlinePublicKey = peerPinnedPublicKeyByOnlineKey[normalizedKey]
+                                    ?: canonicalPubKey
+                                    ?: peer.onlinePublicKey
+                            )
+                        } else {
+                            peer
                         }
-                    )
+                    }
                 )
+                updatedPeers
+                    .filter { it.id in matchedIds || it.onlineKey.equals(normalizedKey, ignoreCase = true) }
+                    .forEach { persistKnownPeerToRoom(it) }
+                current.copy(nearbyPeers = updatedPeers)
             }
         }
     }
+
+    fun resolvePeerOnlineKey(aliases: Collection<String>): String? = lookupPeerOnlineKey(aliases)
 
     private fun lookupPeerOnlineKey(aliases: Collection<String>): String? {
         for (raw in aliases) {
@@ -1363,6 +1475,41 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         }
     }
 
+    fun requestConnectionToPeer(peerId: String) {
+        if (peerId.isBlank()) return
+        val currentPeers = _uiState.value.nearbyPeers
+        val matchingPeers = findAllMatchingPeers(currentPeers, peerId)
+        val targetPeer = matchingPeers.firstOrNull()
+        if (targetPeer?.status == ConnectionStatus.ACCEPTED) {
+            return
+        }
+        PeerAliasRegistry.linkAliases(
+            listOfNotNull(
+                peerId,
+                targetPeer?.id,
+                targetPeer?.handle?.ifEmpty { null },
+                targetPeer?.displayName?.ifEmpty { null }
+            )
+        )
+        val targetId = targetPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
+        bleTransport.sendConnectionRequest(targetId)
+        bleDiscoveryManager.updatePeerStatus(targetId, ConnectionStatus.REQUESTED)
+
+        _uiState.update { state ->
+            val matchedIds = findAllMatchingPeers(state.nearbyPeers, targetId).map { it.id }.toSet()
+            val updatedPeers = canonicalDeduplicatePeers(
+                state.nearbyPeers.map { peer ->
+                    if (peer.id in matchedIds && peer.status != ConnectionStatus.ACCEPTED) {
+                        peer.copy(status = ConnectionStatus.REQUESTED)
+                    } else {
+                        peer
+                    }
+                }
+            )
+            state.copy(nearbyPeers = updatedPeers)
+        }
+    }
+
     fun acceptIncomingRequest(peerId: String, displayName: String) {
         LayoverFileLogger.log("Accepted connection request from peerId=$peerId ($displayName)")
         _incomingRequestPeer.value = null
@@ -1443,8 +1590,25 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         val current = _incomingRequestPeer.value
         _incomingRequestPeer.value = null
         if (current != null) {
-            notificationEvaluator.clearRequestDedupe(current.first, current.second)
-            LayoverNotificationManager.cancelConnectionRequestNotification(appContext, current.first)
+            notificationEvaluator.clearRequestDedupe(current.peerId, current.displayName)
+            LayoverNotificationManager.cancelConnectionRequestNotification(appContext, current.peerId)
+            _uiState.update { state ->
+                val matchedIds = findAllMatchingPeers(state.nearbyPeers, current.peerId, current.displayName)
+                    .map { it.id }
+                    .toSet()
+                if (matchedIds.isEmpty()) {
+                    state
+                } else {
+                    val updatedPeers = state.nearbyPeers.map { p ->
+                        if (p.id in matchedIds && p.status == ConnectionStatus.REQUESTED) {
+                            p.copy(status = ConnectionStatus.NONE)
+                        } else {
+                            p
+                        }
+                    }
+                    state.copy(nearbyPeers = canonicalDeduplicatePeers(updatedPeers))
+                }
+            }
         }
     }
 
@@ -1475,6 +1639,248 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         }.onFailure { err ->
             LayoverFileLogger.logError("Failed to persist chat history", err)
         }
+        syncChatHistoryToRoom(chatMessages)
+    }
+
+    private fun syncChatHistoryToRoom(chatMessages: Map<String, List<ChatMessage>>) {
+        val snapshot = chatMessages.entries.flatMap { (peerKey, list) ->
+            if (peerKey.isBlank()) emptyList()
+            else list.map { msg -> ChatMessageEntity.fromChatMessage(peerKey, msg) }
+        }
+        if (snapshot.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                chatMessageDao.upsertMessages(snapshot)
+            }.onFailure { err ->
+                LayoverFileLogger.logError("Room: failed to upsert chat history", err)
+            }
+        }
+    }
+
+    private fun persistKnownPeerToRoom(peer: NearbyPeer) {
+        if (peer.id.isBlank()) return
+        val entity = KnownPeerEntity.fromNearbyPeer(peer)
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                knownPeerDao.upsertPeer(entity)
+            }.onFailure { err ->
+                LayoverFileLogger.logError("Room: failed to upsert known peer ${peer.id}", err)
+            }
+        }
+    }
+
+    private fun hydrateHistoryAndKnownPeersFromRoom() {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val roomMessages = chatMessageDao.getAllMessages()
+                val roomPeers = knownPeerDao.getAllPeers()
+
+                if (roomMessages.isNotEmpty()) {
+                    _uiState.update { current ->
+                        val merged = current.chatMessages.mapValues { it.value.toMutableList() }.toMutableMap()
+                        var changed = false
+                        for (entity in roomMessages) {
+                            val bucket = merged.getOrPut(entity.peerKey) { mutableListOf() }
+                            val roomMsg = entity.toChatMessage()
+                            val existingIdx = bucket.indexOfFirst { it.id == entity.id }
+                            if (existingIdx < 0) {
+                                bucket.add(roomMsg)
+                                changed = true
+                            } else {
+                                val existing = bucket[existingIdx]
+                                if (existing.isMissedCall &&
+                                    !MissedCallPolicy.isMissedCallSeen(existing) &&
+                                    MissedCallPolicy.isMissedCallSeen(roomMsg)
+                                ) {
+                                    bucket[existingIdx] = existing.copy(
+                                        deliveryStatus = MessageDeliveryStatus.SEEN,
+                                        seenAtMillis = roomMsg.seenAtMillis ?: existing.seenAtMillis
+                                    )
+                                    changed = true
+                                }
+                            }
+                        }
+                        if (changed) {
+                            val sortedMap = merged.mapValues { (_, list) ->
+                                list.sortedBy { it.timestampMillis }
+                            }
+                            current.copy(chatMessages = sortedMap)
+                        } else {
+                            current
+                        }
+                    }
+                } else {
+                    // Backfill Room on first run from any existing SharedPreferences chat history
+                    syncChatHistoryToRoom(_uiState.value.chatMessages)
+                }
+
+                if (roomPeers.isNotEmpty()) {
+                    val hydratedPeers = roomPeers.map { entity ->
+                        val base = entity.toNearbyPeer()
+                        base.onlineKey?.let { ok ->
+                            peerOnlineKeyByAlias[base.id.lowercase()] = ok
+                            if (base.handle.isNotBlank()) peerOnlineKeyByAlias[base.handle.lowercase()] = ok
+                            if (base.displayName.isNotBlank()) {
+                                peerDisplayNameByOnlineKey[ok] = base.displayName
+                            }
+                        }
+                        base
+                    }
+                    _uiState.update { current ->
+                        val combined = canonicalDeduplicatePeers(current.nearbyPeers + hydratedPeers)
+                        current.copy(nearbyPeers = combined)
+                    }
+                }
+            }.onFailure { err ->
+                LayoverFileLogger.logError("Room: failed to hydrate chat history / known peers", err)
+            }
+        }
+    }
+
+    /**
+     * Records a missed incoming call (timeout or caller hangup before answer) into Room chat
+     * history and active UI state so both ChatScreen and PeopleAroundScreen immediately reflect it.
+     */
+    internal fun recordMissedIncomingCall(event: MissedCallEvent) {
+        val normalizedKey = event.callerOnlineKey.trim().lowercase()
+        if (normalizedKey.isEmpty()) return
+
+        val stateSnapshot = _uiState.value
+        val aliasMatches = peerOnlineKeyByAlias.entries
+            .filter { it.value.equals(normalizedKey, ignoreCase = true) }
+            .map { it.key }
+        val existingPeer = stateSnapshot.nearbyPeers.firstOrNull { peer ->
+            peer.onlineKey.equals(normalizedKey, ignoreCase = true) ||
+                aliasMatches.any { alias ->
+                    peer.id.equals(alias, ignoreCase = true) ||
+                        peer.handle.equals(alias, ignoreCase = true)
+                }
+        }
+
+        val resolvedPeer = existingPeer ?: PeerSearchAndReconnectPolicy.buildReconnectedPeer(
+            normalizedOnlineKey = normalizedKey,
+            displayNameOverride = event.callerDisplayName
+        )
+        val canonicalPeerId = resolvedPeer.id
+        val baseMissedMessage = MissedCallPolicy.buildMissedCallMessage(
+            event = event,
+            senderId = canonicalPeerId
+        )
+        val alreadyViewingPeerChat = isPeerCurrentlyViewedInChat(canonicalPeerId, resolvedPeer)
+        val missedMessage = if (alreadyViewingPeerChat) {
+            baseMissedMessage.copy(
+                deliveryStatus = MessageDeliveryStatus.SEEN,
+                seenAtMillis = baseMissedMessage.timestampMillis
+            )
+        } else {
+            baseMissedMessage
+        }
+
+        recordPeerOnlineKey(
+            aliases = listOfNotNull(canonicalPeerId, resolvedPeer.handle, resolvedPeer.displayName),
+            onlineKey = normalizedKey,
+            displayName = resolvedPeer.displayName
+        )
+        recordAcceptedPeer(canonicalPeerId, resolvedPeer.handle, resolvedPeer.displayName)
+        persistKnownPeerToRoom(resolvedPeer)
+
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                chatMessageDao.upsertMessage(
+                    ChatMessageEntity.fromChatMessage(canonicalPeerId, missedMessage)
+                )
+            }.onFailure { err ->
+                LayoverFileLogger.logError("Room: failed to persist missed call message", err)
+            }
+        }
+
+        _uiState.update { current ->
+            val updatedPeers = if (existingPeer == null) {
+                canonicalDeduplicatePeers(current.nearbyPeers + resolvedPeer)
+            } else {
+                current.nearbyPeers
+            }
+            val targetKeys = buildSet {
+                add(canonicalPeerId)
+                if (resolvedPeer.handle.isNotBlank()) add(resolvedPeer.handle)
+                addAll(PeerAliasRegistry.resolveAliases(canonicalPeerId))
+            }.filter { it.isNotBlank() }
+
+            val updatedChat = current.chatMessages.toMutableMap()
+            var changed = false
+            for (key in targetKeys) {
+                val list = updatedChat[key]?.toMutableList() ?: mutableListOf()
+                if (list.none { it.id == missedMessage.id }) {
+                    list.add(missedMessage)
+                    list.sortBy { it.timestampMillis }
+                    updatedChat[key] = list
+                    changed = true
+                }
+            }
+            if (changed) {
+                persistChatHistory(updatedChat)
+            }
+            current.copy(
+                nearbyPeers = updatedPeers,
+                chatMessages = updatedChat
+            )
+        }
+
+        LayoverFileLogger.log(
+            "MissedCall logged to Room & chat history: peerId=$canonicalPeerId, " +
+                "callId=${event.callId}, media=${event.callMediaType}, reason=${event.reason}"
+        )
+    }
+
+    /**
+     * Reconnects with a peer using their Online ID (including after app reinstall/re-registration).
+     * Persists the reconnected peer in Room and refreshes signaling connectivity so chat and
+     * online voice/video calls work immediately.
+     */
+    fun reconnectPeerByOnlineId(rawOnlineId: String): NearbyPeer? {
+        val selfOnlineKey = _uiState.value.userProfile.onlineKey
+        val validation = OnlineIdentityRules.validateDialTarget(rawOnlineId, selfOnlineKey)
+        if (validation !is DialTargetValidationResult.Valid) {
+            LayoverFileLogger.log("Reconnect by Online ID rejected: ${(validation as DialTargetValidationResult.Invalid).reason}")
+            return null
+        }
+        val normalizedKey = validation.normalizedTargetKey
+        // Clear any stale pinned key for this online ID so a peer who reinstalled / re-registered
+        // can complete a fresh verified E2EE handshake cleanly.
+        if (peerPinnedPublicKeyByOnlineKey.remove(normalizedKey) != null) {
+            persistPeerOnlineKeys()
+        }
+
+        val currentPeers = _uiState.value.nearbyPeers
+        val existingExact = currentPeers.firstOrNull { peer ->
+            peer.onlineKey.equals(normalizedKey, ignoreCase = true)
+        }
+        val reconnectedPeer = PeerSearchAndReconnectPolicy.buildReconnectedPeer(
+            normalizedOnlineKey = normalizedKey,
+            existingPeer = existingExact
+        )
+
+        recordPeerOnlineKey(
+            aliases = listOfNotNull(reconnectedPeer.id, reconnectedPeer.handle, reconnectedPeer.displayName),
+            onlineKey = normalizedKey,
+            displayName = reconnectedPeer.displayName
+        )
+        recordAcceptedPeer(reconnectedPeer.id, reconnectedPeer.handle, reconnectedPeer.displayName)
+        persistKnownPeerToRoom(reconnectedPeer)
+
+        _uiState.update { current ->
+            val updatedList = canonicalDeduplicatePeers(
+                current.nearbyPeers.filterNot {
+                    it.id.equals(reconnectedPeer.id, ignoreCase = true) ||
+                        it.onlineKey.equals(normalizedKey, ignoreCase = true)
+                } + reconnectedPeer
+            )
+            current.copy(nearbyPeers = updatedList)
+        }
+
+        onlineVoiceCallController.reconnectNow()
+        LayoverFileLogger.log("Reconnected peer by Online ID: peerId=${reconnectedPeer.id}")
+        return reconnectedPeer
     }
 
     /**
@@ -1536,6 +1942,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             result = computed
             if (computed.removedMessages.isNotEmpty()) {
                 persistChatHistory(computed.updatedChatMessages)
+                scope.launch(Dispatchers.IO) {
+                    runCatching { chatMessageDao.deleteMessageById(msgId) }
+                }
                 state.copy(chatMessages = computed.updatedChatMessages)
             } else {
                 state
@@ -1849,15 +2258,18 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         if (peerId.isBlank()) return
         LayoverNotificationManager.cancelConnectionRequestNotification(appContext, peerId)
         notificationEvaluator.clearRequestDedupe(peerId, displayName)
-        if (bleTransport.isPeerIdentifierBlocked(peerId, displayName)) return
+        val isBlocked = bleTransport.isPeerIdentifierBlocked(peerId, displayName)
+        if (!ConnectionRequestPolicy.shouldSurfaceIncomingConnectionRequest(isBlocked)) return
 
         val state = _uiState.value
         val existingPeer = findMatchingPeer(state.nearbyPeers, peerId, displayName)
-        if (existingPeer?.status == ConnectionStatus.ACCEPTED) return
-
         val resolvedName = existingPeer?.displayName?.takeIf { it.isNotBlank() }
             ?: displayName.ifBlank { "Layover Peer" }
-        _incomingRequestPeer.value = Pair(existingPeer?.id ?: peerId, resolvedName)
+        _incomingRequestPeer.value = IncomingConnectionRequestUi(
+            peerId = existingPeer?.id?.takeIf { it.isNotBlank() } ?: peerId,
+            displayName = resolvedName,
+            requestSeq = connectionEventSeq.incrementAndGet()
+        )
     }
 
     private fun recordAcceptedPeer(vararg identifiers: String?) {
@@ -1866,6 +2278,14 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         val updated = acceptedPeerIds + expanded
         acceptedPeerIds = updated
         prefs.edit().putStringSet(KEY_ACCEPTED_PEER_IDS, updated).apply()
+        val matched = _uiState.value.nearbyPeers.firstOrNull { peer ->
+            expanded.any { id ->
+                peer.id.equals(id, ignoreCase = true) || peer.handle.equals(id, ignoreCase = true)
+            }
+        }
+        if (matched != null) {
+            persistKnownPeerToRoom(matched.copy(status = ConnectionStatus.ACCEPTED))
+        }
     }
 
     private fun removeAcceptedPeer(vararg identifiers: String?) {
@@ -2283,15 +2703,14 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
         scope.launch {
             bleTransport.incomingConnectionRequestFlow.collect { (peerId, displayName) ->
-                if (bleTransport.isPeerIdentifierBlocked(peerId, displayName)) {
+                val isBlocked = bleTransport.isPeerIdentifierBlocked(peerId, displayName)
+                if (!ConnectionRequestPolicy.shouldSurfaceIncomingConnectionRequest(isBlocked)) {
                     LayoverFileLogger.log("Dropped CONNECTION_REQUEST for blocked peer: id=$peerId, name=$displayName")
                     return@collect
                 }
 
                 LayoverFileLogger.log("Incoming CONNECTION_REQUEST in runtime: id=$peerId, name=$displayName")
 
-                var resolvedPeerId = peerId
-                var resolvedName = displayName.ifBlank { "Layover Peer" }
                 val cachedMeta = lookupCachedPeerMeta(peerId, displayName)
 
                 _uiState.update { state ->
@@ -2301,33 +2720,29 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                             matchedPeers.flatMap { listOfNotNull(it.id, it.handle.ifEmpty { null }, it.displayName.ifEmpty { null }) }
                     )
                     val updatedPeers = if (matchedPeers.isEmpty()) {
+                        val fallbackName = displayName.ifBlank { cachedMeta?.displayName ?: "Layover Peer" }
                         state.nearbyPeers + NearbyPeer(
                             id = peerId,
-                            displayName = resolvedName,
+                            displayName = fallbackName,
                             handle = peerId,
                             gender = cachedMeta?.gender,
                             age = cachedMeta?.age,
                             status = ConnectionStatus.REQUESTED,
                             avatar = PeerAvatar(
                                 peerId = peerId,
-                                initials = resolvedName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("").ifEmpty { "?" },
+                                initials = fallbackName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("").ifEmpty { "?" },
                                 avatarBase64OrBytes = cachedMeta?.avatarBytes
                             )
                         )
                     } else {
                         val primaryMatch = matchedPeers.first()
-                        resolvedPeerId = if (peerId.startsWith("dev_", ignoreCase = true)) {
-                            peerId
-                        } else {
-                            primaryMatch.id.ifBlank { peerId }
-                        }
-                        resolvedName = displayName.ifBlank { primaryMatch.displayName.ifBlank { "Layover Peer" } }
+                        val mergedName = displayName.ifBlank { primaryMatch.displayName.ifBlank { cachedMeta?.displayName ?: "Layover Peer" } }
                         val matchedIds = matchedPeers.map { it.id }.toSet()
                         state.nearbyPeers.map { p ->
                             if (p.id in matchedIds) {
                                 p.copy(
                                     handle = peerId.ifEmpty { p.handle },
-                                    displayName = resolvedName,
+                                    displayName = mergedName,
                                     gender = cachedMeta?.gender ?: p.gender,
                                     age = cachedMeta?.age ?: p.age,
                                     status = if (p.status == ConnectionStatus.ACCEPTED) ConnectionStatus.ACCEPTED else ConnectionStatus.REQUESTED,
@@ -2345,9 +2760,28 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     state.copy(nearbyPeers = canonicalDeduplicatePeers(updatedPeers))
                 }
 
-                _incomingRequestPeer.value = Pair(resolvedPeerId, resolvedName)
-
                 val currentState = _uiState.value
+                val resolvedMatch = findMatchingPeer(currentState.nearbyPeers, peerId, displayName)
+                val resolvedPeerId = if (peerId.startsWith("dev_", ignoreCase = true)) {
+                    peerId
+                } else {
+                    resolvedMatch?.id?.takeIf { it.isNotBlank() } ?: peerId
+                }
+                val resolvedName = displayName.ifBlank {
+                    resolvedMatch?.displayName?.takeIf { it.isNotBlank() }
+                        ?: cachedMeta?.displayName?.takeIf { it.isNotBlank() }
+                        ?: "Layover Peer"
+                }
+
+                // Always update the incoming connection request UI state with a fresh monotonic
+                // sequence number so non-blocked requests always surface cleanly even when GATT
+                // is already connected or PROFILE_SYNC is concurrently updating peer metadata.
+                _incomingRequestPeer.value = IncomingConnectionRequestUi(
+                    peerId = resolvedPeerId,
+                    displayName = resolvedName,
+                    requestSeq = connectionEventSeq.incrementAndGet()
+                )
+
                 val decision = notificationEvaluator.evaluateConnectionRequest(
                     isSetupComplete = _hasSetUsername.value,
                     localDisplayName = currentState.userProfile.displayName,
@@ -2378,25 +2812,70 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
         scope.launch {
             bleTransport.incomingConnectionAcceptFlow.collect { peerId ->
+                if (bleTransport.isPeerIdentifierBlocked(peerId)) {
+                    LayoverFileLogger.log("Dropped CONNECTION_ACCEPT for blocked peer: id=$peerId")
+                    return@collect
+                }
                 LayoverFileLogger.log("Incoming CONNECTION_ACCEPT in runtime: peerId=$peerId")
+                val cachedMeta = lookupCachedPeerMeta(peerId)
                 val existingPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
                 PeerAliasRegistry.linkAliases(
                     listOf(peerId) + existingPeers.flatMap { listOfNotNull(it.id, it.handle.ifEmpty { null }, it.displayName.ifEmpty { null }) }
                 )
                 val existingPeer = existingPeers.firstOrNull()
-                recordAcceptedPeer(peerId, existingPeer?.id, existingPeer?.handle, existingPeer?.displayName)
                 notificationEvaluator.clearRequestDedupe(peerId, existingPeer?.id, existingPeer?.displayName)
                 LayoverNotificationManager.cancelConnectionRequestNotification(appContext, peerId)
                 bleDiscoveryManager.updatePeerStatus(peerId, ConnectionStatus.ACCEPTED)
-                _acceptedRequestPeer.value = peerId
 
                 _uiState.update { state ->
-                    val matchedIds = findAllMatchingPeers(state.nearbyPeers, peerId).map { it.id }.toSet()
-                    val updatedPeers = state.nearbyPeers.map { p ->
-                        if (p.id in matchedIds) p.copy(status = ConnectionStatus.ACCEPTED) else p
+                    val matchedPeers = findAllMatchingPeers(state.nearbyPeers, peerId)
+                    val matchedIds = matchedPeers.map { it.id }.toSet()
+                    val updatedPeers = if (matchedIds.isEmpty()) {
+                        val fallbackName = cachedMeta?.displayName?.takeIf { it.isNotBlank() } ?: "Layover Peer"
+                        state.nearbyPeers + NearbyPeer(
+                            id = peerId,
+                            displayName = fallbackName,
+                            handle = peerId,
+                            gender = cachedMeta?.gender,
+                            age = cachedMeta?.age,
+                            status = ConnectionStatus.ACCEPTED,
+                            avatar = PeerAvatar(
+                                peerId = peerId,
+                                initials = fallbackName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("").ifEmpty { "?" },
+                                avatarBase64OrBytes = cachedMeta?.avatarBytes
+                            )
+                        )
+                    } else {
+                        state.nearbyPeers.map { p ->
+                            if (p.id in matchedIds) p.copy(status = ConnectionStatus.ACCEPTED) else p
+                        }
                     }
                     state.copy(nearbyPeers = canonicalDeduplicatePeers(updatedPeers))
                 }
+
+                val resolvedPeer = findMatchingPeer(_uiState.value.nearbyPeers, peerId)
+                val resolvedAcceptedPeerId = resolvedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
+                val resolvedAcceptedName = ConnectionRequestPolicy.resolveAcceptedPeerDisplayName(
+                    peerDisplayName = resolvedPeer?.displayName,
+                    cachedDisplayName = cachedMeta?.displayName
+                )
+                recordAcceptedPeer(peerId, resolvedAcceptedPeerId, resolvedPeer?.handle, resolvedPeer?.displayName)
+
+                val pendingIncoming = _incomingRequestPeer.value
+                if (ConnectionRequestPolicy.shouldClearPendingIncomingOnAccept(
+                        pendingIncomingPeerId = pendingIncoming?.peerId,
+                        acceptedPeerId = resolvedAcceptedPeerId,
+                        areSamePeer = { a, b -> PeerAliasRegistry.areSamePeer(a, b) }
+                    )
+                ) {
+                    _incomingRequestPeer.value = null
+                }
+
+                _acceptedRequestPeer.value = AcceptedConnectionRequestUi(
+                    peerId = resolvedAcceptedPeerId,
+                    displayName = resolvedAcceptedName,
+                    acceptSeq = connectionEventSeq.incrementAndGet()
+                )
             }
         }
 
@@ -2435,6 +2914,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         scope.launch {
             bleTransport.incomingMessageDeliveredFlow.collect { (peerId, msgIds) ->
                 LayoverFileLogger.log("Incoming MESSAGE_DELIVERED in runtime: peerId=$peerId, msgIds=$msgIds")
+                msgIds.forEach { msgId ->
+                    if (msgId.startsWith("photo_", ignoreCase = true)) {
+                        wifiPhotoTransferManager.onPhotoPreviewAcknowledged(msgId.substring(6))
+                    }
+                }
                 advanceOutgoingMessageDeliveryStatus(
                     msgIds = msgIds,
                     newStatus = MessageDeliveryStatus.DELIVERED
@@ -2445,6 +2929,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         scope.launch {
             bleTransport.incomingMessageSeenFlow.collect { (peerId, msgIds) ->
                 LayoverFileLogger.log("Incoming MESSAGE_SEEN in runtime: peerId=$peerId, msgIds=$msgIds")
+                msgIds.forEach { msgId ->
+                    if (msgId.startsWith("photo_", ignoreCase = true)) {
+                        wifiPhotoTransferManager.onPhotoPreviewAcknowledged(msgId.substring(6))
+                    }
+                }
                 advanceOutgoingMessageDeliveryStatus(
                     msgIds = msgIds,
                     newStatus = MessageDeliveryStatus.SEEN

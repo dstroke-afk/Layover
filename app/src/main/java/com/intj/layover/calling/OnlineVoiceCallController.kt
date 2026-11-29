@@ -161,7 +161,8 @@ class OnlineVoiceCallController(
     private val peerAvatarResolver: (onlineKey: String) -> ResolvedPeerAvatar? = { null },
     private val peerPinnedIdentityKeyResolver: (onlineKey: String) -> String? = { null },
     private val onPeerIdentityKeyVerified: (onlineKey: String, identityPublicKeyBase64: String) -> Unit = { _, _ -> },
-    private val onLocalIdentityReady: (OnlineIdentity) -> Unit = {}
+    private val onLocalIdentityReady: (OnlineIdentity) -> Unit = {},
+    private val onMissedIncomingCall: (MissedCallEvent) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val signalingClient = SignalingWebSocketClient(
@@ -202,6 +203,7 @@ class OnlineVoiceCallController(
     private var pendingVerifiedIncomingInvite: VerifiedIncomingInvite? = null
     private var pendingIncomingMediaType: CallMediaType = CallMediaType.AUDIO
     private val pendingIncomingCandidates = mutableListOf<RemoteIceCandidateData>()
+    private val loggedMissedCallIds = LinkedHashSet<String>()
     private var iceDisconnectGraceJob: Job? = null
     private var ringTimeoutJob: Job? = null
 
@@ -335,6 +337,50 @@ class OnlineVoiceCallController(
         }
     }
 
+    private fun maybeEmitMissedIncomingCall(
+        callerKey: String,
+        reason: MissedCallReason
+    ) {
+        val current = _uiState.value
+        if (!MissedCallPolicy.shouldLogMissedCall(current.callPhase, reason)) return
+        val normalizedCallerKey = callerKey.trim().lowercase(Locale.ROOT)
+        if (normalizedCallerKey.isEmpty()) return
+
+        val callId: String
+        val mediaType: CallMediaType
+        val shouldEmit: Boolean
+        synchronized(pendingLock) {
+            callId = pendingVerifiedIncomingInvite?.callId?.takeIf { it.isNotBlank() }
+                ?: "${normalizedCallerKey}_${System.currentTimeMillis()}"
+            mediaType = pendingIncomingMediaType
+            shouldEmit = loggedMissedCallIds.add(callId)
+            while (loggedMissedCallIds.size > 128) {
+                val oldest = loggedMissedCallIds.firstOrNull() ?: break
+                loggedMissedCallIds.remove(oldest)
+            }
+        }
+        if (!shouldEmit) return
+
+        val callerDisplayName = current.remotePeerName?.takeIf { it.isNotBlank() }
+            ?: peerDisplayNameResolver(normalizedCallerKey)?.takeIf { it.isNotBlank() }
+            ?: PeerSearchAndReconnectPolicy.formatDisplayNameFromOnlineKey(normalizedCallerKey)
+
+        val event = MissedCallEvent(
+            callId = callId,
+            callerOnlineKey = normalizedCallerKey,
+            callerDisplayName = callerDisplayName,
+            callMediaType = mediaType,
+            timestampMillis = System.currentTimeMillis(),
+            reason = reason
+        )
+        LayoverFileLogger.log(
+            "VoiceCall: logging missed incoming call (callId=$callId, reason=$reason, media=$mediaType)"
+        )
+        runCatching { onMissedIncomingCall(event) }.onFailure { err ->
+            LayoverFileLogger.logError("VoiceCall: failed to record missed incoming call", err)
+        }
+    }
+
     private fun startIncomingRingTimeoutTimer(callerKey: String) {
         cancelRingTimeoutTimer()
         ringTimeoutJob = scope.launch {
@@ -344,6 +390,7 @@ class OnlineVoiceCallController(
                 activeRemotePeerKey.equals(callerKey, ignoreCase = true)
             ) {
                 LayoverFileLogger.log("VoiceCall: incoming ring timed out after ${INCOMING_RING_TIMEOUT_MS}ms")
+                maybeEmitMissedIncomingCall(callerKey = callerKey, reason = MissedCallReason.TIMEOUT)
                 resetCallToIdle(banner = null, isPeerOffline = false)
             }
         }
@@ -1041,13 +1088,20 @@ class OnlineVoiceCallController(
                 if (current.callPhase != VoiceCallPhase.IDLE &&
                     fromKey.equals(expectedKey, ignoreCase = true)
                 ) {
+                    val wasIncomingRinging = current.callPhase == VoiceCallPhase.INCOMING_RINGING
+                    if (wasIncomingRinging) {
+                        maybeEmitMissedIncomingCall(
+                            callerKey = fromKey,
+                            reason = MissedCallReason.CALLER_HANGUP
+                        )
+                    }
                     val peerName = current.remotePeerName?.takeIf { it.isNotBlank() } ?: "Peer"
                     val reasonText = when (event.reason?.uppercase(Locale.ROOT)) {
                         "BUSY" -> "$peerName is busy on another call."
                         "REJECTED" -> "$peerName declined the call."
                         SignalingTypes.REASON_KEY_VERIFICATION_FAILED ->
                             "Call aborted: security key verification failed."
-                        else -> "Call ended by $peerName."
+                        else -> if (wasIncomingRinging) "Missed call from $peerName." else "Call ended by $peerName."
                     }
                     resetCallToIdle(banner = reasonText, isPeerOffline = false)
                 }

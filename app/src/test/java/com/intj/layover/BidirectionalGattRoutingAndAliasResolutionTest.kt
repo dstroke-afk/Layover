@@ -295,4 +295,53 @@ class BidirectionalGattRoutingAndAliasResolutionTest {
         assertEquals(listOf(doneFrame), framesAfterStale)
         assertTrue(buffer.isEmpty())
     }
+
+    @Test
+    fun selectServerNotificationTargets_excludesStaleDisconnectedAliasMacAndPrioritizesMostRecentLiveInbound() {
+        val staleAliasMac = "48:D1:70:49:DE:E9"
+        val liveAliasMacOld = "59:23:E1:77:B8:7C"
+        val liveAliasMacRecent = "6C:91:AA:12:34:56"
+        val otherLiveMac = "AA:BB:CC:DD:EE:FF"
+
+        val targets = GattSessionManager.selectServerNotificationTargets(
+            subscribedAddresses = listOf(staleAliasMac, liveAliasMacRecent, liveAliasMacOld, otherLiveMac),
+            preferredAliases = setOf(staleAliasMac, liveAliasMacOld, liveAliasMacRecent),
+            connectedAddresses = setOf(liveAliasMacOld, liveAliasMacRecent, otherLiveMac),
+            mostRecentInboundAddress = liveAliasMacRecent
+        )
+
+        // Stale disconnected MAC must be excluded; most-recent live inbound MAC comes first.
+        assertEquals(
+            listOf(liveAliasMacRecent, liveAliasMacOld, otherLiveMac),
+            targets
+        )
+    }
+
+    @Test
+    fun resolveServerClientMtu_defaultsToDefaultAttMtuWhenServerMtuUnknown() {
+        assertEquals(GattSessionManager.DEFAULT_ATT_MTU, GattSessionManager.resolveServerClientMtu(null))
+        assertEquals(GattSessionManager.DEFAULT_ATT_MTU, GattSessionManager.resolveServerClientMtu(0))
+        assertEquals(GattSessionManager.DEFAULT_ATT_MTU, GattSessionManager.resolveServerClientMtu(18))
+        assertEquals(247, GattSessionManager.resolveServerClientMtu(247))
+        assertEquals(512, GattSessionManager.resolveServerClientMtu(512))
+    }
+
+    @Test
+    fun enqueueOutboundFrame_deduplicatesRetriedPhotoPreviewAndWifiApReadyPerTransferId() {
+        val queue = java.util.concurrent.ConcurrentLinkedDeque<String>()
+        GattSessionManager.enqueueOutboundFrame(queue, "PHOTO_PREVIEW|ph_1|dev_a|iv1|cipher1")
+        GattSessionManager.enqueueOutboundFrame(queue, "PHOTO_PREVIEW|ph_2|dev_a|iv2|cipher2")
+        GattSessionManager.enqueueOutboundFrame(queue, "PHOTO_PREVIEW|ph_1|dev_a|iv1_retry|cipher1_retry")
+        GattSessionManager.enqueueOutboundFrame(queue, "WIFI_AP_READY|ph_1|dev_a|ssid1|pass1|5000|192.168.43.1|0")
+        GattSessionManager.enqueueOutboundFrame(queue, "WIFI_AP_READY|ph_1|dev_a|ssid2|pass2|5001|192.168.43.1|0")
+
+        assertEquals(
+            listOf(
+                "PHOTO_PREVIEW|ph_2|dev_a|iv2|cipher2",
+                "PHOTO_PREVIEW|ph_1|dev_a|iv1_retry|cipher1_retry",
+                "WIFI_AP_READY|ph_1|dev_a|ssid2|pass2|5001|192.168.43.1|0"
+            ),
+            queue.toList()
+        )
+    }
 }

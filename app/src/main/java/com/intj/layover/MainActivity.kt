@@ -552,7 +552,9 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                incomingRequestPeer?.let { (peerId, displayName) ->
+                incomingRequestPeer?.let { request ->
+                    val peerId = request.peerId
+                    val displayName = request.displayName
                     val colors = LayoverTheme.colors
                     val aliases = PeerAliasRegistry.resolveAliases(peerId) +
                         PeerAliasRegistry.resolveAliases(displayName) +
@@ -637,7 +639,7 @@ class MainActivity : ComponentActivity() {
                     }
                     val requesterDisplayBitmap = requesterFullResBitmap ?: avatarBitmap
                     val initials = remember(resolvedName) { initialsForName(resolvedName) }
-                    var showFullScreenRequesterPhoto by remember(peerId) { mutableStateOf(false) }
+                    var showFullScreenRequesterPhoto by remember(request.requestSeq) { mutableStateOf(false) }
 
                     AlertDialog(
                         onDismissRequest = {
@@ -775,14 +777,18 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                acceptedRequestPeer?.let { peerId ->
+                acceptedRequestPeer?.let { accepted ->
+                    val peerId = accepted.peerId
                     val aliases = PeerAliasRegistry.resolveAliases(peerId) + peerId
                     val peer = uiState.nearbyPeers.find { p ->
                         aliases.any { a -> p.id.equals(a, ignoreCase = true) || p.handle.equals(a, ignoreCase = true) }
                     }
-                    val name = peer?.displayName ?: "Peer"
+                    val name = com.intj.layover.ble.ConnectionRequestPolicy.resolveAcceptedPeerDisplayName(
+                        peerDisplayName = peer?.displayName,
+                        cachedDisplayName = accepted.displayName
+                    )
                     AlertDialog(
-                        onDismissRequest = { runtime.clearAcceptedRequestDialog() },
+                        onDismissRequest = { runtime.dismissAcceptedRequest(peerId) },
                         title = { Text("Request Accepted") },
                         text = { Text("$name accepted your connection request!") },
                         confirmButton = {
@@ -874,6 +880,18 @@ class MainActivity : ComponentActivity() {
                         },
                         onDismissVoiceCallBanner = {
                             runtime.onlineVoiceCallController.clearStatusBanner()
+                        },
+                        onConnectPeerRequest = { peerId ->
+                            runtime.requestConnectionToPeer(peerId)
+                        },
+                        onReconnectByOnlineId = { rawOnlineKey ->
+                            runtime.reconnectPeerByOnlineId(rawOnlineKey)?.id
+                        },
+                        peerOnlineKeyResolver = { aliases ->
+                            runtime.resolvePeerOnlineKey(aliases)
+                        },
+                        onOpenChatPeer = { peerId ->
+                            runtime.clearMissedCallsForPeer(peerId)
                         }
                     )
 
