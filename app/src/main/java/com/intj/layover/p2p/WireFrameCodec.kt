@@ -34,7 +34,8 @@ sealed class WireFrame {
         val gender: GenderOption,
         val age: Int?,
         val compactAvatarBase64: String?,
-        val onlineKey: String? = null
+        val onlineKey: String? = null,
+        val onlinePublicKey: String? = null
     ) : WireFrame()
 
     data class PeerBlockState(
@@ -170,7 +171,8 @@ object WireFrameCodec {
         gender: GenderOption,
         age: Int?,
         compactAvatarBytes: ByteArray?,
-        onlineKey: String? = null
+        onlineKey: String? = null,
+        onlinePublicKey: String? = null
     ): String {
         val safeName = displayName.replace("|", " ")
         val agePart = age?.toString() ?: ""
@@ -180,10 +182,17 @@ object WireFrameCodec {
             ""
         }
         val safeOnlineKey = onlineKey?.trim()?.replace("|", "").orEmpty()
-        return if (safeOnlineKey.isNotEmpty()) {
-            "PROFILE_SYNC|$senderId|$safeName|${gender.name}|$agePart|$avatarB64|$safeOnlineKey"
-        } else {
-            "PROFILE_SYNC|$senderId|$safeName|${gender.name}|$agePart|$avatarB64"
+        val safeOnlinePubKey = onlinePublicKey?.trim()?.replace("|", "").orEmpty()
+        return when {
+            safeOnlinePubKey.isNotEmpty() -> {
+                "PROFILE_SYNC|$senderId|$safeName|${gender.name}|$agePart|$avatarB64|$safeOnlineKey|$safeOnlinePubKey"
+            }
+            safeOnlineKey.isNotEmpty() -> {
+                "PROFILE_SYNC|$senderId|$safeName|${gender.name}|$agePart|$avatarB64|$safeOnlineKey"
+            }
+            else -> {
+                "PROFILE_SYNC|$senderId|$safeName|${gender.name}|$agePart|$avatarB64"
+            }
         }
     }
 
@@ -337,13 +346,15 @@ object WireFrameCodec {
                     val age = parts.getOrNull(4)?.takeIf { it.isNotBlank() }?.toIntOrNull()
                     val avatarB64 = parts.getOrNull(5)?.takeIf { it.isNotBlank() }
                     val onlineKey = parts.getOrNull(6)?.trim()?.takeIf { it.isNotEmpty() }
+                    val onlinePublicKey = parts.getOrNull(7)?.trim()?.takeIf { it.isNotEmpty() }
                     WireFrame.ProfileSync(
                         senderId = parts[1],
                         displayName = parts[2],
                         gender = gender,
                         age = age,
                         compactAvatarBase64 = avatarB64,
-                        onlineKey = onlineKey
+                        onlineKey = onlineKey,
+                        onlinePublicKey = onlinePublicKey
                     )
                 } else null
             }

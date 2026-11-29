@@ -138,8 +138,16 @@ fun VoiceCallOverlay(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                // Top encryption badge
+                // Top encryption & verification badge
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    val e2eeLabel = when {
+                        callState.isKeyVerified && callState.isFrameEncryptionActive ->
+                            "Verified E2EE • Frame AES-GCM"
+                        callState.isKeyVerified ->
+                            "Verified E2EE Key Exchange"
+                        else ->
+                            "Verifying E2EE Keys..."
+                    }
                     Surface(
                         color = Color(0x2222C55E),
                         shape = RoundedCornerShape(999.dp)
@@ -156,12 +164,23 @@ fun VoiceCallOverlay(
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = "End-to-End Encrypted • DTLS-SRTP",
+                                text = e2eeLabel,
                                 color = CallGreen,
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
+                    }
+
+                    callState.safetyCode?.let { code ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Security code: $code",
+                            color = Color(0xFFB4C6D8),
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium
+                        )
                     }
 
                     callState.iceRouteLabel?.let { iceLabel ->

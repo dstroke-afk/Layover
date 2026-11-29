@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import com.intj.layover.calling.OnlineIdentity
 import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.calling.OnlineVoiceCallController
+import com.intj.layover.calling.VoiceCallE2eeHandshake
 import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.ChatMessage
 import com.intj.layover.model.ConnectionStatus
@@ -62,6 +63,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         private const val KEY_CHAT_HISTORY = "chat_history_v1"
         private const val KEY_PEER_ONLINE_KEYS = "peer_online_keys_v1"
         private const val KEY_PEER_ONLINE_NAMES = "peer_online_names_v1"
+        private const val KEY_PEER_ONLINE_PUBLIC_KEYS = "peer_online_public_keys_v1"
         private const val MAX_PERSISTED_MESSAGES_PER_PEER = 200
 
         internal fun serializeChatHistory(chatMessages: Map<String, List<ChatMessage>>): String {
@@ -372,6 +374,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     private val peerOnlineKeyByAlias = ConcurrentHashMap<String, String>()
     private val peerDisplayNameByOnlineKey = ConcurrentHashMap<String, String>()
+    private val peerPinnedPublicKeyByOnlineKey = ConcurrentHashMap<String, String>()
 
     private class CachedPeerProfileMeta(
         val displayName: String? = null,
@@ -441,6 +444,10 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         onlineVoiceCallController = OnlineVoiceCallController(
             appContext = appContext,
             peerDisplayNameResolver = { onlineKey -> resolveDisplayNameForOnlineKey(onlineKey) },
+            peerPinnedIdentityKeyResolver = { onlineKey -> resolvePinnedIdentityKeyForOnlineKey(onlineKey) },
+            onPeerIdentityKeyVerified = { onlineKey, identityPubKeyB64 ->
+                pinPeerIdentityPublicKey(onlineKey, identityPubKeyB64)
+            },
             onLocalIdentityReady = { identity -> handleLocalOnlineIdentityReady(identity) }
         )
 
@@ -755,8 +762,15 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     private fun handleLocalOnlineIdentityReady(identity: OnlineIdentity) {
         val currentProfile = _uiState.value.userProfile
-        if (currentProfile.onlineKey == identity.onlineKey) return
-        val updatedProfile = currentProfile.copy(onlineKey = identity.onlineKey)
+        if (currentProfile.onlineKey == identity.onlineKey &&
+            currentProfile.onlinePublicKey == identity.publicKeyBase64
+        ) {
+            return
+        }
+        val updatedProfile = currentProfile.copy(
+            onlineKey = identity.onlineKey,
+            onlinePublicKey = identity.publicKeyBase64
+        )
         _uiState.update { it.copy(userProfile = updatedProfile) }
         bleTransport.updateProfile(updatedProfile)
         if (gattSessionManager.connectionState.value == com.intj.layover.p2p.RfcommConnectionState.CONNECTED) {
@@ -767,10 +781,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     private fun recordPeerOnlineKey(
         aliases: Collection<String>,
         onlineKey: String,
-        displayName: String?
+        displayName: String?,
+        onlinePublicKey: String? = null
     ) {
         val normalizedKey = onlineKey.trim().lowercase()
         if (!OnlineIdentityRules.isValidOnlineKey(normalizedKey)) return
+
+        val canonicalPubKey = VoiceCallE2eeHandshake.decodeEcP256PublicKey(onlinePublicKey)?.first
 
         val expanded = LinkedHashSet<String>()
         aliases.forEach { raw ->
@@ -805,6 +822,17 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         if (!cleanName.isNullOrBlank()) {
             peerDisplayNameByOnlineKey[normalizedKey] = cleanName
         }
+        if (canonicalPubKey != null) {
+            // Pin out-of-band BLE identity key only if not previously pinned to a different key.
+            val existingPinned = peerPinnedPublicKeyByOnlineKey[normalizedKey]
+            if (existingPinned == null) {
+                peerPinnedPublicKeyByOnlineKey[normalizedKey] = canonicalPubKey
+            } else if (!VoiceCallE2eeHandshake.publicKeysMatch(existingPinned, canonicalPubKey)) {
+                LayoverFileLogger.logError(
+                    "VoiceCall E2EE: ignoring conflicting BLE onlinePublicKey update for pinned peer"
+                )
+            }
+        }
         persistPeerOnlineKeys()
 
         if (matchedPeers.isNotEmpty()) {
@@ -813,7 +841,16 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 current.copy(
                     nearbyPeers = canonicalDeduplicatePeers(
                         current.nearbyPeers.map { peer ->
-                            if (peer.id in matchedIds) peer.copy(onlineKey = normalizedKey) else peer
+                            if (peer.id in matchedIds) {
+                                peer.copy(
+                                    onlineKey = normalizedKey,
+                                    onlinePublicKey = peerPinnedPublicKeyByOnlineKey[normalizedKey]
+                                        ?: canonicalPubKey
+                                        ?: peer.onlinePublicKey
+                                )
+                            } else {
+                                peer
+                            }
                         }
                     )
                 )
@@ -843,6 +880,26 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         return peerDisplayNameByOnlineKey[normalized]
     }
 
+    private fun resolvePinnedIdentityKeyForOnlineKey(onlineKey: String): String? {
+        val normalized = onlineKey.trim().lowercase()
+        if (normalized.isEmpty()) return null
+        peerPinnedPublicKeyByOnlineKey[normalized]?.let { return it }
+        return _uiState.value.nearbyPeers
+            .firstOrNull { it.onlineKey.equals(normalized, ignoreCase = true) }
+            ?.onlinePublicKey
+    }
+
+    private fun pinPeerIdentityPublicKey(onlineKey: String, identityPublicKeyBase64: String) {
+        val normalized = onlineKey.trim().lowercase()
+        if (!OnlineIdentityRules.isValidOnlineKey(normalized)) return
+        val canonical = VoiceCallE2eeHandshake.decodeEcP256PublicKey(identityPublicKeyBase64)?.first ?: return
+        val existing = peerPinnedPublicKeyByOnlineKey[normalized]
+        if (existing != null) return
+        peerPinnedPublicKeyByOnlineKey[normalized] = canonical
+        persistPeerOnlineKeys()
+        LayoverFileLogger.log("VoiceCall E2EE: pinned verified peer identity public key")
+    }
+
     private fun loadPersistedPeerOnlineKeys() {
         val rawKeys = prefs.getString(KEY_PEER_ONLINE_KEYS, null)
         if (!rawKeys.isNullOrBlank()) {
@@ -870,6 +927,20 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 }
             }
         }
+        val rawPubKeys = prefs.getString(KEY_PEER_ONLINE_PUBLIC_KEYS, null)
+        if (!rawPubKeys.isNullOrBlank()) {
+            rawPubKeys.lineSequence().forEach { line ->
+                val idx = line.indexOf('=')
+                if (idx > 0 && idx < line.lastIndex) {
+                    val onlineKey = line.substring(0, idx).trim().lowercase()
+                    val pubKey = line.substring(idx + 1).trim()
+                    val canonical = VoiceCallE2eeHandshake.decodeEcP256PublicKey(pubKey)?.first
+                    if (OnlineIdentityRules.isValidOnlineKey(onlineKey) && canonical != null) {
+                        peerPinnedPublicKeyByOnlineKey[onlineKey] = canonical
+                    }
+                }
+            }
+        }
     }
 
     private fun persistPeerOnlineKeys() {
@@ -877,9 +948,12 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             .joinToString("\n") { (alias, key) -> "$alias=$key" }
         val serializedNames = peerDisplayNameByOnlineKey.entries
             .joinToString("\n") { (key, name) -> "$key=${name.replace('\n', ' ')}" }
+        val serializedPubKeys = peerPinnedPublicKeyByOnlineKey.entries
+            .joinToString("\n") { (key, pub) -> "$key=${pub.replace("\n", "")}" }
         prefs.edit()
             .putString(KEY_PEER_ONLINE_KEYS, serializedKeys)
             .putString(KEY_PEER_ONLINE_NAMES, serializedNames)
+            .putString(KEY_PEER_ONLINE_PUBLIC_KEYS, serializedPubKeys)
             .apply()
     }
 
@@ -1031,7 +1105,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             fullResAvatarFilePath = resolvedFullResPath,
             fullResAvatarSha256 = resolvedFullResSha,
             pendingFullResAvatarBytes = null,
-            onlineKey = newState.userProfile.onlineKey ?: oldProfile.onlineKey
+            onlineKey = newState.userProfile.onlineKey ?: oldProfile.onlineKey,
+            onlinePublicKey = newState.userProfile.onlinePublicKey ?: oldProfile.onlinePublicKey
         )
         val sanitizedBlocked = newState.blockedPeerIds
             .filter { PeerAliasRegistry.isStablePeerIdentifier(it) }
@@ -1800,7 +1875,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                             frame.displayName.takeIf { it.isNotBlank() }
                         ),
                         onlineKey = remoteOnlineKey,
-                        displayName = frame.displayName
+                        displayName = frame.displayName,
+                        onlinePublicKey = frame.onlinePublicKey
                     )
                 }
             }
@@ -1883,6 +1959,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                     resolvedDisplayName
                                 )
                             )
+                        val resolvedOnlinePublicKey = discovered.onlinePublicKey
+                            ?: existing?.onlinePublicKey
+                            ?: resolvedOnlineKey?.let { peerPinnedPublicKeyByOnlineKey[it] }
                         if (existing != null && resolvedStatus != ConnectionStatus.NONE) {
                             discovered.copy(
                                 id = existing.id,
@@ -1892,6 +1971,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                 age = resolvedAge,
                                 status = resolvedStatus,
                                 onlineKey = resolvedOnlineKey,
+                                onlinePublicKey = resolvedOnlinePublicKey,
                                 avatar = resolvedAvatar
                             )
                         } else {
@@ -1901,6 +1981,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                 age = resolvedAge,
                                 status = resolvedStatus,
                                 onlineKey = resolvedOnlineKey,
+                                onlinePublicKey = resolvedOnlinePublicKey,
                                 avatar = resolvedAvatar
                             )
                         }

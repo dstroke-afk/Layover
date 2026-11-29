@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.webrtc.FrameCryptor
 import org.webrtc.PeerConnection
 import java.util.Locale
 
@@ -22,11 +23,11 @@ enum class VoiceCallPhase {
 }
 
 /**
- * UI state for Phase 2 online WebRTC voice calling.
+ * UI state for Phase 2 online WebRTC voice calling with Sprint 1 E2EE verification & frame encryption.
  *
  * IMPORTANT: Never display [identity]'s `onlineKey` or any internal routing key in UI text,
  * dialogs, snackbars, or banners. UI components must only render [remotePeerName] (human-readable
- * display name) and non-identifying call/status messages.
+ * display name), verification status, and non-identifying call/status messages.
  */
 data class VoiceCallUiState(
     val identity: OnlineIdentity? = null,
@@ -38,19 +39,25 @@ data class VoiceCallUiState(
     val isSpeakerOn: Boolean = false,
     val callConnectedAtMillis: Long? = null,
     val iceRouteLabel: String? = null,
+    val isKeyVerified: Boolean = false,
+    val isFrameEncryptionActive: Boolean = false,
+    val safetyCode: String? = null,
     val statusBanner: String? = null,
     val isPeerOfflineError: Boolean = false
 )
 
 /**
- * Coordinates [OnlineIdentityManager], [SignalingWebSocketClient], and [WebRtcVoiceEngine]
- * for Phase 2 online WebRTC E2EE voice calling without exposing `online_key` anywhere in the UI.
+ * Coordinates [OnlineIdentityManager], [SignalingWebSocketClient], [VoiceCallE2eeHandshake],
+ * and [WebRtcVoiceEngine] for verified end-to-end encrypted WebRTC voice calling without
+ * exposing `online_key` anywhere in the UI.
  */
 class OnlineVoiceCallController(
     private val appContext: Context,
     private val identityManager: OnlineIdentityManager = OnlineIdentityManager(appContext),
     private val voiceEngine: WebRtcVoiceEngine = WebRtcVoiceEngine(appContext),
     private val peerDisplayNameResolver: (onlineKey: String) -> String? = { null },
+    private val peerPinnedIdentityKeyResolver: (onlineKey: String) -> String? = { null },
+    private val onPeerIdentityKeyVerified: (onlineKey: String, identityPublicKeyBase64: String) -> Unit = { _, _ -> },
     private val onLocalIdentityReady: (OnlineIdentity) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -70,10 +77,11 @@ class OnlineVoiceCallController(
 
     private val pendingLock = Any()
 
-    // Strictly internal routing key for the active/ringing call; never surfaced to UI state text.
+    // Strictly internal routing & handshake state; never surfaced to UI state text.
     @Volatile
     private var activeRemotePeerKey: String? = null
-    private var pendingIncomingOfferSdp: String? = null
+    private var pendingOutgoingHandshake: PendingOutgoingHandshake? = null
+    private var pendingVerifiedIncomingInvite: VerifiedIncomingInvite? = null
     private val pendingIncomingCandidates = mutableListOf<RemoteIceCandidateData>()
 
     init {
@@ -150,8 +158,8 @@ class OnlineVoiceCallController(
     }
 
     /**
-     * Directly initiates an encrypted WebRTC voice call to [rawTargetOnlineKey] while presenting
-     * ONLY [targetDisplayName] in all UI state and status banners.
+     * Directly initiates a verified, frame-encrypted WebRTC voice call to [rawTargetOnlineKey]
+     * while presenting ONLY [targetDisplayName] in all UI state and status banners.
      */
     fun startOutgoingCall(
         rawTargetOnlineKey: String,
@@ -191,9 +199,23 @@ class OnlineVoiceCallController(
         }
 
         val targetKey = (validation as DialTargetValidationResult.Valid).normalizedTargetKey
+        val callId = VoiceCallE2eeHandshake.generateCallId()
+        val callerEphKeyPair = X25519Crypto.generateKeyPair()
+        val pinnedRemoteIdentityKey = peerPinnedIdentityKeyResolver(targetKey)
+        val outgoingHandshake = PendingOutgoingHandshake(
+            callId = callId,
+            callerOnlineKey = selfIdentity.onlineKey,
+            calleeOnlineKey = targetKey,
+            callerIdentityPublicKeyBase64 = selfIdentity.publicKeyBase64,
+            callerEphemeralKeyPair = callerEphKeyPair,
+            pinnedCalleeIdentityPublicKeyBase64 = pinnedRemoteIdentityKey
+        )
+
         synchronized(pendingLock) {
+            pendingOutgoingHandshake?.zeroize()
             activeRemotePeerKey = targetKey
-            pendingIncomingOfferSdp = null
+            pendingOutgoingHandshake = outgoingHandshake
+            pendingVerifiedIncomingInvite = null
             pendingIncomingCandidates.clear()
         }
 
@@ -205,6 +227,9 @@ class OnlineVoiceCallController(
                 isSpeakerOn = false,
                 callConnectedAtMillis = null,
                 iceRouteLabel = null,
+                isKeyVerified = false,
+                isFrameEncryptionActive = false,
+                safetyCode = null,
                 statusBanner = "Calling $safeDisplayName...",
                 isPeerOfflineError = false
             )
@@ -213,20 +238,55 @@ class OnlineVoiceCallController(
         voiceEngine.startOutgoingOffer(
             callbacks = createVoiceCallbacks(targetKey),
             onOfferCreated = { offerSdp ->
-                val inviteJson = SignalingJsonCodec.encodeCallInvite(
-                    to = targetKey,
-                    sdp = offerSdp,
-                    callerUsername = selfIdentity.username
-                )
-                val sent = signalingClient.sendJson(inviteJson)
-                if (!sent) {
-                    LayoverFileLogger.logError("VoiceCall: failed to send CALL_INVITE")
-                    resetCallToIdle(
-                        banner = "Could not reach voice calling server. Check your internet connection.",
-                        isPeerOffline = false
+                scope.launch {
+                    val privateKeyBase64 = identityManager.getSigningPrivateKeyBase64()
+                    if (privateKeyBase64.isNullOrBlank()) {
+                        LayoverFileLogger.logError("VoiceCall E2EE: missing local signing key for CALL_INVITE")
+                        resetCallToIdle(
+                            banner = "Encryption identity is not ready. Please try again.",
+                            isPeerOffline = false
+                        )
+                        return@launch
+                    }
+
+                    val e2eePayload = runCatching {
+                        VoiceCallE2eeHandshake.signInvite(
+                            handshake = outgoingHandshake,
+                            localIdentityPrivateKeyBase64 = privateKeyBase64,
+                            offerSdp = offerSdp
+                        )
+                    }.getOrElse { err ->
+                        LayoverFileLogger.logError("VoiceCall E2EE: failed to sign CALL_INVITE", err)
+                        resetCallToIdle(
+                            banner = "Could not create verified encryption handshake.",
+                            isPeerOffline = false
+                        )
+                        return@launch
+                    }
+
+                    val stillActive = synchronized(pendingLock) {
+                        pendingOutgoingHandshake === outgoingHandshake && activeRemotePeerKey == targetKey
+                    }
+                    if (!stillActive) return@launch
+
+                    val inviteJson = SignalingJsonCodec.encodeCallInvite(
+                        to = targetKey,
+                        sdp = offerSdp,
+                        callerUsername = selfIdentity.username,
+                        e2ee = e2eePayload
                     )
-                } else {
-                    LayoverFileLogger.log("VoiceCall -> CALL_INVITE sent for peer=$safeDisplayName")
+                    val sent = signalingClient.sendJson(inviteJson)
+                    if (!sent) {
+                        LayoverFileLogger.logError("VoiceCall: failed to send signed CALL_INVITE")
+                        resetCallToIdle(
+                            banner = "Could not reach voice calling server. Check your internet connection.",
+                            isPeerOffline = false
+                        )
+                    } else {
+                        LayoverFileLogger.log(
+                            "VoiceCall -> signed E2EE CALL_INVITE sent for peer=$safeDisplayName (callId=$callId)"
+                        )
+                    }
                 }
             },
             onFailure = { reason ->
@@ -238,20 +298,20 @@ class OnlineVoiceCallController(
 
     fun acceptIncomingCall() {
         val state = _uiState.value
+        val selfIdentity = state.identity
         val callerKey: String?
-        val offerSdp: String?
+        val verifiedInvite: VerifiedIncomingInvite?
         val bufferedCandidates: List<RemoteIceCandidateData>
         synchronized(pendingLock) {
             callerKey = activeRemotePeerKey
-            offerSdp = pendingIncomingOfferSdp
+            verifiedInvite = pendingVerifiedIncomingInvite
             bufferedCandidates = pendingIncomingCandidates.toList()
-            pendingIncomingOfferSdp = null
             pendingIncomingCandidates.clear()
         }
         if (state.callPhase != VoiceCallPhase.INCOMING_RINGING || callerKey.isNullOrBlank()) {
             return
         }
-        if (offerSdp.isNullOrBlank()) {
+        if (verifiedInvite == null || selfIdentity == null) {
             resetCallToIdle(banner = "Incoming call expired.", isPeerOffline = false)
             return
         }
@@ -259,28 +319,88 @@ class OnlineVoiceCallController(
         _uiState.update {
             it.copy(
                 callPhase = VoiceCallPhase.CONNECTING,
-                statusBanner = "Connecting audio...",
+                isKeyVerified = true,
+                statusBanner = "Establishing frame-encrypted audio...",
                 isPeerOfflineError = false
             )
         }
 
         voiceEngine.acceptIncomingOffer(
-            remoteOfferSdp = offerSdp,
+            remoteOfferSdp = verifiedInvite.offerSdp,
             preBufferedCandidates = bufferedCandidates,
             callbacks = createVoiceCallbacks(callerKey),
             onAnswerCreated = { answerSdp ->
-                val answerJson = SignalingJsonCodec.encodeCallAnswer(
-                    to = callerKey,
-                    sdp = answerSdp
-                )
-                val sent = signalingClient.sendJson(answerJson)
-                if (!sent) {
-                    resetCallToIdle(
-                        banner = "Could not answer call (disconnected from server).",
-                        isPeerOffline = false
+                scope.launch {
+                    val privateKeyBase64 = identityManager.getSigningPrivateKeyBase64()
+                    if (privateKeyBase64.isNullOrBlank()) {
+                        LayoverFileLogger.logError("VoiceCall E2EE: missing local signing key for CALL_ANSWER")
+                        abortWithVerificationFailure(
+                            peerKey = callerKey,
+                            banner = "Encryption identity is not ready. Call aborted."
+                        )
+                        return@launch
+                    }
+
+                    val signedAnswer = runCatching {
+                        VoiceCallE2eeHandshake.signAnswerAndDeriveKeys(
+                            verifiedInvite = verifiedInvite,
+                            localCalleeIdentityPublicKeyBase64 = selfIdentity.publicKeyBase64,
+                            localCalleeIdentityPrivateKeyBase64 = privateKeyBase64,
+                            answerSdp = answerSdp
+                        )
+                    }.getOrElse { err ->
+                        LayoverFileLogger.logError("VoiceCall E2EE: failed to sign CALL_ANSWER / derive keys", err)
+                        abortWithVerificationFailure(
+                            peerKey = callerKey,
+                            banner = "Secure key exchange failed. Call aborted."
+                        )
+                        return@launch
+                    }
+
+                    val stillActive = synchronized(pendingLock) {
+                        activeRemotePeerKey == callerKey && pendingVerifiedIncomingInvite == verifiedInvite
+                    }
+                    if (!stillActive) {
+                        signedAnswer.mediaKeys.zeroize()
+                        return@launch
+                    }
+
+                    // Pin caller's verified identity public key and install directional AES-GCM keys
+                    // BEFORE transmitting CALL_ANSWER so every media frame is encrypted from packet 0.
+                    onPeerIdentityKeyVerified(callerKey, verifiedInvite.callerIdentityPublicKeyBase64)
+                    voiceEngine.installMediaEncryptionKeys(
+                        role = VoiceCallRole.CALLEE,
+                        keys = signedAnswer.mediaKeys,
+                        onInstalled = {
+                            _uiState.update { current ->
+                                if (current.callPhase == VoiceCallPhase.IDLE) current
+                                else current.copy(
+                                    isKeyVerified = true,
+                                    isFrameEncryptionActive = true,
+                                    safetyCode = signedAnswer.mediaKeys.safetyCode
+                                )
+                            }
+                            val answerJson = SignalingJsonCodec.encodeCallAnswer(
+                                to = callerKey,
+                                sdp = answerSdp,
+                                e2ee = signedAnswer.payload
+                            )
+                            val sent = signalingClient.sendJson(answerJson)
+                            if (!sent) {
+                                resetCallToIdle(
+                                    banner = "Could not answer call (disconnected from server).",
+                                    isPeerOffline = false
+                                )
+                            } else {
+                                LayoverFileLogger.log(
+                                    "VoiceCall -> signed E2EE CALL_ANSWER sent (callId=${verifiedInvite.callId})"
+                                )
+                            }
+                        },
+                        onFailure = { reason ->
+                            abortWithVerificationFailure(peerKey = callerKey, banner = reason)
+                        }
                     )
-                } else {
-                    LayoverFileLogger.log("VoiceCall -> CALL_ANSWER sent")
                 }
             },
             onFailure = { reason ->
@@ -332,6 +452,7 @@ class OnlineVoiceCallController(
             is SignalingEvent.CallInvite -> {
                 val fromKey = event.from.trim().lowercase(Locale.ROOT)
                 val current = _uiState.value
+                val selfIdentity = current.identity
                 if (current.callPhase != VoiceCallPhase.IDLE) {
                     LayoverFileLogger.log("VoiceCall: busy; rejecting incoming CALL_INVITE")
                     signalingClient.sendJson(
@@ -339,17 +460,60 @@ class OnlineVoiceCallController(
                     )
                     return
                 }
+                if (selfIdentity == null) {
+                    LayoverFileLogger.log("VoiceCall: ignoring CALL_INVITE before local identity is ready")
+                    signalingClient.sendJson(
+                        SignalingJsonCodec.encodeCallHangup(
+                            to = fromKey,
+                            reason = SignalingTypes.REASON_KEY_VERIFICATION_FAILED
+                        )
+                    )
+                    return
+                }
+
+                val pinnedCallerIdentityKey = peerPinnedIdentityKeyResolver(fromKey)
+                val verification = VoiceCallE2eeHandshake.verifyInvite(
+                    callerOnlineKey = fromKey,
+                    calleeOnlineKey = selfIdentity.onlineKey,
+                    offerSdp = event.sdp,
+                    payload = event.e2ee,
+                    pinnedCallerIdentityPublicKeyBase64 = pinnedCallerIdentityKey
+                )
+                if (verification is InviteVerifyResult.Failed) {
+                    LayoverFileLogger.logError(
+                        "VoiceCall E2EE: rejected incoming CALL_INVITE reason=${verification.reason}"
+                    )
+                    signalingClient.sendJson(
+                        SignalingJsonCodec.encodeCallHangup(
+                            to = fromKey,
+                            reason = SignalingTypes.REASON_KEY_VERIFICATION_FAILED
+                        )
+                    )
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = verification.userSafeMessage,
+                            isPeerOfflineError = false
+                        )
+                    }
+                    return
+                }
+
+                val verifiedInvite = (verification as InviteVerifyResult.Verified).invite
                 val resolvedCallerName = peerDisplayNameResolver(fromKey)
                     ?.takeIf { it.isNotBlank() }
                     ?: event.callerUsername?.trim()?.takeIf { it.isNotBlank() }
                     ?: "Layover Peer"
 
                 synchronized(pendingLock) {
+                    pendingOutgoingHandshake?.zeroize()
+                    pendingOutgoingHandshake = null
                     activeRemotePeerKey = fromKey
-                    pendingIncomingOfferSdp = event.sdp
+                    pendingVerifiedIncomingInvite = verifiedInvite
                     pendingIncomingCandidates.clear()
                 }
-                LayoverFileLogger.log("VoiceCall <- incoming CALL_INVITE from peer=$resolvedCallerName")
+                LayoverFileLogger.log(
+                    "VoiceCall <- verified E2EE CALL_INVITE from peer=$resolvedCallerName (callId=${verifiedInvite.callId})"
+                )
                 _uiState.update {
                     it.copy(
                         callPhase = VoiceCallPhase.INCOMING_RINGING,
@@ -358,7 +522,10 @@ class OnlineVoiceCallController(
                         isSpeakerOn = false,
                         callConnectedAtMillis = null,
                         iceRouteLabel = null,
-                        statusBanner = "Incoming encrypted voice call",
+                        isKeyVerified = true,
+                        isFrameEncryptionActive = false,
+                        safetyCode = null,
+                        statusBanner = "Incoming verified E2EE voice call",
                         isPeerOfflineError = false
                     )
                 }
@@ -367,27 +534,75 @@ class OnlineVoiceCallController(
             is SignalingEvent.CallAnswer -> {
                 val fromKey = event.from.trim().lowercase(Locale.ROOT)
                 val current = _uiState.value
-                val expectedKey = activeRemotePeerKey
+                val expectedKey: String?
+                val outgoingHandshake: PendingOutgoingHandshake?
+                synchronized(pendingLock) {
+                    expectedKey = activeRemotePeerKey
+                    outgoingHandshake = pendingOutgoingHandshake
+                }
                 if (current.callPhase != VoiceCallPhase.OUTGOING_RINGING ||
-                    !fromKey.equals(expectedKey, ignoreCase = true)
+                    !fromKey.equals(expectedKey, ignoreCase = true) ||
+                    outgoingHandshake == null
                 ) {
                     LayoverFileLogger.log("VoiceCall: ignoring unexpected CALL_ANSWER")
                     return
                 }
-                LayoverFileLogger.log("VoiceCall <- CALL_ANSWER received; applying remote SDP")
+
+                val verification = VoiceCallE2eeHandshake.verifyAnswerAndDeriveKeys(
+                    pendingHandshake = outgoingHandshake,
+                    answerSdp = event.sdp,
+                    payload = event.e2ee
+                )
+                if (verification is AnswerVerifyResult.Failed) {
+                    LayoverFileLogger.logError(
+                        "VoiceCall E2EE: CALL_ANSWER verification FAILED reason=${verification.reason}; aborting call"
+                    )
+                    abortWithVerificationFailure(
+                        peerKey = fromKey,
+                        banner = verification.userSafeMessage
+                    )
+                    return
+                }
+
+                val verified = verification as AnswerVerifyResult.Verified
+                synchronized(pendingLock) {
+                    pendingOutgoingHandshake?.zeroize()
+                    pendingOutgoingHandshake = null
+                }
+                onPeerIdentityKeyVerified(fromKey, verified.remoteIdentityPublicKeyBase64)
+
+                LayoverFileLogger.log(
+                    "VoiceCall <- verified E2EE CALL_ANSWER (callId=${verified.mediaKeys.callId}); installing FrameCryptor keys"
+                )
                 _uiState.update {
                     it.copy(
                         callPhase = VoiceCallPhase.CONNECTING,
-                        statusBanner = "Connecting audio..."
+                        isKeyVerified = true,
+                        safetyCode = verified.mediaKeys.safetyCode,
+                        statusBanner = "Verified keys • connecting encrypted audio..."
                     )
                 }
-                voiceEngine.applyRemoteAnswer(
-                    remoteAnswerSdp = event.sdp,
-                    onApplied = {
-                        LayoverFileLogger.log("VoiceCall: remote answer applied")
+
+                voiceEngine.installMediaEncryptionKeys(
+                    role = VoiceCallRole.CALLER,
+                    keys = verified.mediaKeys,
+                    onInstalled = {
+                        _uiState.update { stateNow ->
+                            if (stateNow.callPhase == VoiceCallPhase.IDLE) stateNow
+                            else stateNow.copy(isFrameEncryptionActive = true)
+                        }
+                        voiceEngine.applyRemoteAnswer(
+                            remoteAnswerSdp = event.sdp,
+                            onApplied = {
+                                LayoverFileLogger.log("VoiceCall: verified remote answer applied")
+                            },
+                            onFailure = { reason ->
+                                resetCallToIdle(banner = reason, isPeerOffline = false)
+                            }
+                        )
                     },
                     onFailure = { reason ->
-                        resetCallToIdle(banner = reason, isPeerOffline = false)
+                        abortWithVerificationFailure(peerKey = fromKey, banner = reason)
                     }
                 )
             }
@@ -424,6 +639,8 @@ class OnlineVoiceCallController(
                     val reasonText = when (event.reason?.uppercase(Locale.ROOT)) {
                         "BUSY" -> "$peerName is busy on another call."
                         "REJECTED" -> "$peerName declined the call."
+                        SignalingTypes.REASON_KEY_VERIFICATION_FAILED ->
+                            "Call aborted: security key verification failed."
                         else -> "Call ended by $peerName."
                     }
                     resetCallToIdle(banner = reasonText, isPeerOffline = false)
@@ -466,6 +683,18 @@ class OnlineVoiceCallController(
         }
     }
 
+    private fun abortWithVerificationFailure(peerKey: String, banner: String) {
+        if (peerKey.isNotBlank()) {
+            signalingClient.sendJson(
+                SignalingJsonCodec.encodeCallHangup(
+                    to = peerKey,
+                    reason = SignalingTypes.REASON_KEY_VERIFICATION_FAILED
+                )
+            )
+        }
+        resetCallToIdle(banner = banner, isPeerOffline = false)
+    }
+
     private fun createVoiceCallbacks(targetPeerKey: String): VoiceEngineCallbacks {
         return object : VoiceEngineCallbacks {
             override fun onLocalIceCandidate(candidate: RemoteIceCandidateData) {
@@ -498,7 +727,7 @@ class OnlineVoiceCallController(
                                 callPhase = VoiceCallPhase.CONNECTED,
                                 callConnectedAtMillis = current.callConnectedAtMillis
                                     ?: System.currentTimeMillis(),
-                                statusBanner = "End-to-end encrypted voice call"
+                                statusBanner = "Verified E2EE • Frame-encrypted voice call"
                             )
                         }
                     }
@@ -531,6 +760,30 @@ class OnlineVoiceCallController(
                 }
             }
 
+            override fun onFrameEncryptionStateChanged(
+                isSender: Boolean,
+                state: FrameCryptor.FrameCryptionState
+            ) {
+                when (state) {
+                    FrameCryptor.FrameCryptionState.OK -> {
+                        _uiState.update { current ->
+                            if (current.callPhase == VoiceCallPhase.IDLE) current
+                            else current.copy(isFrameEncryptionActive = true)
+                        }
+                    }
+
+                    FrameCryptor.FrameCryptionState.DECRYPTIONFAILED,
+                    FrameCryptor.FrameCryptionState.ENCRYPTIONFAILED,
+                    FrameCryptor.FrameCryptionState.INTERNALERROR -> {
+                        LayoverFileLogger.logError(
+                            "VoiceCall E2EE: frame cryptor error (isSender=$isSender, state=$state)"
+                        )
+                    }
+
+                    else -> {}
+                }
+            }
+
             override fun onEngineError(message: String) {
                 resetCallToIdle(banner = message, isPeerOffline = false)
             }
@@ -540,7 +793,9 @@ class OnlineVoiceCallController(
     private fun resetCallToIdle(banner: String?, isPeerOffline: Boolean) {
         synchronized(pendingLock) {
             activeRemotePeerKey = null
-            pendingIncomingOfferSdp = null
+            pendingOutgoingHandshake?.zeroize()
+            pendingOutgoingHandshake = null
+            pendingVerifiedIncomingInvite = null
             pendingIncomingCandidates.clear()
         }
         voiceEngine.endCall()
@@ -552,6 +807,9 @@ class OnlineVoiceCallController(
                 isSpeakerOn = false,
                 callConnectedAtMillis = null,
                 iceRouteLabel = null,
+                isKeyVerified = false,
+                isFrameEncryptionActive = false,
+                safetyCode = null,
                 statusBanner = banner,
                 isPeerOfflineError = isPeerOffline
             )

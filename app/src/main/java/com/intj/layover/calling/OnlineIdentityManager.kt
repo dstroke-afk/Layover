@@ -178,6 +178,9 @@ class OnlineIdentityManager(
     private val _signalingUrl = MutableStateFlow(defaultSignalingUrl.trim())
     val signalingUrl: StateFlow<String> = _signalingUrl.asStateFlow()
 
+    @Volatile
+    private var cachedPrivateKeyBase64: String? = null
+
     suspend fun loadPersistedState(): OnlineIdentity? = mutex.withLock {
         val prefs = appContext.onlineIdentityDataStore.data.first()
         val storedOverride = prefs[KEY_SIGNALING_URL_OVERRIDE]?.trim().orEmpty()
@@ -190,10 +193,13 @@ class OnlineIdentityManager(
         val username = prefs[KEY_USERNAME]?.trim().orEmpty()
         val onlineKey = prefs[KEY_ONLINE_KEY]?.trim().orEmpty()
         val publicKey = prefs[KEY_PUBLIC_KEY]?.trim().orEmpty()
+        val privateKey = prefs[KEY_PRIVATE_KEY]?.trim().orEmpty()
         if (username.isNotEmpty() &&
             OnlineIdentityRules.isValidOnlineKey(onlineKey) &&
-            publicKey.isNotEmpty()
+            publicKey.isNotEmpty() &&
+            privateKey.isNotEmpty()
         ) {
+            cachedPrivateKeyBase64 = privateKey
             val loaded = OnlineIdentity(
                 username = username,
                 onlineKey = onlineKey,
@@ -203,6 +209,21 @@ class OnlineIdentityManager(
             return loaded
         }
         return _identity.value
+    }
+
+    /**
+     * Returns the locally persisted PKCS#8 EC P-256 signing private key (Base64) used solely for
+     * signing per-call E2EE handshakes. Never log or expose this value in UI state.
+     */
+    internal suspend fun getSigningPrivateKeyBase64(): String? {
+        cachedPrivateKeyBase64?.takeIf { it.isNotBlank() }?.let { return it }
+        return mutex.withLock {
+            cachedPrivateKeyBase64?.takeIf { it.isNotBlank() }?.let { return@withLock it }
+            val prefs = appContext.onlineIdentityDataStore.data.first()
+            prefs[KEY_PRIVATE_KEY]?.trim()?.takeIf { it.isNotEmpty() }?.also {
+                cachedPrivateKeyBase64 = it
+            }
+        }
     }
 
     /**
@@ -251,6 +272,7 @@ class OnlineIdentityManager(
             mutable[KEY_PRIVATE_KEY] = privateKey
         }
 
+        cachedPrivateKeyBase64 = privateKey
         val result = OnlineIdentity(
             username = validation.trimmedUsername,
             onlineKey = resolvedOnlineKey,

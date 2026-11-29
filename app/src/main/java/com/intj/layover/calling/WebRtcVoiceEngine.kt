@@ -10,12 +10,17 @@ import com.intj.layover.diagnostics.LayoverFileLogger
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
+import org.webrtc.FrameCryptor
+import org.webrtc.FrameCryptorAlgorithm
+import org.webrtc.FrameCryptorFactory
+import org.webrtc.FrameCryptorKeyProvider
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
+import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
@@ -27,6 +32,10 @@ interface VoiceEngineCallbacks {
     fun onLocalIceCandidate(candidate: RemoteIceCandidateData)
     fun onIceConnectionStateChanged(state: PeerConnection.IceConnectionState)
     fun onActiveIcePairResolved(description: String)
+    fun onFrameEncryptionStateChanged(
+        isSender: Boolean,
+        state: FrameCryptor.FrameCryptionState
+    )
     fun onEngineError(message: String)
 }
 
@@ -35,6 +44,8 @@ interface VoiceEngineCallbacks {
  * - `UNIFIED_PLAN` + `GATHER_CONTINUALLY`
  * - STUN + Metered Open Relay TURN (UDP & TCP) ICE servers
  * - Hardware AEC/NS + voice audio constraints (zero video tracks)
+ * - End-to-end frame-level AES-GCM encryption via native WebRTC [FrameCryptor] above DTLS-SRTP,
+ *   with `discardFrameWhenCryptorNotReady = true` so no unencrypted audio frame ever leaves or plays
  * - Trickle ICE candidate buffering before `setRemoteDescription` completes
  * - Android [AudioManager] focus + earpiece/speakerphone routing
  */
@@ -48,6 +59,11 @@ class WebRtcVoiceEngine(
         private val factoryInitialized = AtomicBoolean(false)
         private const val LOCAL_AUDIO_TRACK_ID = "layover_audio_track_0"
         private const val LOCAL_STREAM_ID = "layover_voice_stream"
+        private const val PARTICIPANT_CALLER = "caller"
+        private const val PARTICIPANT_CALLEE = "callee"
+        private const val FRAME_KEY_INDEX = 0
+        private val FRAME_CRYPTOR_RATCHET_SALT =
+            "layover-voice-e2ee-v1-frame-salt".toByteArray(Charsets.UTF_8)
     }
 
     private val executor = Executors.newSingleThreadExecutor { runnable ->
@@ -61,6 +77,13 @@ class WebRtcVoiceEngine(
     private var peerConnection: PeerConnection? = null
     private var audioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
+    private var localAudioRtpSender: RtpSender? = null
+    private var remoteAudioRtpReceiver: RtpReceiver? = null
+    private var frameCryptorKeyProvider: FrameCryptorKeyProvider? = null
+    private var senderFrameCryptor: FrameCryptor? = null
+    private var receiverFrameCryptor: FrameCryptor? = null
+    private var activeCallRole: VoiceCallRole? = null
+    private var activeMediaKeys: VoiceCallMediaKeys? = null
     private var callbacks: VoiceEngineCallbacks? = null
 
     private var savedAudioMode: Int = AudioManager.MODE_NORMAL
@@ -135,10 +158,11 @@ class WebRtcVoiceEngine(
             runCatching {
                 disposePeerConnectionLocked()
                 this.callbacks = callbacks
+                this.activeCallRole = VoiceCallRole.CALLER
                 iceCandidateBuffer.reset()
                 configureCallAudioLocked()
 
-                val pc = createAudioOnlyPeerConnectionLocked(callbacks)
+                val pc = createAudioOnlyPeerConnectionLocked(VoiceCallRole.CALLER, callbacks)
                     ?: throw IllegalStateException("Failed to create PeerConnection")
 
                 pc.createOffer(
@@ -194,13 +218,14 @@ class WebRtcVoiceEngine(
             runCatching {
                 disposePeerConnectionLocked()
                 this.callbacks = callbacks
+                this.activeCallRole = VoiceCallRole.CALLEE
                 iceCandidateBuffer.reset()
                 preBufferedCandidates.forEach { candidate ->
                     iceCandidateBuffer.enqueueOrDeliver(candidate) {}
                 }
                 configureCallAudioLocked()
 
-                val pc = createAudioOnlyPeerConnectionLocked(callbacks)
+                val pc = createAudioOnlyPeerConnectionLocked(VoiceCallRole.CALLEE, callbacks)
                     ?: throw IllegalStateException("Failed to create PeerConnection")
 
                 val remoteDesc = SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp)
@@ -209,6 +234,7 @@ class WebRtcVoiceEngine(
                         override fun onSetSuccess() {
                             executor.execute {
                                 val currentPc = peerConnection ?: return@execute
+                                ensureReceiverFrameCryptorAttachedLocked(currentPc)
                                 drainBufferedCandidatesLocked(currentPc)
                                 currentPc.createAnswer(
                                     object : SimpleSdpObserver("createAnswer") {
@@ -265,6 +291,61 @@ class WebRtcVoiceEngine(
         }
     }
 
+    /**
+     * Installs the verified per-call directional AES-GCM frame encryption keys into the native
+     * WebRTC [FrameCryptorKeyProvider]. Must be invoked strictly after key verification succeeds.
+     */
+    fun installMediaEncryptionKeys(
+        role: VoiceCallRole,
+        keys: VoiceCallMediaKeys,
+        onInstalled: () -> Unit = {},
+        onFailure: (reason: String) -> Unit = {}
+    ) {
+        executor.execute {
+            runCatching {
+                val keyProvider = frameCryptorKeyProvider
+                    ?: throw IllegalStateException("FrameCryptorKeyProvider not initialized")
+                activeCallRole = role
+                activeMediaKeys?.zeroize()
+                activeMediaKeys = keys
+
+                val callerKeySet = keyProvider.setKey(
+                    PARTICIPANT_CALLER,
+                    FRAME_KEY_INDEX,
+                    keys.callerToCalleeKey
+                )
+                val calleeKeySet = keyProvider.setKey(
+                    PARTICIPANT_CALLEE,
+                    FRAME_KEY_INDEX,
+                    keys.calleeToCallerKey
+                )
+                if (!callerKeySet || !calleeKeySet) {
+                    throw IllegalStateException("Failed to install directional FrameCryptor keys")
+                }
+
+                senderFrameCryptor?.apply {
+                    setKeyIndex(FRAME_KEY_INDEX)
+                    setEnabled(true)
+                }
+                peerConnection?.let { pc ->
+                    ensureReceiverFrameCryptorAttachedLocked(pc)
+                }
+                receiverFrameCryptor?.apply {
+                    setKeyIndex(FRAME_KEY_INDEX)
+                    setEnabled(true)
+                }
+
+                LayoverFileLogger.log(
+                    "WebRTC E2EE: installed directional AES-GCM FrameCryptor keys (role=$role, callId=${keys.callId})"
+                )
+                onInstalled()
+            }.onFailure { err ->
+                LayoverFileLogger.logError("WebRTC E2EE: failed to install frame encryption keys", err)
+                onFailure("Failed to activate end-to-end audio frame encryption.")
+            }
+        }
+    }
+
     fun applyRemoteAnswer(
         remoteAnswerSdp: String,
         onApplied: () -> Unit,
@@ -282,6 +363,7 @@ class WebRtcVoiceEngine(
                     override fun onSetSuccess() {
                         executor.execute {
                             val currentPc = peerConnection ?: return@execute
+                            ensureReceiverFrameCryptorAttachedLocked(currentPc)
                             drainBufferedCandidatesLocked(currentPc)
                             LayoverFileLogger.log("WebRTC: remote SDP answer applied successfully")
                             onApplied()
@@ -332,10 +414,26 @@ class WebRtcVoiceEngine(
         }
     }
 
-    private fun createAudioOnlyPeerConnectionLocked(callbacks: VoiceEngineCallbacks): PeerConnection? {
+    private fun createAudioOnlyPeerConnectionLocked(
+        role: VoiceCallRole,
+        callbacks: VoiceEngineCallbacks
+    ): PeerConnection? {
         val factory = ensureFactoryLocked()
         val iceServers = iceServersProvider()
-        LayoverFileLogger.log("WebRTC: creating PeerConnection with ${iceServers.size} ICE servers (UNIFIED_PLAN + GATHER_CONTINUALLY)")
+        LayoverFileLogger.log(
+            "WebRTC: creating PeerConnection with ${iceServers.size} ICE servers (UNIFIED_PLAN + AES-GCM FrameCryptor)"
+        )
+
+        val keyProvider = FrameCryptorFactory.createFrameCryptorKeyProvider(
+            /* sharedKey = */ false,
+            /* ratchetSalt = */ FRAME_CRYPTOR_RATCHET_SALT,
+            /* ratchetWindowSize = */ 0,
+            /* uncryptedMagicBytes = */ ByteArray(0),
+            /* failureTolerance = */ -1,
+            /* keyRingSize = */ 4,
+            /* discardFrameWhenCryptorNotReady = */ true
+        )
+        frameCryptorKeyProvider = keyProvider
 
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -391,18 +489,16 @@ class WebRtcVoiceEngine(
                 override fun onRenegotiationNeeded() {}
 
                 override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-                    val track = receiver?.track()
-                    if (track is AudioTrack) {
-                        track.setEnabled(true)
-                        LayoverFileLogger.log("WebRTC: remote audio track enabled id=${track.id()}")
+                    if (receiver == null) return
+                    executor.execute {
+                        handleRemoteAudioReceiverLocked(receiver)
                     }
                 }
 
                 override fun onTrack(transceiver: RtpTransceiver?) {
-                    val track = transceiver?.receiver?.track()
-                    if (track is AudioTrack) {
-                        track.setEnabled(true)
-                        LayoverFileLogger.log("WebRTC: remote audio transceiver track enabled id=${track.id()}")
+                    val receiver = transceiver?.receiver ?: return
+                    executor.execute {
+                        handleRemoteAudioReceiverLocked(receiver)
                     }
                 }
             }
@@ -412,12 +508,90 @@ class WebRtcVoiceEngine(
         val track = factory.createAudioTrack(LOCAL_AUDIO_TRACK_ID, source).apply {
             setEnabled(!isMuted)
         }
-        pc.addTrack(track, listOf(LOCAL_STREAM_ID))
+        val sender = pc.addTrack(track, listOf(LOCAL_STREAM_ID))
+        localAudioRtpSender = sender
+
+        if (sender != null) {
+            val sendParticipant = participantForSend(role)
+            val cryptor = FrameCryptorFactory.createFrameCryptorForRtpSender(
+                factory,
+                sender,
+                sendParticipant,
+                FrameCryptorAlgorithm.AES_GCM,
+                keyProvider
+            )
+            cryptor.setKeyIndex(FRAME_KEY_INDEX)
+            cryptor.setEnabled(true)
+            cryptor.setObserver { participantId, newState ->
+                LayoverFileLogger.log("WebRTC E2EE sender FrameCryptor[$participantId] -> $newState")
+                this.callbacks?.onFrameEncryptionStateChanged(isSender = true, state = newState)
+            }
+            senderFrameCryptor = cryptor
+            LayoverFileLogger.log("WebRTC E2EE: attached sender AES-GCM FrameCryptor (participant=$sendParticipant)")
+        } else {
+            throw IllegalStateException("Failed to create audio RtpSender for FrameCryptor")
+        }
 
         peerConnection = pc
         audioSource = source
         localAudioTrack = track
         return pc
+    }
+
+    private fun ensureReceiverFrameCryptorAttachedLocked(pc: PeerConnection) {
+        if (receiverFrameCryptor != null) return
+        val audioReceiver = pc.receivers.firstOrNull { it.track() is AudioTrack }
+            ?: pc.receivers.firstOrNull()
+        if (audioReceiver != null) {
+            handleRemoteAudioReceiverLocked(audioReceiver)
+        }
+    }
+
+    private fun handleRemoteAudioReceiverLocked(receiver: RtpReceiver) {
+        val track = receiver.track()
+        if (track is AudioTrack) {
+            track.setEnabled(true)
+        }
+        if (receiverFrameCryptor != null && remoteAudioRtpReceiver?.id() == receiver.id()) {
+            return
+        }
+        val factory = peerConnectionFactory ?: return
+        val keyProvider = frameCryptorKeyProvider ?: return
+        val role = activeCallRole ?: return
+
+        runCatching { receiverFrameCryptor?.setObserver(null) }
+        runCatching { receiverFrameCryptor?.dispose() }
+        receiverFrameCryptor = null
+
+        val receiveParticipant = participantForReceive(role)
+        val cryptor = FrameCryptorFactory.createFrameCryptorForRtpReceiver(
+            factory,
+            receiver,
+            receiveParticipant,
+            FrameCryptorAlgorithm.AES_GCM,
+            keyProvider
+        )
+        cryptor.setKeyIndex(FRAME_KEY_INDEX)
+        cryptor.setEnabled(true)
+        cryptor.setObserver { participantId, newState ->
+            LayoverFileLogger.log("WebRTC E2EE receiver FrameCryptor[$participantId] -> $newState")
+            callbacks?.onFrameEncryptionStateChanged(isSender = false, state = newState)
+        }
+        remoteAudioRtpReceiver = receiver
+        receiverFrameCryptor = cryptor
+        LayoverFileLogger.log(
+            "WebRTC E2EE: attached receiver AES-GCM FrameCryptor (participant=$receiveParticipant, trackId=${track?.id()})"
+        )
+    }
+
+    private fun participantForSend(role: VoiceCallRole): String = when (role) {
+        VoiceCallRole.CALLER -> PARTICIPANT_CALLER
+        VoiceCallRole.CALLEE -> PARTICIPANT_CALLEE
+    }
+
+    private fun participantForReceive(role: VoiceCallRole): String = when (role) {
+        VoiceCallRole.CALLER -> PARTICIPANT_CALLEE
+        VoiceCallRole.CALLEE -> PARTICIPANT_CALLER
     }
 
     private fun drainBufferedCandidatesLocked(pc: PeerConnection) {
@@ -543,6 +717,26 @@ class WebRtcVoiceEngine(
 
     private fun disposePeerConnectionLocked() {
         iceCandidateBuffer.reset()
+        activeMediaKeys?.zeroize()
+        activeMediaKeys = null
+        activeCallRole = null
+
+        runCatching { senderFrameCryptor?.setObserver(null) }
+        runCatching { senderFrameCryptor?.setEnabled(false) }
+        runCatching { senderFrameCryptor?.dispose() }
+        senderFrameCryptor = null
+
+        runCatching { receiverFrameCryptor?.setObserver(null) }
+        runCatching { receiverFrameCryptor?.setEnabled(false) }
+        runCatching { receiverFrameCryptor?.dispose() }
+        receiverFrameCryptor = null
+
+        runCatching { frameCryptorKeyProvider?.dispose() }
+        frameCryptorKeyProvider = null
+
+        localAudioRtpSender = null
+        remoteAudioRtpReceiver = null
+
         runCatching { localAudioTrack?.setEnabled(false) }
         runCatching { localAudioTrack?.dispose() }
         localAudioTrack = null

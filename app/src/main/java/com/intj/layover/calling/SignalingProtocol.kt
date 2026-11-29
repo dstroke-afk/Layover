@@ -1,6 +1,7 @@
 package com.intj.layover.calling
 
 import org.json.JSONObject
+import java.util.Base64
 
 /**
  * Typed incoming signaling events matching Layover's `server.js` JSON contract.
@@ -19,12 +20,14 @@ sealed interface SignalingEvent {
     data class CallInvite(
         val from: String,
         val sdp: String,
-        val callerUsername: String? = null
+        val callerUsername: String? = null,
+        val e2ee: VoiceCallE2eePayload? = null
     ) : SignalingEvent
 
     data class CallAnswer(
         val from: String,
-        val sdp: String
+        val sdp: String,
+        val e2ee: VoiceCallE2eePayload? = null
     ) : SignalingEvent
 
     data class IceCandidate(
@@ -66,6 +69,7 @@ object SignalingTypes {
 
     const val REASON_KEY_COLLISION = "KEY_COLLISION"
     const val REASON_PEER_OFFLINE = "PEER_OFFLINE"
+    const val REASON_KEY_VERIFICATION_FAILED = "KEY_VERIFICATION_FAILED"
 }
 
 /**
@@ -86,29 +90,41 @@ object SignalingJsonCodec {
         }.toString()
     }
 
+    private const val SDP_E2EE_CARRIER_PREFIX = "a=x-layover-e2ee:"
+
     fun encodeCallInvite(
         to: String,
         sdp: String,
-        callerUsername: String? = null
+        callerUsername: String? = null,
+        e2ee: VoiceCallE2eePayload? = null
     ): String {
+        val wireSdp = if (e2ee != null) appendE2eeCarrierToSdp(sdp, e2ee) else sdp
         return JSONObject().apply {
             put("type", SignalingTypes.CALL_INVITE)
             put("to", to)
-            put("sdp", sdp)
+            put("sdp", wireSdp)
             if (!callerUsername.isNullOrBlank()) {
                 put("caller_username", callerUsername)
+            }
+            if (e2ee != null) {
+                putE2eePayload(e2ee)
             }
         }.toString()
     }
 
     fun encodeCallAnswer(
         to: String,
-        sdp: String
+        sdp: String,
+        e2ee: VoiceCallE2eePayload? = null
     ): String {
+        val wireSdp = if (e2ee != null) appendE2eeCarrierToSdp(sdp, e2ee) else sdp
         return JSONObject().apply {
             put("type", SignalingTypes.CALL_ANSWER)
             put("to", to)
-            put("sdp", sdp)
+            put("sdp", wireSdp)
+            if (e2ee != null) {
+                putE2eePayload(e2ee)
+            }
         }.toString()
     }
 
@@ -159,22 +175,30 @@ object SignalingJsonCodec {
 
             SignalingTypes.CALL_INVITE -> {
                 val from = json.optNonBlankString("from") ?: return null
-                val sdp = extractSdpString(json) ?: return null
+                val rawSdp = extractSdpString(json) ?: return null
+                val (cleanSdp, embeddedE2ee) = stripE2eeCarrierFromSdp(rawSdp)
                 val callerName = json.optNonBlankString("caller_username")
                     ?: json.optNonBlankString("username")
+                val topLevelE2ee = extractE2eePayload(json)
+                val resolvedE2ee = resolveConsistentE2eePayload(topLevelE2ee, embeddedE2ee)
                 SignalingEvent.CallInvite(
                     from = from,
-                    sdp = sdp,
-                    callerUsername = callerName
+                    sdp = cleanSdp,
+                    callerUsername = callerName,
+                    e2ee = resolvedE2ee
                 )
             }
 
             SignalingTypes.CALL_ANSWER -> {
                 val from = json.optNonBlankString("from") ?: return null
-                val sdp = extractSdpString(json) ?: return null
+                val rawSdp = extractSdpString(json) ?: return null
+                val (cleanSdp, embeddedE2ee) = stripE2eeCarrierFromSdp(rawSdp)
+                val topLevelE2ee = extractE2eePayload(json)
+                val resolvedE2ee = resolveConsistentE2eePayload(topLevelE2ee, embeddedE2ee)
                 SignalingEvent.CallAnswer(
                     from = from,
-                    sdp = sdp
+                    sdp = cleanSdp,
+                    e2ee = resolvedE2ee
                 )
             }
 
@@ -239,6 +263,80 @@ object SignalingJsonCodec {
             is JSONObject -> rawObj.optNonBlankString("sdp")
             else -> null
         }
+    }
+
+    private fun appendE2eeCarrierToSdp(sdp: String, payload: VoiceCallE2eePayload): String {
+        val compactJson = JSONObject().apply { putE2eePayload(payload) }.toString()
+        val encoded = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(compactJson.toByteArray(Charsets.UTF_8))
+        val lineBreak = if (sdp.contains("\r\n")) "\r\n" else "\n"
+        val base = sdp.trimEnd('\r', '\n')
+        return "$base$lineBreak$SDP_E2EE_CARRIER_PREFIX$encoded$lineBreak"
+    }
+
+    private fun stripE2eeCarrierFromSdp(rawSdp: String): Pair<String, VoiceCallE2eePayload?> {
+        if (!rawSdp.contains(SDP_E2EE_CARRIER_PREFIX, ignoreCase = true)) {
+            return rawSdp to null
+        }
+        val lineBreak = if (rawSdp.contains("\r\n")) "\r\n" else "\n"
+        val hadTrailingNewline = rawSdp.endsWith("\n") || rawSdp.endsWith("\r")
+        var extracted: VoiceCallE2eePayload? = null
+        val keptLines = ArrayList<String>()
+        rawSdp.split(Regex("\\r?\\n")).forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith(SDP_E2EE_CARRIER_PREFIX, ignoreCase = true)) {
+                val b64 = trimmed.substring(SDP_E2EE_CARRIER_PREFIX.length).trim()
+                if (extracted == null && b64.isNotEmpty()) {
+                    extracted = runCatching {
+                        val decodedJson = String(Base64.getUrlDecoder().decode(b64), Charsets.UTF_8)
+                        extractE2eePayload(JSONObject(decodedJson))
+                    }.getOrNull()
+                }
+            } else {
+                keptLines.add(line)
+            }
+        }
+        // Drop empty element caused by trailing newline before joining
+        while (keptLines.isNotEmpty() && keptLines.last().isEmpty()) {
+            keptLines.removeAt(keptLines.lastIndex)
+        }
+        val cleaned = keptLines.joinToString(lineBreak) + if (hadTrailingNewline) lineBreak else ""
+        return cleaned to extracted
+    }
+
+    private fun resolveConsistentE2eePayload(
+        topLevel: VoiceCallE2eePayload?,
+        embedded: VoiceCallE2eePayload?
+    ): VoiceCallE2eePayload? {
+        return when {
+            topLevel != null && embedded != null -> if (topLevel == embedded) topLevel else null
+            topLevel != null -> topLevel
+            else -> embedded
+        }
+    }
+
+    private fun JSONObject.putE2eePayload(payload: VoiceCallE2eePayload) {
+        put("e2ee_version", payload.e2eeVersion)
+        put("call_id", payload.callId)
+        put("identity_public_key", payload.identityPublicKeyBase64)
+        put("ephemeral_public_key", payload.ephemeralPublicKeyBase64)
+        put("key_signature", payload.keySignatureBase64)
+    }
+
+    private fun extractE2eePayload(json: JSONObject): VoiceCallE2eePayload? {
+        val version = json.optInt("e2ee_version", -1)
+        if (version <= 0) return null
+        val callId = json.optNonBlankString("call_id") ?: return null
+        val identityPub = json.optNonBlankString("identity_public_key") ?: return null
+        val ephemeralPub = json.optNonBlankString("ephemeral_public_key") ?: return null
+        val keySig = json.optNonBlankString("key_signature") ?: return null
+        return VoiceCallE2eePayload(
+            e2eeVersion = version,
+            callId = callId,
+            identityPublicKeyBase64 = identityPub,
+            ephemeralPublicKeyBase64 = ephemeralPub,
+            keySignatureBase64 = keySig
+        )
     }
 
     private fun JSONObject.optNonBlankString(key: String): String? {
