@@ -1,10 +1,12 @@
 package com.intj.layover.ui.screens
 
+import android.Manifest
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
 import android.view.Gravity
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.core.graphics.drawable.toDrawable
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -48,6 +50,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Block
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -187,6 +190,10 @@ fun ChatScreen(
     onCancelPhotoTransfer: (transferId: String) -> Unit = {},
     onDeleteMessageForMe: (ChatMessage) -> Unit = {},
     onDeleteMessageForEveryone: (ChatMessage) -> Unit = {},
+    voiceCallStatusBanner: String? = null,
+    isVoiceCallOfflineBanner: Boolean = false,
+    onDismissVoiceCallBanner: () -> Unit = {},
+    onStartVoiceCall: () -> Unit = {},
     onNavigateBack: () -> Unit
 ) {
     chatTrace("ChatScreen:ENTRY", "peerId=${peer?.id ?: "null"}, messagesCount=${messages.size}, isBlocked=$isBlocked, isBlockedByPeer=$isBlockedByPeer, isMuted=$isMuted")
@@ -200,11 +207,37 @@ fun ChatScreen(
     var showAttachmentSheet by remember { mutableStateOf(false) }
     var pendingDownloadTransferId by remember { mutableStateOf<String?>(null) }
     var pendingOpenPhotoPicker by remember { mutableStateOf(false) }
+    var pendingVoiceCallAfterAudioPerm by remember { mutableStateOf(false) }
     var fullScreenPhoto by remember { mutableStateOf<FullScreenPhotoTarget?>(null) }
     val density = LocalDensity.current
     val isInspectionMode = LocalInspectionMode.current
     val imeBottomPx = WindowInsets.ime.getBottom(density)
     val inputInteractionSource = remember { MutableInteractionSource() }
+    val voiceCallAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val shouldStartCall = pendingVoiceCallAfterAudioPerm
+        pendingVoiceCallAfterAudioPerm = false
+        if (granted && shouldStartCall) {
+            onStartVoiceCall()
+        } else if (!granted && shouldStartCall) {
+            Toast.makeText(
+                context,
+                "Microphone permission is required for voice calls.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+    val handleDirectVoiceCallClick: () -> Unit = {
+        if (!isBlocked && !isBlockedByPeer) {
+            if (isInspectionMode || BlePermissionHelper.hasRecordAudioPermission(context)) {
+                onStartVoiceCall()
+            } else {
+                pendingVoiceCallAfterAudioPerm = true
+                voiceCallAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -442,6 +475,21 @@ fun ChatScreen(
                     }
                 }
 
+                // Direct voice call dialer action on ChatScreen only (never inside overflow menu)
+                IconButton(
+                    onClick = {
+                        chatTrace("TopBar:VOICE_CALL_CLICK", "peerId=$peerId, locked=$isChatLocked")
+                        handleDirectVoiceCallClick()
+                    },
+                    enabled = !isChatLocked
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Call,
+                        contentDescription = "Voice Call",
+                        tint = if (isChatLocked) greyDisabledText else colors.cyanPrimary
+                    )
+                }
+
                 Box {
                     IconButton(onClick = {
                         chatTrace("TopBar:MENU_CLICK", "opening dropdown")
@@ -498,6 +546,43 @@ fun ChatScreen(
                 }
                 }
             }
+            }
+
+            if (!voiceCallStatusBanner.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (isVoiceCallOfflineBanner) Color(0x28EF4444) else Color(0x2200D4FF))
+                        .border(
+                            1.dp,
+                            if (isVoiceCallOfflineBanner) Color(0x88EF4444) else Color(0x6600D4FF),
+                            RoundedCornerShape(12.dp)
+                        )
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = voiceCallStatusBanner,
+                        color = if (isVoiceCallOfflineBanner) Color(0xFFFF9B9B) else colors.lightText,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = onDismissVoiceCallBanner,
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Dismiss call status",
+                            tint = colors.mutedText,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(6.dp))

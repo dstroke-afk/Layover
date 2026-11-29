@@ -98,6 +98,7 @@ data class NearbyPeer(
     val gender: GenderOption? = null,
     val age: Int? = null,
     val status: ConnectionStatus = ConnectionStatus.NONE,
+    val onlineKey: String? = null,
     val avatar: PeerAvatar = PeerAvatar(
         peerId = id,
         initials = displayName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("").ifEmpty { "?" }
@@ -213,7 +214,8 @@ data class UserProfile(
     val fullResAvatarFilePath: String? = null,
     val fullResAvatarSha256: String? = null,
     val pendingFullResAvatarBytes: ByteArray? = null,
-    val isVisibleToNearby: Boolean = true
+    val isVisibleToNearby: Boolean = true,
+    val onlineKey: String? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -226,6 +228,7 @@ data class UserProfile(
         if (gender != other.gender) return false
         if (age != other.age) return false
         if (isVisibleToNearby != other.isVisibleToNearby) return false
+        if (onlineKey != other.onlineKey) return false
         if (croppedResolutionLabel != other.croppedResolutionLabel) return false
         if (fullResAvatarFilePath != other.fullResAvatarFilePath) return false
         if (fullResAvatarSha256 != other.fullResAvatarSha256) return false
@@ -251,6 +254,7 @@ data class UserProfile(
         result = 31 * result + gender.hashCode()
         result = 31 * result + (age ?: 0)
         result = 31 * result + isVisibleToNearby.hashCode()
+        result = 31 * result + (onlineKey?.hashCode() ?: 0)
         result = 31 * result + (croppedResolutionLabel?.hashCode() ?: 0)
         result = 31 * result + (fullResAvatarFilePath?.hashCode() ?: 0)
         result = 31 * result + (fullResAvatarSha256?.hashCode() ?: 0)

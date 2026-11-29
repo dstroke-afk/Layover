@@ -1,5 +1,6 @@
 package com.intj.layover
 
+import android.Manifest
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.os.Bundle
@@ -62,6 +63,7 @@ import com.intj.layover.ble.BlePermissionHelper
 import com.intj.layover.ble.BleProximityService
 import com.intj.layover.ble.LayoverAppRuntime
 import com.intj.layover.ble.PeerAliasRegistry
+import com.intj.layover.calling.VoiceCallPhase
 import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.formatPeerNameWithBadge
 import com.intj.layover.navigation.LayoverNavGraph
@@ -69,6 +71,7 @@ import com.intj.layover.navigation.LayoverRoute
 import com.intj.layover.notifications.LayoverNotificationManager
 import com.intj.layover.notifications.NotificationDeepLink
 import com.intj.layover.ui.components.PeerFullResAvatarViewerDialog
+import com.intj.layover.ui.components.VoiceCallOverlay
 import com.intj.layover.ui.components.decodeSampledImageBitmap
 import com.intj.layover.ui.screens.OneTimeUsernameDialog
 import com.intj.layover.ui.screens.initialsForName
@@ -126,6 +129,7 @@ class MainActivity : ComponentActivity() {
             val lifecycleOwner = LocalLifecycleOwner.current
             val bleStatus by runtime.bleStateController.statusState.collectAsState()
             val uiState by runtime.uiState.collectAsState()
+            val voiceCallState by runtime.onlineVoiceCallController.uiState.collectAsState()
             val hasSetUsername by runtime.hasSetUsername.collectAsState()
             val isRuntimeReady by runtime.isRuntimeReady.collectAsState()
             val incomingRequestPeer by runtime.incomingRequestPeer.collectAsState()
@@ -166,6 +170,24 @@ class MainActivity : ComponentActivity() {
             ) { permsMap ->
                 val grantedNow = BlePermissionHelper.hasWifiHotspotPermissions(context)
                 LayoverFileLogger.log("Wi-Fi hotspot permission result: grantedNow=$grantedNow, details=$permsMap")
+            }
+
+            var acceptIncomingAfterAudioPerm by remember { mutableStateOf(false) }
+            val incomingCallAudioPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestPermission()
+            ) { granted ->
+                val shouldAccept = acceptIncomingAfterAudioPerm
+                acceptIncomingAfterAudioPerm = false
+                if (granted && shouldAccept) {
+                    runtime.onlineVoiceCallController.acceptIncomingCall()
+                } else if (!granted && shouldAccept) {
+                    Toast.makeText(
+                        context,
+                        "Microphone permission is required to accept voice calls.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    runtime.onlineVoiceCallController.rejectIncomingCall()
+                }
             }
 
             val permissionLauncher = rememberLauncherForActivityResult(
@@ -658,6 +680,32 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                if (voiceCallState.callPhase != VoiceCallPhase.IDLE) {
+                    VoiceCallOverlay(
+                        callState = voiceCallState,
+                        onAcceptCall = {
+                            if (BlePermissionHelper.hasRecordAudioPermission(context)) {
+                                runtime.onlineVoiceCallController.acceptIncomingCall()
+                            } else {
+                                acceptIncomingAfterAudioPerm = true
+                                incomingCallAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        },
+                        onRejectCall = {
+                            runtime.onlineVoiceCallController.rejectIncomingCall()
+                        },
+                        onHangUp = {
+                            runtime.onlineVoiceCallController.hangUp()
+                        },
+                        onToggleMute = {
+                            runtime.onlineVoiceCallController.toggleMute()
+                        },
+                        onToggleSpeaker = {
+                            runtime.onlineVoiceCallController.toggleSpeaker()
+                        }
+                    )
+                }
+
                 LayoverNavGraph(
                     uiState = uiState,
                     onUpdateUiState = { newState ->
@@ -666,7 +714,14 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     navController = navController,
                     skipSplash = initialSkipSplash,
-                    isRuntimeReady = isRuntimeReady
+                    isRuntimeReady = isRuntimeReady,
+                    voiceCallState = voiceCallState,
+                    onStartVoiceCallForPeer = { peerId, displayName, aliases ->
+                        runtime.initiateOnlineVoiceCallForPeer(peerId, displayName, aliases)
+                    },
+                    onDismissVoiceCallBanner = {
+                        runtime.onlineVoiceCallController.clearStatusBanner()
+                    }
                 )
             }
         }

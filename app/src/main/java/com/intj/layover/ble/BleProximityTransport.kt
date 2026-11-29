@@ -496,7 +496,8 @@ class BleProximityTransport(
             displayName = currentUserProfile.displayName,
             gender = currentUserProfile.gender,
             age = currentUserProfile.age,
-            compactAvatarBytes = null
+            compactAvatarBytes = null,
+            onlineKey = currentUserProfile.onlineKey
         )
         if (targetPeerId != null && targetPeerId.isNotBlank()) {
             activePeerId = targetPeerId

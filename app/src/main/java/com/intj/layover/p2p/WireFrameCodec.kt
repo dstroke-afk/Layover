@@ -33,7 +33,8 @@ sealed class WireFrame {
         val displayName: String,
         val gender: GenderOption,
         val age: Int?,
-        val compactAvatarBase64: String?
+        val compactAvatarBase64: String?,
+        val onlineKey: String? = null
     ) : WireFrame()
 
     data class PeerBlockState(
@@ -168,7 +169,8 @@ object WireFrameCodec {
         displayName: String,
         gender: GenderOption,
         age: Int?,
-        compactAvatarBytes: ByteArray?
+        compactAvatarBytes: ByteArray?,
+        onlineKey: String? = null
     ): String {
         val safeName = displayName.replace("|", " ")
         val agePart = age?.toString() ?: ""
@@ -177,7 +179,12 @@ object WireFrameCodec {
         } else {
             ""
         }
-        return "PROFILE_SYNC|$senderId|$safeName|${gender.name}|$agePart|$avatarB64"
+        val safeOnlineKey = onlineKey?.trim()?.replace("|", "").orEmpty()
+        return if (safeOnlineKey.isNotEmpty()) {
+            "PROFILE_SYNC|$senderId|$safeName|${gender.name}|$agePart|$avatarB64|$safeOnlineKey"
+        } else {
+            "PROFILE_SYNC|$senderId|$safeName|${gender.name}|$agePart|$avatarB64"
+        }
     }
 
     fun encodePeerBlockState(senderId: String, blocked: Boolean): String {
@@ -329,12 +336,14 @@ object WireFrameCodec {
                     val gender = GenderOption.fromLabelOrName(parts.getOrNull(3))
                     val age = parts.getOrNull(4)?.takeIf { it.isNotBlank() }?.toIntOrNull()
                     val avatarB64 = parts.getOrNull(5)?.takeIf { it.isNotBlank() }
+                    val onlineKey = parts.getOrNull(6)?.trim()?.takeIf { it.isNotEmpty() }
                     WireFrame.ProfileSync(
                         senderId = parts[1],
                         displayName = parts[2],
                         gender = gender,
                         age = age,
-                        compactAvatarBase64 = avatarB64
+                        compactAvatarBase64 = avatarB64,
+                        onlineKey = onlineKey
                     )
                 } else null
             }

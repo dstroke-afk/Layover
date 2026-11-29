@@ -1,6 +1,27 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
+}
+
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+fun localProp(key: String, defaultValue: String = ""): String {
+    val value = localProps.getProperty(key)?.trim().orEmpty()
+    return if (value.isNotEmpty()) value else defaultValue
+}
+
+fun quoteForBuildConfig(value: String): String {
+    val escaped = value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+    return "\"$escaped\""
 }
 
 android {
@@ -17,6 +38,37 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        buildConfigField(
+            "String",
+            "LAYOVER_SIGNALING_URL",
+            quoteForBuildConfig(localProp("layover.signaling.url", ""))
+        )
+        buildConfigField(
+            "String",
+            "LAYOVER_STUN_URL",
+            quoteForBuildConfig(localProp("layover.ice.stun.url", "stun:stun.l.google.com:19302"))
+        )
+        buildConfigField(
+            "String",
+            "LAYOVER_TURN_UDP_URL",
+            quoteForBuildConfig(localProp("layover.ice.turn.udp.url", "turn:global.relay.metered.ca:443?transport=udp"))
+        )
+        buildConfigField(
+            "String",
+            "LAYOVER_TURN_TCP_URL",
+            quoteForBuildConfig(localProp("layover.ice.turn.tcp.url", "turn:global.relay.metered.ca:443?transport=tcp"))
+        )
+        buildConfigField(
+            "String",
+            "LAYOVER_TURN_USERNAME",
+            quoteForBuildConfig(localProp("layover.ice.turn.username", ""))
+        )
+        buildConfigField(
+            "String",
+            "LAYOVER_TURN_PASSWORD",
+            quoteForBuildConfig(localProp("layover.ice.turn.password", ""))
+        )
     }
 
     buildTypes {
@@ -33,6 +85,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 
@@ -48,7 +101,12 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.lifecycle.runtime.ktx)
+    implementation(libs.okhttp)
+    implementation(libs.stream.webrtc.android)
+    implementation(libs.androidx.datastore.preferences)
     testImplementation(libs.junit)
+    testImplementation(libs.org.json)
+    testImplementation(libs.kotlinx.coroutines.test)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

@@ -191,6 +191,7 @@ private fun mergeCanonicalPeers(existing: NearbyPeer, incoming: NearbyPeer): Nea
         gender = bestGender,
         age = bestAge,
         status = bestStatus,
+        onlineKey = incoming.onlineKey ?: existing.onlineKey,
         avatar = existing.avatar.copy(
             peerId = bestId,
             initials = initialsForName(bestName, fallback = existing.avatar.initials.ifEmpty { "?" }),

@@ -1,0 +1,12 @@
+# Copy these properties into your local.properties file (never commit real TURN credentials to Git).
+# sdk.dir=/path/to/Android/Sdk
+
+# WebSocket signaling server endpoint (Cloudflare Quick Tunnel hostname may change on restart)
+layover.signaling.url=wss://your-tunnel-hostname.trycloudflare.com
+
+# WebRTC ICE Servers (STUN + Metered Open Relay TURN)
+layover.ice.stun.url=stun:stun.l.google.com:19302
+layover.ice.turn.udp.url=turn:global.relay.metered.ca:443?transport=udp
+layover.ice.turn.tcp.url=turn:global.relay.metered.ca:443?transport=tcp
+layover.ice.turn.username=YOUR_METERED_TURN_USERNAME
+layover.ice.turn.password=YOUR_METERED_TURN_PASSWORD

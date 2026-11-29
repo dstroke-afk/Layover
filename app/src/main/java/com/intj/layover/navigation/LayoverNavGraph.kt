@@ -28,6 +28,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.intj.layover.ble.PeerAliasRegistry
+import com.intj.layover.calling.VoiceCallUiState
 import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.ChatMessage
 import com.intj.layover.model.ConnectionStatus
@@ -152,7 +153,10 @@ fun LayoverNavGraph(
     modifier: Modifier = Modifier,
     navController: NavHostController = rememberNavController(),
     skipSplash: Boolean = false,
-    isRuntimeReady: Boolean = true
+    isRuntimeReady: Boolean = true,
+    voiceCallState: VoiceCallUiState = VoiceCallUiState(),
+    onStartVoiceCallForPeer: (peerId: String, displayName: String, aliases: Collection<String>) -> Unit = { _, _, _ -> },
+    onDismissVoiceCallBanner: () -> Unit = {}
 ) {
     val toggleBlockPeer = { rawPeerId: String ->
         val queryAliases = PeerAliasRegistry.resolveStableIdentifiers(rawPeerId).ifEmpty { setOf(rawPeerId.trim()) }
@@ -520,6 +524,15 @@ fun LayoverNavGraph(
                         )
                         onUpdateUiState(uiState.copy(chatMessages = result.updatedChatMessages))
                     }
+                },
+                voiceCallStatusBanner = voiceCallState.statusBanner,
+                isVoiceCallOfflineBanner = voiceCallState.isPeerOfflineError,
+                onDismissVoiceCallBanner = onDismissVoiceCallBanner,
+                onStartVoiceCall = {
+                    if (isBlocked || isBlockedByPeer) return@ChatScreen
+                    val targetPeerId = peer?.id?.takeIf { it.isNotBlank() } ?: peerId
+                    val targetPeerName = peer?.displayName?.takeIf { it.isNotBlank() } ?: "Layover Peer"
+                    onStartVoiceCallForPeer(targetPeerId, targetPeerName, chatAliases)
                 },
                 onNavigateBack = {
                     navController.popBackStack()

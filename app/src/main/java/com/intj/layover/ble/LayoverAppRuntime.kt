@@ -10,6 +10,9 @@ import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.intj.layover.calling.OnlineIdentity
+import com.intj.layover.calling.OnlineIdentityRules
+import com.intj.layover.calling.OnlineVoiceCallController
 import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.ChatMessage
 import com.intj.layover.model.ConnectionStatus
@@ -57,6 +60,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         private const val KEY_MUTED_PEER_IDS = "muted_peer_ids"
         private const val KEY_ACCEPTED_PEER_IDS = "accepted_peer_ids"
         private const val KEY_CHAT_HISTORY = "chat_history_v1"
+        private const val KEY_PEER_ONLINE_KEYS = "peer_online_keys_v1"
+        private const val KEY_PEER_ONLINE_NAMES = "peer_online_names_v1"
         private const val MAX_PERSISTED_MESSAGES_PER_PEER = 200
 
         internal fun serializeChatHistory(chatMessages: Map<String, List<ChatMessage>>): String {
@@ -361,8 +366,12 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     val bleTransport: BleProximityTransport
     val peerDpCacheStore = PeerDpCacheStore(appContext)
     val wifiPhotoTransferManager: WifiPhotoTransferManager
+    val onlineVoiceCallController: OnlineVoiceCallController
     val notificationEvaluator = NotificationEligibilityEvaluator()
     val unreadTracker = UnreadMessageTracker()
+
+    private val peerOnlineKeyByAlias = ConcurrentHashMap<String, String>()
+    private val peerDisplayNameByOnlineKey = ConcurrentHashMap<String, String>()
 
     private class CachedPeerProfileMeta(
         val displayName: String? = null,
@@ -427,6 +436,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     init {
         LayoverNotificationManager.ensureChannelsCreated(appContext)
+        loadPersistedPeerOnlineKeys()
+
+        onlineVoiceCallController = OnlineVoiceCallController(
+            appContext = appContext,
+            peerDisplayNameResolver = { onlineKey -> resolveDisplayNameForOnlineKey(onlineKey) },
+            onLocalIdentityReady = { identity -> handleLocalOnlineIdentityReady(identity) }
+        )
 
         val savedDeviceId = prefs.getString("device_id", null) ?: run {
             val newId = "dev_" + UUID.randomUUID().toString().take(8)
@@ -633,6 +649,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
         registerBluetoothReceiver()
         wireTransportCollectors()
+        // Phase 2 online WebRTC E2EE voice calling: restore/generate persisted online_key & register
+        onlineVoiceCallController.syncUsernameAndConnect(if (usernameAlreadySet) savedName else "")
         _isRuntimeReady.value = true
     }
 
@@ -694,6 +712,175 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 sendPendingSeenAcksForChat(clean)
             }
         }
+    }
+
+    fun initiateOnlineVoiceCallForPeer(
+        peerId: String,
+        peerDisplayName: String,
+        candidateAliases: Collection<String> = emptyList()
+    ) {
+        val state = _uiState.value
+        val allCandidates = buildList {
+            if (peerId.isNotBlank()) add(peerId)
+            addAll(candidateAliases)
+            if (peerDisplayName.isNotBlank()) add(peerDisplayName)
+        }
+        val matchedPeer = findMatchingPeer(state.nearbyPeers, peerId, peerDisplayName)
+        val safeName = peerDisplayName.trim()
+            .ifBlank { matchedPeer?.displayName?.trim().orEmpty() }
+            .ifBlank { "Layover Peer" }
+
+        val targetOnlineKey = matchedPeer?.onlineKey?.takeIf { OnlineIdentityRules.isValidOnlineKey(it) }
+            ?: lookupPeerOnlineKey(
+                allCandidates + listOfNotNull(
+                    matchedPeer?.id,
+                    matchedPeer?.handle,
+                    matchedPeer?.displayName
+                )
+            )
+
+        if (targetOnlineKey.isNullOrBlank()) {
+            onlineVoiceCallController.notifyPeerUnavailableForCall(
+                peerDisplayName = safeName,
+                message = "Connect nearby with $safeName once to enable online voice calls."
+            )
+            return
+        }
+
+        onlineVoiceCallController.startOutgoingCall(
+            rawTargetOnlineKey = targetOnlineKey,
+            targetDisplayName = safeName
+        )
+    }
+
+    private fun handleLocalOnlineIdentityReady(identity: OnlineIdentity) {
+        val currentProfile = _uiState.value.userProfile
+        if (currentProfile.onlineKey == identity.onlineKey) return
+        val updatedProfile = currentProfile.copy(onlineKey = identity.onlineKey)
+        _uiState.update { it.copy(userProfile = updatedProfile) }
+        bleTransport.updateProfile(updatedProfile)
+        if (gattSessionManager.connectionState.value == com.intj.layover.p2p.RfcommConnectionState.CONNECTED) {
+            bleTransport.sendProfileSync()
+        }
+    }
+
+    private fun recordPeerOnlineKey(
+        aliases: Collection<String>,
+        onlineKey: String,
+        displayName: String?
+    ) {
+        val normalizedKey = onlineKey.trim().lowercase()
+        if (!OnlineIdentityRules.isValidOnlineKey(normalizedKey)) return
+
+        val expanded = LinkedHashSet<String>()
+        aliases.forEach { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty()) {
+                expanded.add(trimmed.lowercase())
+                PeerAliasRegistry.resolveAliases(trimmed).forEach { alias ->
+                    val clean = alias.trim()
+                    if (clean.isNotEmpty()) expanded.add(clean.lowercase())
+                }
+            }
+        }
+        val state = _uiState.value
+        val matchedPeers = state.nearbyPeers.filter { peer ->
+            expanded.any { a ->
+                peer.id.equals(a, ignoreCase = true) ||
+                    peer.handle.equals(a, ignoreCase = true) ||
+                    (peer.displayName.isNotBlank() && peer.displayName.equals(a, ignoreCase = true))
+            }
+        }
+        matchedPeers.forEach { peer ->
+            if (peer.id.isNotBlank()) expanded.add(peer.id.lowercase())
+            if (peer.handle.isNotBlank()) expanded.add(peer.handle.lowercase())
+            if (peer.displayName.isNotBlank()) expanded.add(peer.displayName.lowercase())
+        }
+
+        expanded.forEach { key ->
+            peerOnlineKeyByAlias[key] = normalizedKey
+        }
+        val cleanName = displayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: matchedPeers.firstOrNull { it.displayName.isNotBlank() }?.displayName
+        if (!cleanName.isNullOrBlank()) {
+            peerDisplayNameByOnlineKey[normalizedKey] = cleanName
+        }
+        persistPeerOnlineKeys()
+
+        if (matchedPeers.isNotEmpty()) {
+            val matchedIds = matchedPeers.map { it.id }.toSet()
+            _uiState.update { current ->
+                current.copy(
+                    nearbyPeers = canonicalDeduplicatePeers(
+                        current.nearbyPeers.map { peer ->
+                            if (peer.id in matchedIds) peer.copy(onlineKey = normalizedKey) else peer
+                        }
+                    )
+                )
+            }
+        }
+    }
+
+    private fun lookupPeerOnlineKey(aliases: Collection<String>): String? {
+        for (raw in aliases) {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) continue
+            peerOnlineKeyByAlias[trimmed.lowercase()]?.let { return it }
+            PeerAliasRegistry.resolveAliases(trimmed).forEach { alias ->
+                peerOnlineKeyByAlias[alias.trim().lowercase()]?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun resolveDisplayNameForOnlineKey(onlineKey: String): String? {
+        val normalized = onlineKey.trim().lowercase()
+        if (normalized.isEmpty()) return null
+        _uiState.value.nearbyPeers
+            .firstOrNull { it.onlineKey.equals(normalized, ignoreCase = true) && it.displayName.isNotBlank() }
+            ?.displayName
+            ?.let { return it }
+        return peerDisplayNameByOnlineKey[normalized]
+    }
+
+    private fun loadPersistedPeerOnlineKeys() {
+        val rawKeys = prefs.getString(KEY_PEER_ONLINE_KEYS, null)
+        if (!rawKeys.isNullOrBlank()) {
+            rawKeys.lineSequence().forEach { line ->
+                val idx = line.indexOf('=')
+                if (idx > 0 && idx < line.lastIndex) {
+                    val alias = line.substring(0, idx).trim().lowercase()
+                    val onlineKey = line.substring(idx + 1).trim().lowercase()
+                    if (alias.isNotEmpty() && OnlineIdentityRules.isValidOnlineKey(onlineKey)) {
+                        peerOnlineKeyByAlias[alias] = onlineKey
+                    }
+                }
+            }
+        }
+        val rawNames = prefs.getString(KEY_PEER_ONLINE_NAMES, null)
+        if (!rawNames.isNullOrBlank()) {
+            rawNames.lineSequence().forEach { line ->
+                val idx = line.indexOf('=')
+                if (idx > 0 && idx < line.lastIndex) {
+                    val onlineKey = line.substring(0, idx).trim().lowercase()
+                    val name = line.substring(idx + 1).trim()
+                    if (OnlineIdentityRules.isValidOnlineKey(onlineKey) && name.isNotEmpty()) {
+                        peerDisplayNameByOnlineKey[onlineKey] = name
+                    }
+                }
+            }
+        }
+    }
+
+    private fun persistPeerOnlineKeys() {
+        val serializedKeys = peerOnlineKeyByAlias.entries
+            .joinToString("\n") { (alias, key) -> "$alias=$key" }
+        val serializedNames = peerDisplayNameByOnlineKey.entries
+            .joinToString("\n") { (key, name) -> "$key=${name.replace('\n', ' ')}" }
+        prefs.edit()
+            .putString(KEY_PEER_ONLINE_KEYS, serializedKeys)
+            .putString(KEY_PEER_ONLINE_NAMES, serializedNames)
+            .apply()
     }
 
     private fun isPeerCurrentlyViewedInChat(peerId: String, matchedPeer: NearbyPeer?): Boolean {
@@ -810,6 +997,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         _hasSetUsername.value = true
         _uiState.update { it.copy(userProfile = updatedProfile) }
 
+        // Generate/persist online_key and register on signaling server
+        onlineVoiceCallController.syncUsernameAndConnect(cleanedName)
+
         if (isBackgroundListeningEligible()) {
             BleProximityService.syncServiceState(appContext)
             if (updatedProfile.isVisibleToNearby) {
@@ -840,7 +1030,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             displayName = newState.userProfile.displayName.trim().take(LayoverBleConstants.MAX_NAME_BYTE_LENGTH),
             fullResAvatarFilePath = resolvedFullResPath,
             fullResAvatarSha256 = resolvedFullResSha,
-            pendingFullResAvatarBytes = null
+            pendingFullResAvatarBytes = null,
+            onlineKey = newState.userProfile.onlineKey ?: oldProfile.onlineKey
         )
         val sanitizedBlocked = newState.blockedPeerIds
             .filter { PeerAliasRegistry.isStablePeerIdentifier(it) }
@@ -908,6 +1099,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             }
             sanitizedProfile.fullResAvatarSha256?.let {
                 editor.putString("full_res_avatar_sha256", it)
+            }
+            if (sanitizedProfile.displayName.isNotBlank() &&
+                sanitizedProfile.displayName != oldProfile.displayName
+            ) {
+                onlineVoiceCallController.syncUsernameAndConnect(sanitizedProfile.displayName)
             }
             val avatarChanged = !oldProfile.compactTransferAvatarBytes.contentEquals(sanitizedProfile.compactTransferAvatarBytes) ||
                 !oldProfile.avatarBytes.contentEquals(sanitizedProfile.avatarBytes) ||
@@ -1595,6 +1791,22 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         }
 
         scope.launch {
+            bleTransport.incomingProfileSyncFlow.collect { frame ->
+                val remoteOnlineKey = frame.onlineKey?.trim()?.lowercase()
+                if (!remoteOnlineKey.isNullOrBlank() && OnlineIdentityRules.isValidOnlineKey(remoteOnlineKey)) {
+                    recordPeerOnlineKey(
+                        aliases = listOfNotNull(
+                            frame.senderId.takeIf { it.isNotBlank() },
+                            frame.displayName.takeIf { it.isNotBlank() }
+                        ),
+                        onlineKey = remoteOnlineKey,
+                        displayName = frame.displayName
+                    )
+                }
+            }
+        }
+
+        scope.launch {
             bleTransport.diagnosticsTracker.diagnosticsState.collect { diagnostics ->
                 _uiState.update { it.copy(diagnostics = diagnostics) }
             }
@@ -1660,6 +1872,17 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                             isPeerInAcceptedSet(discovered.id, discovered.handle, resolvedDisplayName) -> ConnectionStatus.ACCEPTED
                             else -> ConnectionStatus.NONE
                         }
+                        val resolvedOnlineKey = discovered.onlineKey
+                            ?: existing?.onlineKey
+                            ?: lookupPeerOnlineKey(
+                                listOfNotNull(
+                                    discovered.id,
+                                    discovered.handle,
+                                    existing?.id,
+                                    existing?.handle,
+                                    resolvedDisplayName
+                                )
+                            )
                         if (existing != null && resolvedStatus != ConnectionStatus.NONE) {
                             discovered.copy(
                                 id = existing.id,
@@ -1668,6 +1891,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                 gender = resolvedGender,
                                 age = resolvedAge,
                                 status = resolvedStatus,
+                                onlineKey = resolvedOnlineKey,
                                 avatar = resolvedAvatar
                             )
                         } else {
@@ -1676,6 +1900,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                 gender = resolvedGender,
                                 age = resolvedAge,
                                 status = resolvedStatus,
+                                onlineKey = resolvedOnlineKey,
                                 avatar = resolvedAvatar
                             )
                         }
