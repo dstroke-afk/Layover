@@ -49,8 +49,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -396,9 +394,6 @@ fun ProfileScreen(
     var avatarErrorMessage by remember { mutableStateOf<String?>(null) }
     var isProcessingImage by remember { mutableStateOf(false) }
 
-    var isVisible by remember(profile.isVisibleToNearby) {
-        mutableStateOf(profile.isVisibleToNearby)
-    }
     var showSavedDialog by remember { mutableStateOf(false) }
 
     val draftParsedAge: Int? = ageDraft.trim().takeIf { it.isNotEmpty() }?.toIntOrNull()
@@ -853,7 +848,7 @@ fun ProfileScreen(
                                 compactTransferAvatarBytes = effectiveCompact,
                                 croppedResolutionLabel = resolutionLabel,
                                 pendingFullResAvatarBytes = savedFullResBytes,
-                                isVisibleToNearby = isVisible
+                                isVisibleToNearby = true
                             )
                             onSaveProfile(updatedProfile)
                             savedFullResBytes = null
@@ -871,62 +866,6 @@ fun ProfileScreen(
                         Icon(imageVector = Icons.Default.Save, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(text = "Save Changes", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    }
-
-                    Spacer(modifier = Modifier.height(22.dp))
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(colors.incomingBubble)
-                            .padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Visible to nearby users",
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.lightText,
-                                fontSize = 15.sp
-                            )
-                            Text(
-                                text = "Allows nearby BLE nodes to discover your profile",
-                                color = colors.mutedText,
-                                fontSize = 12.sp,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                        }
-
-                        Switch(
-                            checked = isVisible,
-                            onCheckedChange = { checked ->
-                                isVisible = checked
-                                if (checked) {
-                                    uiState.transport.startDiscovery(true)
-                                } else {
-                                    uiState.transport.stopDiscovery()
-                                }
-                                val updatedProfile = profile.copy(
-                                    displayName = profile.displayName.trim().take(7),
-                                    age = selectedAge,
-                                    avatarBytes = avatarBytes,
-                                    compactTransferAvatarBytes = compactAvatarBytes ?: avatarBytes,
-                                    croppedResolutionLabel = resolutionLabel,
-                                    pendingFullResAvatarBytes = savedFullResBytes,
-                                    isVisibleToNearby = checked
-                                )
-                                onSaveProfile(updatedProfile)
-                                savedFullResBytes = null
-                            },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = colors.darkBackground,
-                                checkedTrackColor = colors.cyanPrimary,
-                                uncheckedThumbColor = colors.mutedText,
-                                uncheckedTrackColor = colors.darkBackground
-                            )
-                        )
                     }
                 }
             }

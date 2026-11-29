@@ -21,7 +21,8 @@ sealed interface SignalingEvent {
         val from: String,
         val sdp: String,
         val callerUsername: String? = null,
-        val e2ee: VoiceCallE2eePayload? = null
+        val e2ee: VoiceCallE2eePayload? = null,
+        val callMediaType: CallMediaType = CallMediaType.AUDIO
     ) : SignalingEvent
 
     data class CallAnswer(
@@ -96,13 +97,15 @@ object SignalingJsonCodec {
         to: String,
         sdp: String,
         callerUsername: String? = null,
-        e2ee: VoiceCallE2eePayload? = null
+        e2ee: VoiceCallE2eePayload? = null,
+        callMediaType: CallMediaType = CallMediaType.AUDIO
     ): String {
-        val wireSdp = if (e2ee != null) appendE2eeCarrierToSdp(sdp, e2ee) else sdp
+        val wireSdp = if (e2ee != null) appendE2eeCarrierToSdp(sdp, e2ee, callMediaType) else sdp
         return JSONObject().apply {
             put("type", SignalingTypes.CALL_INVITE)
             put("to", to)
             put("sdp", wireSdp)
+            put("call_media_type", callMediaType.wireValue)
             if (!callerUsername.isNullOrBlank()) {
                 put("caller_username", callerUsername)
             }
@@ -176,23 +179,26 @@ object SignalingJsonCodec {
             SignalingTypes.CALL_INVITE -> {
                 val from = json.optNonBlankString("from") ?: return null
                 val rawSdp = extractSdpString(json) ?: return null
-                val (cleanSdp, embeddedE2ee) = stripE2eeCarrierFromSdp(rawSdp)
+                val (cleanSdp, embeddedE2ee, embeddedMediaType) = stripE2eeCarrierFromSdp(rawSdp)
                 val callerName = json.optNonBlankString("caller_username")
                     ?: json.optNonBlankString("username")
                 val topLevelE2ee = extractE2eePayload(json)
                 val resolvedE2ee = resolveConsistentE2eePayload(topLevelE2ee, embeddedE2ee)
+                val rawMediaType = json.optNonBlankString("call_media_type") ?: embeddedMediaType
+                val resolvedMediaType = CallMediaType.fromWireValue(rawMediaType, sdpFallback = cleanSdp)
                 SignalingEvent.CallInvite(
                     from = from,
                     sdp = cleanSdp,
                     callerUsername = callerName,
-                    e2ee = resolvedE2ee
+                    e2ee = resolvedE2ee,
+                    callMediaType = resolvedMediaType
                 )
             }
 
             SignalingTypes.CALL_ANSWER -> {
                 val from = json.optNonBlankString("from") ?: return null
                 val rawSdp = extractSdpString(json) ?: return null
-                val (cleanSdp, embeddedE2ee) = stripE2eeCarrierFromSdp(rawSdp)
+                val (cleanSdp, embeddedE2ee, _) = stripE2eeCarrierFromSdp(rawSdp)
                 val topLevelE2ee = extractE2eePayload(json)
                 val resolvedE2ee = resolveConsistentE2eePayload(topLevelE2ee, embeddedE2ee)
                 SignalingEvent.CallAnswer(
@@ -265,8 +271,17 @@ object SignalingJsonCodec {
         }
     }
 
-    private fun appendE2eeCarrierToSdp(sdp: String, payload: VoiceCallE2eePayload): String {
-        val compactJson = JSONObject().apply { putE2eePayload(payload) }.toString()
+    private fun appendE2eeCarrierToSdp(
+        sdp: String,
+        payload: VoiceCallE2eePayload,
+        callMediaType: CallMediaType? = null
+    ): String {
+        val compactJson = JSONObject().apply {
+            putE2eePayload(payload)
+            if (callMediaType != null) {
+                put("call_media_type", callMediaType.wireValue)
+            }
+        }.toString()
         val encoded = Base64.getUrlEncoder().withoutPadding()
             .encodeToString(compactJson.toByteArray(Charsets.UTF_8))
         val lineBreak = if (sdp.contains("\r\n")) "\r\n" else "\n"
@@ -274,23 +289,32 @@ object SignalingJsonCodec {
         return "$base$lineBreak$SDP_E2EE_CARRIER_PREFIX$encoded$lineBreak"
     }
 
-    private fun stripE2eeCarrierFromSdp(rawSdp: String): Pair<String, VoiceCallE2eePayload?> {
+    private data class StrippedSdpCarrier(
+        val cleanSdp: String,
+        val payload: VoiceCallE2eePayload?,
+        val callMediaTypeWire: String?
+    )
+
+    private fun stripE2eeCarrierFromSdp(rawSdp: String): StrippedSdpCarrier {
         if (!rawSdp.contains(SDP_E2EE_CARRIER_PREFIX, ignoreCase = true)) {
-            return rawSdp to null
+            return StrippedSdpCarrier(rawSdp, null, null)
         }
         val lineBreak = if (rawSdp.contains("\r\n")) "\r\n" else "\n"
         val hadTrailingNewline = rawSdp.endsWith("\n") || rawSdp.endsWith("\r")
         var extracted: VoiceCallE2eePayload? = null
+        var extractedMediaType: String? = null
         val keptLines = ArrayList<String>()
         rawSdp.split(Regex("\\r?\\n")).forEach { line ->
             val trimmed = line.trim()
             if (trimmed.startsWith(SDP_E2EE_CARRIER_PREFIX, ignoreCase = true)) {
                 val b64 = trimmed.substring(SDP_E2EE_CARRIER_PREFIX.length).trim()
                 if (extracted == null && b64.isNotEmpty()) {
-                    extracted = runCatching {
+                    runCatching {
                         val decodedJson = String(Base64.getUrlDecoder().decode(b64), Charsets.UTF_8)
-                        extractE2eePayload(JSONObject(decodedJson))
-                    }.getOrNull()
+                        val obj = JSONObject(decodedJson)
+                        extracted = extractE2eePayload(obj)
+                        extractedMediaType = obj.optNonBlankString("call_media_type")
+                    }
                 }
             } else {
                 keptLines.add(line)
@@ -301,7 +325,7 @@ object SignalingJsonCodec {
             keptLines.removeAt(keptLines.lastIndex)
         }
         val cleaned = keptLines.joinToString(lineBreak) + if (hadTrailingNewline) lineBreak else ""
-        return cleaned to extracted
+        return StrippedSdpCarrier(cleaned, extracted, extractedMediaType)
     }
 
     private fun resolveConsistentE2eePayload(

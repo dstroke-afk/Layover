@@ -81,4 +81,28 @@ object BlePermissionHelper {
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
     }
+
+    fun hasCameraPermission(context: Context): Boolean {
+        return ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun hasVideoCallPermissions(context: Context): Boolean {
+        return hasRecordAudioPermission(context) && hasCameraPermission(context)
+    }
+
+    fun getVideoCallPermissions(): Array<String> {
+        return arrayOf(
+            Manifest.permission.RECORD_AUDIO,
+            Manifest.permission.CAMERA
+        )
+    }
+
+    fun getMissingVideoCallPermissions(context: Context): Array<String> {
+        return getVideoCallPermissions().filter { permission ->
+            ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
+    }
 }

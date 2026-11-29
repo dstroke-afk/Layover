@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -68,6 +69,7 @@ import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.formatPeerNameWithBadge
 import com.intj.layover.navigation.LayoverNavGraph
 import com.intj.layover.navigation.LayoverRoute
+import com.intj.layover.notifications.IncomingCallNotificationAction
 import com.intj.layover.notifications.LayoverNotificationManager
 import com.intj.layover.notifications.NotificationDeepLink
 import com.intj.layover.ui.components.PeerFullResAvatarViewerDialog
@@ -89,6 +91,7 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var runtime: LayoverAppRuntime
     private val pendingDeepLink = MutableStateFlow<NotificationDeepLink?>(null)
+    private var isDuplicateLauncherFinish: Boolean = false
 
     private fun handleIncomingNotificationIntent(intent: Intent?) {
         val deepLink = LayoverNotificationManager.parseDeepLink(intent)
@@ -103,6 +106,23 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingNotificationIntent(intent)
+        if (::runtime.isInitialized) {
+            val activePhase = runtime.onlineVoiceCallController.uiState.value.callPhase
+            LayoverFileLogger.log("MainActivity.onNewIntent: action=${intent.action}, activeCallPhase=$activePhase")
+            if (activePhase != VoiceCallPhase.IDLE) {
+                runtime.onlineVoiceCallController.onAppReturnedToForeground()
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::runtime.isInitialized) {
+            val activePhase = runtime.onlineVoiceCallController.uiState.value.callPhase
+            if (activePhase != VoiceCallPhase.IDLE) {
+                runtime.onlineVoiceCallController.ensureActiveCallMediaResumed()
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -111,6 +131,21 @@ class MainActivity : ComponentActivity() {
             splashView.remove()
         }
         super.onCreate(savedInstanceState)
+
+        // When launched from Android Studio or a notification and later re-opened from the Home Screen
+        // launcher icon under launchMode="singleTop", Android may stack a duplicate launcher Activity
+        // on top of the existing task root. Finish ONLY the duplicate launcher instance so the existing
+        // MainActivity and its active call UI resume cleanly in foreground.
+        if (!isTaskRoot &&
+            intent?.action == Intent.ACTION_MAIN &&
+            intent.hasCategory(Intent.CATEGORY_LAUNCHER)
+        ) {
+            isDuplicateLauncherFinish = true
+            LayoverFileLogger.log("MainActivity.onCreate: duplicate launcher instance detected; resuming existing task root.")
+            finish()
+            return
+        }
+
         WindowCompat.setDecorFitsSystemWindows(window, false)
         enableEdgeToEdge()
 
@@ -130,6 +165,8 @@ class MainActivity : ComponentActivity() {
             val bleStatus by runtime.bleStateController.statusState.collectAsState()
             val uiState by runtime.uiState.collectAsState()
             val voiceCallState by runtime.onlineVoiceCallController.uiState.collectAsState()
+            val localVideoTrack by runtime.onlineVoiceCallController.localVideoTrack.collectAsState()
+            val remoteVideoTrack by runtime.onlineVoiceCallController.remoteVideoTrack.collectAsState()
             val hasSetUsername by runtime.hasSetUsername.collectAsState()
             val isRuntimeReady by runtime.isRuntimeReady.collectAsState()
             val incomingRequestPeer by runtime.incomingRequestPeer.collectAsState()
@@ -172,21 +209,73 @@ class MainActivity : ComponentActivity() {
                 LayoverFileLogger.log("Wi-Fi hotspot permission result: grantedNow=$grantedNow, details=$permsMap")
             }
 
+            var pendingAnswerCallId by remember { mutableStateOf<String?>(null) }
             var acceptIncomingAfterAudioPerm by remember { mutableStateOf(false) }
             val incomingCallAudioPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission()
             ) { granted ->
                 val shouldAccept = acceptIncomingAfterAudioPerm
+                val targetCallId = pendingAnswerCallId
                 acceptIncomingAfterAudioPerm = false
+                pendingAnswerCallId = null
                 if (granted && shouldAccept) {
-                    runtime.onlineVoiceCallController.acceptIncomingCall()
+                    runtime.onlineVoiceCallController.acceptIncomingCall(expectedCallId = targetCallId)
                 } else if (!granted && shouldAccept) {
                     Toast.makeText(
                         context,
                         "Microphone permission is required to accept voice calls.",
                         Toast.LENGTH_SHORT
                     ).show()
-                    runtime.onlineVoiceCallController.rejectIncomingCall()
+                    runtime.onlineVoiceCallController.rejectIncomingCall(expectedCallId = targetCallId)
+                }
+            }
+
+            var acceptIncomingAfterVideoPerms by remember { mutableStateOf(false) }
+            val incomingCallVideoPermissionLauncher = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.RequestMultiplePermissions()
+            ) { permsMap ->
+                val shouldAccept = acceptIncomingAfterVideoPerms
+                val targetCallId = pendingAnswerCallId
+                acceptIncomingAfterVideoPerms = false
+                pendingAnswerCallId = null
+                val allGranted = BlePermissionHelper.hasVideoCallPermissions(context) ||
+                    (permsMap[Manifest.permission.RECORD_AUDIO] == true &&
+                        permsMap[Manifest.permission.CAMERA] == true)
+                if (allGranted && shouldAccept) {
+                    runtime.onlineVoiceCallController.acceptIncomingCall(expectedCallId = targetCallId)
+                } else if (!allGranted && shouldAccept) {
+                    Toast.makeText(
+                        context,
+                        "Camera and microphone permissions are required to accept video calls.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    runtime.onlineVoiceCallController.rejectIncomingCall(expectedCallId = targetCallId)
+                }
+            }
+
+            val handleAnswerIncomingCall: (String?) -> Unit = { expectedCallId ->
+                val activeCallState = runtime.onlineVoiceCallController.uiState.value
+                if (!runtime.onlineVoiceCallController.matchesIncomingCallId(expectedCallId)) {
+                    LayoverFileLogger.log("MainActivity: skipping answer for stale/non-ringing callId=$expectedCallId")
+                } else if (activeCallState.callMediaType.isVideo) {
+                    // One-way video shares the receiver's front camera to the caller on Answer:
+                    // request CAMERA + RECORD_AUDIO before accepting or starting camera capture.
+                    if (BlePermissionHelper.hasVideoCallPermissions(context)) {
+                        runtime.onlineVoiceCallController.acceptIncomingCall(expectedCallId = expectedCallId)
+                    } else {
+                        pendingAnswerCallId = expectedCallId
+                        acceptIncomingAfterVideoPerms = true
+                        val missing = BlePermissionHelper.getMissingVideoCallPermissions(context)
+                        incomingCallVideoPermissionLauncher.launch(
+                            if (missing.isNotEmpty()) missing else BlePermissionHelper.getVideoCallPermissions()
+                        )
+                    }
+                } else if (BlePermissionHelper.hasRecordAudioPermission(context)) {
+                    runtime.onlineVoiceCallController.acceptIncomingCall(expectedCallId = expectedCallId)
+                } else {
+                    pendingAnswerCallId = expectedCallId
+                    acceptIncomingAfterAudioPerm = true
+                    incomingCallAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             }
 
@@ -308,9 +397,16 @@ class MainActivity : ComponentActivity() {
                     when (event) {
                         Lifecycle.Event.ON_STOP -> {
                             runtime.setAppInForeground(false)
+                            val activeCallPhase = runtime.onlineVoiceCallController.uiState.value.callPhase
+                            if (activeCallPhase != VoiceCallPhase.IDLE) {
+                                runtime.onlineVoiceCallController.onAppBackgrounded()
+                                LayoverFileLogger.log(
+                                    "Lifecycle ON_STOP: preserving active call state in LayoverAppRuntime (phase=$activeCallPhase)."
+                                )
+                            }
                             if (runtime.isBackgroundListeningEligible()) {
                                 LayoverFileLogger.log("Lifecycle ON_STOP: keeping BLE background service active for notifications.")
-                            } else {
+                            } else if (activeCallPhase == VoiceCallPhase.IDLE) {
                                 LayoverFileLogger.log("Lifecycle ON_STOP: not eligible for background listening; stopping BLE discovery.")
                                 runtime.bleTransport.stopDiscovery()
                                 BleProximityService.stop(context)
@@ -318,6 +414,9 @@ class MainActivity : ComponentActivity() {
                         }
                         Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
                             runtime.setAppInForeground(true)
+                            if (event == Lifecycle.Event.ON_RESUME) {
+                                runtime.onlineVoiceCallController.onAppReturnedToForeground()
+                            }
                             runtime.bleStateController.refreshPermissionAndAdapterState()
                             val bleGrantedNow = BlePermissionHelper.hasAllRequiredPermissions(context)
                             hasBlePermissions = bleGrantedNow
@@ -357,7 +456,10 @@ class MainActivity : ComponentActivity() {
                 val navController = rememberNavController()
                 val navBackStackEntry by navController.currentBackStackEntryAsState()
                 val currentRoute = navBackStackEntry?.destination?.route
-                val initialSkipSplash = remember { deepLink != null }
+                val initialSkipSplash = remember {
+                    deepLink != null ||
+                        runtime.onlineVoiceCallController.uiState.value.callPhase != VoiceCallPhase.IDLE
+                }
                 val isOnSplash = (!initialSkipSplash && currentRoute == null) ||
                     currentRoute == LayoverRoute.Splash.route
 
@@ -407,12 +509,35 @@ class MainActivity : ComponentActivity() {
                             }
                             runtime.surfacePendingConnectionRequestFromNotification(link.peerId, link.displayName)
                         }
+                        is NotificationDeepLink.IncomingCallAction -> {
+                            LayoverNotificationManager.cancelIncomingCallNotification(context)
+                            when (link.action) {
+                                IncomingCallNotificationAction.ANSWER -> {
+                                    handleAnswerIncomingCall(link.callId.ifBlank { null })
+                                }
+                                IncomingCallNotificationAction.DECLINE -> {
+                                    runtime.onlineVoiceCallController.rejectIncomingCall(
+                                        expectedCallId = link.callId.ifBlank { null }
+                                    )
+                                }
+                                IncomingCallNotificationAction.OPEN -> {
+                                    if (runtime.onlineVoiceCallController.matchesIncomingCallId(link.callId.ifBlank { null }) &&
+                                        navController.currentDestination?.route != LayoverRoute.IncomingCall.route
+                                    ) {
+                                        navController.navigate(LayoverRoute.IncomingCall.route) {
+                                            launchSingleTop = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     pendingDeepLink.value = null
                 }
 
                 val shouldShowUsernameDialog = !isOnSplash &&
                     !hasSetUsername &&
+                    voiceCallState.callPhase == VoiceCallPhase.IDLE &&
                     (hasCompletedInitialPermissionFlow || showUsernameAfterPermissions)
 
                 if (shouldShowUsernameDialog) {
@@ -680,59 +805,121 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                if (voiceCallState.callPhase != VoiceCallPhase.IDLE) {
-                    VoiceCallOverlay(
-                        callState = voiceCallState,
-                        onAcceptCall = {
-                            if (BlePermissionHelper.hasRecordAudioPermission(context)) {
-                                runtime.onlineVoiceCallController.acceptIncomingCall()
-                            } else {
-                                acceptIncomingAfterAudioPerm = true
-                                incomingCallAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                // Dedicated IncomingCallScreen navigation wiring:
+                // Navigate to the incoming call page on INCOMING_RINGING and pop cleanly when answered/declined/ended.
+                val activeNavRoute = navBackStackEntry?.destination?.route
+                LaunchedEffect(voiceCallState.callPhase, activeNavRoute) {
+                    val currentRoute = activeNavRoute ?: navController.currentDestination?.route
+                    if (currentRoute == null) return@LaunchedEffect
+                    if (voiceCallState.callPhase == VoiceCallPhase.INCOMING_RINGING) {
+                        if (currentRoute != LayoverRoute.IncomingCall.route) {
+                            navController.navigate(LayoverRoute.IncomingCall.route) {
+                                launchSingleTop = true
                             }
-                        },
-                        onRejectCall = {
-                            runtime.onlineVoiceCallController.rejectIncomingCall()
-                        },
-                        onHangUp = {
-                            runtime.onlineVoiceCallController.hangUp()
-                        },
-                        onToggleMute = {
-                            runtime.onlineVoiceCallController.toggleMute()
-                        },
-                        onToggleSpeaker = {
-                            runtime.onlineVoiceCallController.toggleSpeaker()
                         }
-                    )
+                    } else if (currentRoute == LayoverRoute.IncomingCall.route) {
+                        val popped = navController.popBackStack(LayoverRoute.IncomingCall.route, inclusive = true)
+                        if (!popped || navController.currentBackStackEntry == null) {
+                            navController.navigate(LayoverRoute.PeopleAround.route) {
+                                launchSingleTop = true
+                            }
+                        }
+                    }
                 }
 
-                LayoverNavGraph(
-                    uiState = uiState,
-                    onUpdateUiState = { newState ->
-                        runtime.updateUiState(newState)
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                    navController = navController,
-                    skipSplash = initialSkipSplash,
-                    isRuntimeReady = isRuntimeReady,
-                    voiceCallState = voiceCallState,
-                    onStartVoiceCallForPeer = { peerId, displayName, aliases ->
-                        runtime.initiateOnlineVoiceCallForPeer(peerId, displayName, aliases)
-                    },
-                    onDismissVoiceCallBanner = {
-                        runtime.onlineVoiceCallController.clearStatusBanner()
+                val isCallOverlayVisible = voiceCallState.callPhase != VoiceCallPhase.IDLE &&
+                    voiceCallState.callPhase != VoiceCallPhase.INCOMING_RINGING
+
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // Keep LayoverNavGraph mounted to preserve navigation backstack, while skipping
+                    // opaque background draws whenever the full-screen call overlay is visible so
+                    // SurfaceViewRenderer punches cleanly through the window on Android 13+.
+                    LayoverNavGraph(
+                        uiState = uiState,
+                        onUpdateUiState = { newState ->
+                            runtime.updateUiState(newState)
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(
+                                if (isCallOverlayVisible) {
+                                    Modifier.drawWithContent { /* Suppressed while full-screen call UI is active */ }
+                                } else {
+                                    Modifier
+                                }
+                            ),
+                        navController = navController,
+                        skipSplash = initialSkipSplash,
+                        isRuntimeReady = isRuntimeReady,
+                        voiceCallState = voiceCallState,
+                        onStartVoiceCallForPeer = { peerId, displayName, aliases ->
+                            runtime.initiateOnlineVoiceCallForPeer(
+                                peerId = peerId,
+                                peerDisplayName = displayName,
+                                candidateAliases = aliases,
+                                callMediaType = com.intj.layover.calling.CallMediaType.AUDIO
+                            )
+                        },
+                        onStartVideoCallForPeer = { peerId, displayName, aliases ->
+                            runtime.initiateOnlineVoiceCallForPeer(
+                                peerId = peerId,
+                                peerDisplayName = displayName,
+                                candidateAliases = aliases,
+                                callMediaType = com.intj.layover.calling.CallMediaType.VIDEO_ONE_WAY
+                            )
+                        },
+                        onAnswerIncomingCall = { handleAnswerIncomingCall(null) },
+                        onDeclineIncomingCall = {
+                            runtime.onlineVoiceCallController.rejectIncomingCall()
+                        },
+                        onDismissVoiceCallBanner = {
+                            runtime.onlineVoiceCallController.clearStatusBanner()
+                        }
+                    )
+
+                    if (isCallOverlayVisible) {
+                        VoiceCallOverlay(
+                            callState = voiceCallState,
+                            localVideoTrack = localVideoTrack,
+                            remoteVideoTrack = remoteVideoTrack,
+                            eglBaseContextProvider = {
+                                runtime.onlineVoiceCallController.getEglBaseContext()
+                            },
+                            onHangUp = {
+                                runtime.onlineVoiceCallController.hangUp()
+                            },
+                            onToggleMute = {
+                                runtime.onlineVoiceCallController.toggleMute()
+                            },
+                            onToggleSpeaker = {
+                                runtime.onlineVoiceCallController.toggleSpeaker()
+                            }
+                        )
                     }
-                )
+                }
             }
         }
     }
 
     override fun onDestroy() {
-        LayoverFileLogger.log("MainActivity.onDestroy called (serviceRunning=${BleProximityService.isRunning}, bgEligible=${runtime.isBackgroundListeningEligible()}).")
-        Log.d(TAG, "MainActivity.onDestroy called.")
-        runtime.setAppInForeground(false)
-        if (!runtime.isBackgroundListeningEligible() && !BleProximityService.isRunning) {
-            runtime.bleTransport.stopDiscovery()
+        if (isDuplicateLauncherFinish) {
+            LayoverFileLogger.log("MainActivity.onDestroy: finishing duplicate launcher instance without touching runtime.")
+            super.onDestroy()
+            return
+        }
+        val hasActiveCall = ::runtime.isInitialized &&
+            runtime.onlineVoiceCallController.uiState.value.callPhase != VoiceCallPhase.IDLE
+        LayoverFileLogger.log(
+            "MainActivity.onDestroy called (serviceRunning=${BleProximityService.isRunning}, " +
+                "bgEligible=${if (::runtime.isInitialized) runtime.isBackgroundListeningEligible() else false}, " +
+                "hasActiveCall=$hasActiveCall)."
+        )
+        Log.d(TAG, "MainActivity.onDestroy called (hasActiveCall=$hasActiveCall).")
+        if (::runtime.isInitialized) {
+            runtime.setAppInForeground(false)
+            if (!hasActiveCall && !runtime.isBackgroundListeningEligible() && !BleProximityService.isRunning) {
+                runtime.bleTransport.stopDiscovery()
+            }
         }
         super.onDestroy()
     }

@@ -105,8 +105,16 @@ class BleProximityService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val runtime = LayoverAppRuntime.getInstance(applicationContext)
+        val activeCallPhase = runtime.onlineVoiceCallController.uiState.value.callPhase
         runtime.setAppInForeground(false)
-        if (runtime.isBackgroundListeningEligible()) {
+        if (activeCallPhase != com.intj.layover.calling.VoiceCallPhase.IDLE) {
+            LayoverFileLogger.log(
+                "BleProximityService.onTaskRemoved: active call in progress (phase=$activeCallPhase); keeping service & runtime alive."
+            )
+            if (runtime.isBackgroundListeningEligible()) {
+                runtime.startDiscoveryIfEligible()
+            }
+        } else if (runtime.isBackgroundListeningEligible()) {
             LayoverFileLogger.log("BleProximityService.onTaskRemoved: app swiped away; keeping BLE service & GATT alive.")
             runtime.startDiscoveryIfEligible()
         } else {
@@ -122,6 +130,9 @@ class BleProximityService : Service() {
         val runtime = LayoverAppRuntime.getInstance(applicationContext)
         if (!runtime.isAppInForeground.value || !runtime.isBluetoothEnabled()) {
             runtime.bleTransport.stopDiscovery()
+        }
+        if (runtime.onlineVoiceCallController.uiState.value.callPhase == com.intj.layover.calling.VoiceCallPhase.IDLE) {
+            runtime.onlineVoiceCallController.stopAllCallTones()
         }
         super.onDestroy()
     }

@@ -222,6 +222,55 @@ class BleProximityTransport(
         private const val DECRYPT_RECOVERY_COOLDOWN_MS = 5_000L
         private const val MAX_CONSECUTIVE_DECRYPT_RECOVERIES = 3
         private const val RESET_RESPONSE_DEBOUNCE_MS = 2_000L
+        private const val COMPACT_FALLBACK_DIM_PX = 112
+        private const val COMPACT_FALLBACK_TARGET_BYTES = 6 * 1024
+
+        /**
+         * Ensures raw avatar bytes fit safely within BLE GATT avatar & PROFILE_SYNC wire limits,
+         * downscaling oversized legacy avatars to a compact JPEG when Android's Bitmap APIs are available.
+         */
+        fun ensureCompactBleAvatarBytes(rawBytes: ByteArray?): ByteArray? {
+            if (rawBytes == null || rawBytes.isEmpty()) return null
+            if (rawBytes.size <= GattSessionManager.MAX_BLE_COMPACT_AVATAR_TRANSFER_BYTES) {
+                return rawBytes
+            }
+            return runCatching {
+                val decoded = android.graphics.BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                    ?: return@runCatching null
+                val scaled = android.graphics.Bitmap.createScaledBitmap(
+                    decoded,
+                    COMPACT_FALLBACK_DIM_PX,
+                    COMPACT_FALLBACK_DIM_PX,
+                    true
+                )
+                try {
+                    val qualities = intArrayOf(82, 72, 60, 48, 36)
+                    for (q in qualities) {
+                        val out = java.io.ByteArrayOutputStream()
+                        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, q, out)
+                        val bytes = out.toByteArray()
+                        if (bytes.isNotEmpty() && bytes.size <= COMPACT_FALLBACK_TARGET_BYTES) {
+                            return@runCatching bytes
+                        }
+                    }
+                    val out = java.io.ByteArrayOutputStream()
+                    scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 40, out)
+                    out.toByteArray().takeIf { it.isNotEmpty() && it.size <= GattSessionManager.MAX_BLE_COMPACT_AVATAR_TRANSFER_BYTES }
+                } finally {
+                    if (scaled !== decoded) scaled.recycle()
+                    decoded.recycle()
+                }
+            }.getOrNull()
+        }
+
+        fun resolveTransferableCompactAvatarBytes(profile: UserProfile): ByteArray? {
+            val compact = profile.compactTransferAvatarBytes?.takeIf { it.isNotEmpty() }
+            if (compact != null) {
+                return ensureCompactBleAvatarBytes(compact)
+            }
+            val display = profile.avatarBytes?.takeIf { it.isNotEmpty() }
+            return ensureCompactBleAvatarBytes(display)
+        }
     }
 
     private val scope = CoroutineScope(Dispatchers.Default + Job())
@@ -487,16 +536,22 @@ class BleProximityTransport(
         onDeleteMessageForEveryoneRequested?.invoke(peerId, msgId)
     }
 
-    fun sendProfileSync(targetPeerId: String? = null) {
+    fun sendProfileSync(
+        targetPeerId: String? = null,
+        includeAvatar: Boolean = true
+    ): Boolean {
         val localId = currentUserProfile.handle.ifEmpty { "user" }
-        // Avatar bytes are already fetched via dedicated chunked LAYOVER_AVATAR_CHAR_UUID reads;
-        // omit multi-KB avatar blobs here so PROFILE_SYNC stays compact on the control channel.
+        val compactAvatar = if (includeAvatar) {
+            resolveTransferableCompactAvatarBytes(currentUserProfile)
+        } else {
+            null
+        }
         val frame = WireFrameCodec.encodeProfileSync(
             senderId = localId,
             displayName = currentUserProfile.displayName,
             gender = currentUserProfile.gender,
             age = currentUserProfile.age,
-            compactAvatarBytes = null,
+            compactAvatarBytes = compactAvatar,
             onlineKey = currentUserProfile.onlineKey,
             onlinePublicKey = currentUserProfile.onlinePublicKey
         )
@@ -505,9 +560,14 @@ class BleProximityTransport(
         }
         val targetAliases = collectPeerAliases(targetPeerId, activePeerId, lastGattMac)
         val sent = gattSessionManager.sendFrame(frame, targetAliases)
+        LayoverFileLogger.log(
+            "sendProfileSync queued=$sent: targetPeerId=$targetPeerId, avatarBytes=${compactAvatar?.size ?: 0}, " +
+                "frameBytes=${frame.length}, hasOnlineKey=${!currentUserProfile.onlineKey.isNullOrBlank()}"
+        )
         if (sent) {
             diagnosticsTracker.incrementMessagesSent()
         }
+        return sent
     }
 
     @Volatile
@@ -579,8 +639,9 @@ class BleProximityTransport(
 
     init {
         gattSessionManager.compactAvatarBytesProvider = {
-            currentUserProfile.compactTransferAvatarBytes ?: currentUserProfile.avatarBytes
+            resolveTransferableCompactAvatarBytes(currentUserProfile)
         }
+        gattSessionManager.updateLocalAvatarBytes(resolveTransferableCompactAvatarBytes(currentUserProfile))
 
         gattSessionManager.onOutboundFrameTransmitted = { rawFrame ->
             when (val decoded = WireFrameCodec.decodeFrame(rawFrame)) {
@@ -600,6 +661,7 @@ class BleProximityTransport(
 
         gattSessionManager.onGattReady = {
             initiateE2eeHandshake(isReset = false)
+            sendProfileSync()
             scope.launch {
                 delay(500)
                 resumeScanningIfEligible()
@@ -781,7 +843,10 @@ class BleProximityTransport(
                             frame.age,
                             decodedAvatar
                         )
-                        LayoverFileLogger.log("Received ProfileSync from $effectivePeerId: age=${frame.age}, gender=${frame.gender}")
+                        LayoverFileLogger.log(
+                            "Received ProfileSync from $effectivePeerId: age=${frame.age}, " +
+                                "gender=${frame.gender}, avatarBytes=${decodedAvatar?.size ?: 0}"
+                        )
                         _incomingProfileSyncFlow.emit(frame)
                     }
 
@@ -1308,7 +1373,29 @@ class BleProximityTransport(
     }
 
     fun updateProfile(userProfile: UserProfile) {
+        val previousProfile = currentUserProfile
+        val previousCompact = resolveTransferableCompactAvatarBytes(previousProfile)
         currentUserProfile = userProfile
+        val newCompact = resolveTransferableCompactAvatarBytes(userProfile)
+
+        // Always keep GATT Server's avatar characteristic immediately synced with the latest compact bytes.
+        gattSessionManager.updateLocalAvatarBytes(newCompact)
+
+        val avatarChanged = !previousCompact.contentEquals(newCompact)
+        val profileMetaChanged = previousProfile.displayName != userProfile.displayName ||
+            previousProfile.gender != userProfile.gender ||
+            previousProfile.age != userProfile.age ||
+            previousProfile.onlineKey != userProfile.onlineKey ||
+            previousProfile.onlinePublicKey != userProfile.onlinePublicKey
+
+        if ((avatarChanged || profileMetaChanged) && gattSessionManager.hasReadyChannel()) {
+            LayoverFileLogger.log(
+                "Local profile/avatar updated while GATT channel is active " +
+                    "(avatarChanged=$avatarChanged, metaChanged=$profileMetaChanged, compactBytes=${newCompact?.size ?: 0}); " +
+                    "pushing PROFILE_SYNC."
+            )
+            sendProfileSync(includeAvatar = true)
+        }
     }
 
     override fun startDiscovery(visible: Boolean) {

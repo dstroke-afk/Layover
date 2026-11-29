@@ -10,6 +10,7 @@ import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.intj.layover.calling.CallMediaType
 import com.intj.layover.calling.OnlineIdentity
 import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.calling.OnlineVoiceCallController
@@ -443,7 +444,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
         onlineVoiceCallController = OnlineVoiceCallController(
             appContext = appContext,
+            isAppInForegroundFlow = isAppInForeground,
             peerDisplayNameResolver = { onlineKey -> resolveDisplayNameForOnlineKey(onlineKey) },
+            peerAvatarResolver = { onlineKey -> resolveAvatarForOnlineKey(onlineKey) },
             peerPinnedIdentityKeyResolver = { onlineKey -> resolvePinnedIdentityKeyForOnlineKey(onlineKey) },
             onPeerIdentityKeyVerified = { onlineKey, identityPubKeyB64 ->
                 pinPeerIdentityPublicKey(onlineKey, identityPubKeyB64)
@@ -487,15 +490,35 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         } else {
             null
         }
-        val savedVisible = usernameAlreadySet && prefs.getBoolean("is_visible", true)
+        val resolvedCompactAvatarBytes = savedCompactAvatarBytes?.takeIf { it.isNotEmpty() }
+            ?.let { BleProximityTransport.ensureCompactBleAvatarBytes(it) }
+            ?: savedAvatarBytes?.takeIf { it.isNotEmpty() }
+                ?.let { BleProximityTransport.ensureCompactBleAvatarBytes(it) }
+            ?: savedFullResAvatarPath?.let { path ->
+                runCatching { java.io.File(path).takeIf { it.exists() }?.readBytes() }.getOrNull()
+                    ?.let { BleProximityTransport.ensureCompactBleAvatarBytes(it) }
+            }
+        if (savedCompactAvatarBytes == null && resolvedCompactAvatarBytes != null && resolvedCompactAvatarBytes.isNotEmpty()) {
+            prefs.edit()
+                .putString("compact_avatar_b64", Base64.encodeToString(resolvedCompactAvatarBytes, Base64.NO_WRAP))
+                .apply()
+            LayoverFileLogger.log(
+                "Backfilled compact_avatar_b64 on startup (${resolvedCompactAvatarBytes.size} bytes) for immediate BLE/GATT avatar sync."
+            )
+        }
+        // Visibility toggle was removed from My Profile UI; keep users discoverable whenever setup is complete.
+        val savedVisible = usernameAlreadySet
+        if (usernameAlreadySet && !prefs.getBoolean("is_visible", true)) {
+            prefs.edit().putBoolean("is_visible", true).apply()
+        }
 
         val initialProfile = UserProfile(
             displayName = savedName,
             handle = savedHandle,
             gender = savedGender,
             age = savedAge,
-            avatarBytes = savedAvatarBytes,
-            compactTransferAvatarBytes = savedCompactAvatarBytes,
+            avatarBytes = savedAvatarBytes ?: resolvedCompactAvatarBytes,
+            compactTransferAvatarBytes = resolvedCompactAvatarBytes,
             croppedResolutionLabel = savedResolutionLabel,
             fullResAvatarFilePath = savedFullResAvatarPath,
             fullResAvatarSha256 = savedFullResAvatarSha256,
@@ -695,6 +718,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     fun setAppInForeground(inForeground: Boolean) {
         _isAppInForeground.value = inForeground
+        onlineVoiceCallController.onAppForegroundStateChanged(inForeground)
         if (!inForeground) {
             _activeChatPeerId.value = null
         } else {
@@ -724,7 +748,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     fun initiateOnlineVoiceCallForPeer(
         peerId: String,
         peerDisplayName: String,
-        candidateAliases: Collection<String> = emptyList()
+        candidateAliases: Collection<String> = emptyList(),
+        callMediaType: CallMediaType = CallMediaType.AUDIO
     ) {
         val state = _uiState.value
         val allCandidates = buildList {
@@ -747,16 +772,27 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             )
 
         if (targetOnlineKey.isNullOrBlank()) {
+            val callLabel = if (callMediaType.isVideo) "online video calls" else "online voice calls"
             onlineVoiceCallController.notifyPeerUnavailableForCall(
                 peerDisplayName = safeName,
-                message = "Connect nearby with $safeName once to enable online voice calls."
+                message = "Connect nearby with $safeName once to enable $callLabel."
             )
             return
         }
 
+        val resolvedAvatar = resolveAvatarForOnlineKey(
+            onlineKey = targetOnlineKey,
+            extraAliases = allCandidates + listOfNotNull(
+                matchedPeer?.id,
+                matchedPeer?.handle,
+                matchedPeer?.displayName
+            )
+        )
         onlineVoiceCallController.startOutgoingCall(
             rawTargetOnlineKey = targetOnlineKey,
-            targetDisplayName = safeName
+            targetDisplayName = safeName,
+            callMediaType = callMediaType,
+            targetAvatar = resolvedAvatar
         )
     }
 
@@ -772,10 +808,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             onlinePublicKey = identity.publicKeyBase64
         )
         _uiState.update { it.copy(userProfile = updatedProfile) }
+        // updateProfile syncs GATT avatar state and pushes PROFILE_SYNC if a GATT channel is ready.
         bleTransport.updateProfile(updatedProfile)
-        if (gattSessionManager.connectionState.value == com.intj.layover.p2p.RfcommConnectionState.CONNECTED) {
-            bleTransport.sendProfileSync()
-        }
     }
 
     private fun recordPeerOnlineKey(
@@ -878,6 +912,80 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             ?.displayName
             ?.let { return it }
         return peerDisplayNameByOnlineKey[normalized]
+    }
+
+    private fun resolveAvatarForOnlineKey(
+        onlineKey: String,
+        extraAliases: Collection<String> = emptyList()
+    ): com.intj.layover.calling.ResolvedPeerAvatar? {
+        val normalized = onlineKey.trim().lowercase()
+        val aliases = LinkedHashSet<String>()
+        extraAliases.forEach { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isNotEmpty()) aliases.add(trimmed)
+        }
+        if (normalized.isNotEmpty()) {
+            peerOnlineKeyByAlias.entries.forEach { (aliasKey, mappedOnlineKey) ->
+                if (mappedOnlineKey.equals(normalized, ignoreCase = true) && aliasKey.isNotBlank()) {
+                    aliases.add(aliasKey)
+                }
+            }
+            peerDisplayNameByOnlineKey[normalized]?.takeIf { it.isNotBlank() }?.let { aliases.add(it) }
+        }
+
+        val expandedBeforePeers = LinkedHashSet<String>(aliases)
+        aliases.forEach { alias ->
+            PeerAliasRegistry.resolveAliases(alias).forEach { resolved ->
+                if (resolved.isNotBlank()) expandedBeforePeers.add(resolved)
+            }
+        }
+
+        val state = _uiState.value
+        val matchingPeers = state.nearbyPeers.filter { peer ->
+            (normalized.isNotEmpty() && peer.onlineKey.equals(normalized, ignoreCase = true)) ||
+                expandedBeforePeers.any { alias ->
+                    peer.id.equals(alias, ignoreCase = true) ||
+                        peer.handle.equals(alias, ignoreCase = true) ||
+                        (peer.displayName.isNotBlank() && peer.displayName.equals(alias, ignoreCase = true))
+                }
+        }
+
+        val allAliases = LinkedHashSet<String>(expandedBeforePeers)
+        matchingPeers.forEach { peer ->
+            if (peer.id.isNotBlank()) allAliases.add(peer.id)
+            if (peer.handle.isNotBlank()) allAliases.add(peer.handle)
+            if (peer.displayName.isNotBlank()) allAliases.add(peer.displayName)
+            PeerAliasRegistry.resolveAliases(peer.id).forEach { if (it.isNotBlank()) allAliases.add(it) }
+            PeerAliasRegistry.resolveAliases(peer.handle).forEach { if (it.isNotBlank()) allAliases.add(it) }
+        }
+
+        val avatarBytes = matchingPeers
+            .firstNotNullOfOrNull { it.avatar.avatarBase64OrBytes?.takeIf { bytes -> bytes.isNotEmpty() } }
+            ?: allAliases.firstNotNullOfOrNull { alias ->
+                cachedPeerMetaByAlias[alias]?.avatarBytes?.takeIf { it.isNotEmpty() }
+                    ?: cachedPeerMetaByAlias[alias.lowercase()]?.avatarBytes?.takeIf { it.isNotEmpty() }
+                    ?: cachedPeerMetaByAlias.entries.firstOrNull { (k, _) ->
+                        k.equals(alias, ignoreCase = true)
+                    }?.value?.avatarBytes?.takeIf { it.isNotEmpty() }
+            }
+
+        val currentDigest = PeerDpCacheStore.computeAvatarDigest(avatarBytes)
+        val directCroppedPath = matchingPeers.firstNotNullOfOrNull { peer ->
+            peer.avatar.croppedFullResPath?.takeIf { path ->
+                PeerDpCacheStore.isCroppedPeerDpPath(path) && java.io.File(path).exists()
+            }
+        }
+        val cachedCroppedPath = directCroppedPath
+            ?: currentDigest?.let { digest ->
+                peerDpCacheStore.getCachedPeerDpFile(allAliases, digest)?.absolutePath
+            }
+            ?: peerDpCacheStore.getLatestCachedPeerDpFile(allAliases)?.absolutePath
+
+        if (cachedCroppedPath == null && avatarBytes == null) return null
+        return com.intj.layover.calling.ResolvedPeerAvatar(
+            croppedFullResPath = cachedCroppedPath,
+            avatarBytes = avatarBytes
+        )
     }
 
     private fun resolvePinnedIdentityKeyForOnlineKey(onlineKey: String): String? {
@@ -1049,7 +1157,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     fun confirmInitialProfile(chosenName: String, chosenGender: GenderOption, chosenAge: Int) {
         val cleanedName = chosenName.trim().take(LayoverBleConstants.MAX_NAME_BYTE_LENGTH)
-        val visiblePref = prefs.getBoolean("is_visible", true)
+        val visiblePref = true
         val updatedProfile = _uiState.value.userProfile.copy(
             displayName = cleanedName,
             gender = chosenGender,
@@ -1060,6 +1168,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             .putString("display_name", cleanedName)
             .putString("gender", chosenGender.name)
             .putInt("age", chosenAge)
+            .putBoolean("is_visible", true)
             .putBoolean("username_set", true)
             .putBoolean("initial_permission_flow_done", true)
             .apply()
@@ -1100,11 +1209,19 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 LayoverFileLogger.logError("Failed to save own full-res avatar (bytes=${pendingBytes.size})")
             }
         }
+        val resolvedCompactBytes = newState.userProfile.compactTransferAvatarBytes
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { BleProximityTransport.ensureCompactBleAvatarBytes(it) }
+            ?: newState.userProfile.avatarBytes
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { BleProximityTransport.ensureCompactBleAvatarBytes(it) }
         val sanitizedProfile = newState.userProfile.copy(
             displayName = newState.userProfile.displayName.trim().take(LayoverBleConstants.MAX_NAME_BYTE_LENGTH),
+            compactTransferAvatarBytes = resolvedCompactBytes,
             fullResAvatarFilePath = resolvedFullResPath,
             fullResAvatarSha256 = resolvedFullResSha,
             pendingFullResAvatarBytes = null,
+            isVisibleToNearby = _hasSetUsername.value,
             onlineKey = newState.userProfile.onlineKey ?: oldProfile.onlineKey,
             onlinePublicKey = newState.userProfile.onlinePublicKey ?: oldProfile.onlinePublicKey
         )
@@ -1824,19 +1941,31 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     private fun wireTransportCollectors() {
         bleTransport.onPeerProfileUpdated = { peerId, displayName, gender, age, avatarBytes ->
-            PeerAliasRegistry.linkAliases(listOfNotNull(peerId, displayName?.ifBlank { null }))
+            val derivedInstanceId = peerId.takeIf { it.startsWith("dev_", ignoreCase = true) }
+                ?.let { LayoverBlePayloadEncoder.getInstanceIdHex(it) }
+            PeerAliasRegistry.linkAliases(
+                listOfNotNull(
+                    peerId.takeIf { it.isNotBlank() },
+                    derivedInstanceId?.takeIf { it.isNotBlank() },
+                    displayName?.ifBlank { null }
+                )
+            )
             storeCachedPeerMeta(
-                identifiers = listOf(peerId, displayName),
+                identifiers = listOfNotNull(peerId, derivedInstanceId, displayName),
                 displayName = displayName,
                 gender = gender,
                 age = age,
                 avatarBytes = avatarBytes
             )
+            var matchedExtraAliases: List<String> = emptyList()
             _uiState.update { state ->
                 val matchedPeers = findAllMatchingPeers(state.nearbyPeers, peerId, displayName ?: "")
+                matchedExtraAliases = matchedPeers.flatMap {
+                    listOfNotNull(it.id.ifBlank { null }, it.handle.ifBlank { null }, it.displayName.ifBlank { null })
+                }
                 PeerAliasRegistry.linkAliases(
-                    listOfNotNull(peerId, displayName?.ifBlank { null }) +
-                        matchedPeers.flatMap { listOfNotNull(it.id, it.handle.ifEmpty { null }, it.displayName.ifEmpty { null }) }
+                    listOfNotNull(peerId.ifBlank { null }, derivedInstanceId?.ifBlank { null }, displayName?.ifBlank { null }) +
+                        matchedExtraAliases
                 )
                 val matchedIds = matchedPeers.map { it.id }.toSet()
                 val updatedPeers = state.nearbyPeers.map { p ->
@@ -1848,7 +1977,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                         }
                         val hydratedAvatar = hydrateCroppedFullResAvatar(
                             avatar = baseAvatar,
-                            peerIds = listOf(peerId, p.id, p.handle),
+                            peerIds = listOf(peerId, derivedInstanceId, p.id, p.handle),
                             downloadsByKey = state.peerDpDownloadsByKey
                         )
                         p.copy(
@@ -1862,6 +1991,16 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     }
                 }
                 state.copy(nearbyPeers = canonicalDeduplicatePeers(updatedPeers))
+            }
+            if (avatarBytes != null && avatarBytes.isNotEmpty()) {
+                bleDiscoveryManager.updatePeerAvatarFromProfileSync(
+                    peerId = peerId,
+                    avatarBytes = avatarBytes,
+                    extraAliases = listOfNotNull(
+                        derivedInstanceId?.takeIf { it.isNotBlank() },
+                        displayName?.takeIf { it.isNotBlank() }
+                    ) + matchedExtraAliases
+                )
             }
         }
 

@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -194,6 +195,7 @@ fun ChatScreen(
     isVoiceCallOfflineBanner: Boolean = false,
     onDismissVoiceCallBanner: () -> Unit = {},
     onStartVoiceCall: () -> Unit = {},
+    onStartVideoCall: () -> Unit = {},
     onNavigateBack: () -> Unit
 ) {
     chatTrace("ChatScreen:ENTRY", "peerId=${peer?.id ?: "null"}, messagesCount=${messages.size}, isBlocked=$isBlocked, isBlockedByPeer=$isBlockedByPeer, isMuted=$isMuted")
@@ -208,6 +210,7 @@ fun ChatScreen(
     var pendingDownloadTransferId by remember { mutableStateOf<String?>(null) }
     var pendingOpenPhotoPicker by remember { mutableStateOf(false) }
     var pendingVoiceCallAfterAudioPerm by remember { mutableStateOf(false) }
+    var pendingVideoCallAfterPerms by remember { mutableStateOf(false) }
     var fullScreenPhoto by remember { mutableStateOf<FullScreenPhotoTarget?>(null) }
     val density = LocalDensity.current
     val isInspectionMode = LocalInspectionMode.current
@@ -228,6 +231,24 @@ fun ChatScreen(
             ).show()
         }
     }
+    val videoCallPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { permsMap ->
+        val shouldStartVideoCall = pendingVideoCallAfterPerms
+        pendingVideoCallAfterPerms = false
+        val allGranted = BlePermissionHelper.hasVideoCallPermissions(context) ||
+            (permsMap[Manifest.permission.RECORD_AUDIO] == true &&
+                permsMap[Manifest.permission.CAMERA] == true)
+        if (allGranted && shouldStartVideoCall) {
+            onStartVideoCall()
+        } else if (!allGranted && shouldStartVideoCall) {
+            Toast.makeText(
+                context,
+                "Camera and microphone permissions are required for video calls.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
     val handleDirectVoiceCallClick: () -> Unit = {
         if (!isBlocked && !isBlockedByPeer) {
             if (isInspectionMode || BlePermissionHelper.hasRecordAudioPermission(context)) {
@@ -235,6 +256,16 @@ fun ChatScreen(
             } else {
                 pendingVoiceCallAfterAudioPerm = true
                 voiceCallAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+    }
+    val handleDirectVideoCallClick: () -> Unit = {
+        if (!isBlocked && !isBlockedByPeer) {
+            if (isInspectionMode || BlePermissionHelper.hasVideoCallPermissions(context)) {
+                onStartVideoCall()
+            } else {
+                pendingVideoCallAfterPerms = true
+                videoCallPermissionLauncher.launch(BlePermissionHelper.getVideoCallPermissions())
             }
         }
     }
@@ -456,7 +487,9 @@ fun ChatScreen(
                             text = resolvedName,
                             fontSize = 17.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (isChatLocked) greyDisabledText else colors.lightText
+                            color = if (isChatLocked) greyDisabledText else colors.lightText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -470,12 +503,28 @@ fun ChatScreen(
                         Text(
                             text = statusText,
                             color = if (isChatLocked) greyDisabledText else colors.cyanAccent,
-                            fontSize = 11.sp
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                // Direct voice call dialer action on ChatScreen only (never inside overflow menu)
+                // Direct one-way video & voice call actions on ChatScreen top peer-name card only (never inside overflow menu)
+                IconButton(
+                    onClick = {
+                        chatTrace("TopBar:VIDEO_CALL_CLICK", "peerId=$peerId, locked=$isChatLocked")
+                        handleDirectVideoCallClick()
+                    },
+                    enabled = !isChatLocked
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Videocam,
+                        contentDescription = "Video Call",
+                        tint = if (isChatLocked) greyDisabledText else colors.cyanPrimary
+                    )
+                }
+
                 IconButton(
                     onClick = {
                         chatTrace("TopBar:VOICE_CALL_CLICK", "peerId=$peerId, locked=$isChatLocked")

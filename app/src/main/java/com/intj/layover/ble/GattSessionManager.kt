@@ -83,7 +83,32 @@ class GattSessionManager(
         const val MIN_SAFE_GATT_CHUNK_BYTES = 20
         const val MAX_SAFE_GATT_CHUNK_BYTES = 480
         const val MAX_OUTBOUND_FRAME_BYTES = 65_536
+        const val MAX_BLE_COMPACT_AVATAR_TRANSFER_BYTES = 24 * 1024
         const val STALE_INCOMING_BUFFER_MS = 3_500L
+
+        /**
+         * Wraps raw compact avatar bytes with the 4-byte big-endian length prefix expected by
+         * [fetchAvatarFromDevice]. Returns a 4-byte zero header only when [avatarBytes] is empty.
+         */
+        fun buildFramedAvatarPayload(avatarBytes: ByteArray?): ByteArray {
+            if (avatarBytes == null || avatarBytes.isEmpty()) {
+                return ByteBuffer.allocate(4).putInt(0).array()
+            }
+            return ByteBuffer.allocate(4 + avatarBytes.size)
+                .putInt(avatarBytes.size)
+                .put(avatarBytes)
+                .array()
+        }
+
+        /**
+         * Computes a safe GATT Read Response chunk size for [LAYOVER_AVATAR_CHAR_UUID] reads,
+         * capping to the client's negotiated ATT MTU - 1 when known so slices are never silently
+         * truncated while advancing [avatarReadOffsets].
+         */
+        fun computeAvatarReadChunkSize(negotiatedMtu: Int?): Int {
+            if (negotiatedMtu == null || negotiatedMtu <= 0) return AVATAR_CHUNK_SIZE
+            return min(AVATAR_CHUNK_SIZE, (negotiatedMtu - 1).coerceAtLeast(MIN_SAFE_GATT_CHUNK_BYTES))
+        }
 
         fun isAllowedOutboundFrame(text: String): Boolean {
             return WireFrameCodec.isValidOutboundFrame(text)
@@ -299,13 +324,16 @@ class GattSessionManager(
         }
 
         /**
-         * Enqueues an outbound frame while deduplicating stale queued KEY_EXCHANGE frames and
-         * prioritizing the latest KEY_EXCHANGE ahead of control/encrypted payloads.
+         * Enqueues an outbound frame while deduplicating stale queued KEY_EXCHANGE and PROFILE_SYNC
+         * frames and prioritizing the latest KEY_EXCHANGE ahead of control/encrypted payloads.
          */
         fun enqueueOutboundFrame(queue: ConcurrentLinkedDeque<String>, frame: String) {
             if (frame.startsWith("KEY_EXCHANGE|")) {
                 queue.removeIf { it.startsWith("KEY_EXCHANGE|") }
                 queue.addFirst(frame)
+            } else if (frame.startsWith("PROFILE_SYNC|")) {
+                queue.removeIf { it.startsWith("PROFILE_SYNC|") }
+                queue.addLast(frame)
             } else if (frame.startsWith("PHOTO_DOWNLOAD_REQUEST|")) {
                 queue.removeIf { it == frame }
                 queue.addLast(frame)
@@ -334,6 +362,11 @@ class GattSessionManager(
     var onReconnectRequested: ((failedMac: String?, reason: String) -> Boolean)? = null
     var onOutboundFrameTransmitted: ((rawFrame: String) -> Unit)? = null
     var compactAvatarBytesProvider: (() -> ByteArray?)? = null
+
+    @Volatile
+    private var cachedCompactAvatarBytes: ByteArray = ByteArray(0)
+    @Volatile
+    private var hostedAvatarCharacteristic: BluetoothGattCharacteristic? = null
 
     private var gattServer: BluetoothGattServer? = null
     @Volatile
@@ -504,6 +537,47 @@ class GattSessionManager(
         }
     }
 
+    /**
+     * Immediately synchronizes the GATT Server's avatar characteristic payload whenever the local
+     * [com.intj.layover.model.UserProfile] initializes or its profile picture changes, clearing
+     * any in-progress per-device read offsets so peers never read stale/mixed chunks.
+     */
+    fun updateLocalAvatarBytes(avatarBytes: ByteArray?) {
+        val nextBytes = avatarBytes?.takeIf { it.isNotEmpty() }?.copyOf() ?: ByteArray(0)
+        val changed = !cachedCompactAvatarBytes.contentEquals(nextBytes)
+        cachedCompactAvatarBytes = nextBytes
+        if (changed) {
+            avatarReadOffsets.clear()
+        }
+        val framedPayload = buildFramedAvatarPayload(nextBytes)
+        hostedAvatarCharacteristic?.let { avatarChar ->
+            @Suppress("DEPRECATION")
+            avatarChar.value = framedPayload
+        }
+        if (changed || nextBytes.isNotEmpty()) {
+            LayoverFileLogger.log(
+                "GATT Server local avatar synced: rawBytes=${nextBytes.size}, framedTotal=${framedPayload.size}, " +
+                    "serverActive=${gattServer != null}, offsetsCleared=$changed"
+            )
+        }
+    }
+
+    private fun resolveCurrentLocalAvatarBytes(): ByteArray {
+        val cached = cachedCompactAvatarBytes
+        if (cached.isNotEmpty()) return cached
+        val provided = compactAvatarBytesProvider?.invoke()?.takeIf { it.isNotEmpty() }
+        if (provided != null) {
+            val copy = provided.copyOf()
+            cachedCompactAvatarBytes = copy
+            hostedAvatarCharacteristic?.let { avatarChar ->
+                @Suppress("DEPRECATION")
+                avatarChar.value = buildFramedAvatarPayload(copy)
+            }
+            return copy
+        }
+        return ByteArray(0)
+    }
+
     @SuppressLint("MissingPermission")
     fun startServer() {
         if (!BlePermissionHelper.hasAllRequiredPermissions(context)) {
@@ -589,15 +663,9 @@ class GattSessionManager(
             ) {
                 val targetDevice = device ?: return
                 if (characteristic?.uuid?.equals(LAYOVER_AVATAR_CHAR_UUID) == true) {
-                    val rawAvatar = compactAvatarBytesProvider?.invoke() ?: ByteArray(0)
-                    val framedPayload = if (rawAvatar.isEmpty()) {
-                        ByteBuffer.allocate(4).putInt(0).array()
-                    } else {
-                        ByteBuffer.allocate(4 + rawAvatar.size)
-                            .putInt(rawAvatar.size)
-                            .put(rawAvatar)
-                            .array()
-                    }
+                    val rawAvatar = resolveCurrentLocalAvatarBytes()
+                    val framedPayload = buildFramedAvatarPayload(rawAvatar)
+                    val chunkSize = computeAvatarReadChunkSize(serverClientMtuByAddress[targetDevice.address])
 
                     val trackedOffset = avatarReadOffsets[targetDevice.address]
                     val effectiveOffset = when {
@@ -610,7 +678,7 @@ class GattSessionManager(
                         avatarReadOffsets.remove(targetDevice.address)
                         ByteArray(0)
                     } else {
-                        val end = min(framedPayload.size, effectiveOffset + AVATAR_CHUNK_SIZE)
+                        val end = min(framedPayload.size, effectiveOffset + chunkSize)
                         val chunk = framedPayload.copyOfRange(effectiveOffset, end)
                         val nextPos = end
                         if (nextPos >= framedPayload.size) {
@@ -621,7 +689,7 @@ class GattSessionManager(
                         chunk
                     }
 
-                    LayoverFileLogger.log("GATT Server avatar read: device=${targetDevice.address}, reqOffset=$offset, effectiveOffset=$effectiveOffset, framedTotal=${framedPayload.size}, sent=${slice.size}")
+                    LayoverFileLogger.log("GATT Server avatar read: device=${targetDevice.address}, reqOffset=$offset, effectiveOffset=$effectiveOffset, chunkSize=$chunkSize, framedTotal=${framedPayload.size}, sent=${slice.size}")
                     gattServer?.sendResponse(targetDevice, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
                 } else {
                     gattServer?.sendResponse(targetDevice, requestId, BluetoothGatt.GATT_REQUEST_NOT_SUPPORTED, offset, null)
@@ -762,6 +830,10 @@ class GattSessionManager(
                     BluetoothGattCharacteristic.PROPERTY_READ,
                     BluetoothGattCharacteristic.PERMISSION_READ
                 )
+                val initialAvatarBytes = resolveCurrentLocalAvatarBytes()
+                val initialFramedAvatar = buildFramedAvatarPayload(initialAvatarBytes)
+                @Suppress("DEPRECATION")
+                avatarChar.value = initialFramedAvatar
 
                 val rxDesc = BluetoothGattDescriptor(
                     CLIENT_CONFIG_DESCRIPTOR_UUID,
@@ -775,7 +847,11 @@ class GattSessionManager(
 
                 server.addService(service)
                 gattServer = server
-                LayoverFileLogger.log("GATT Server successfully started and hosting service $LAYOVER_GATT_SERVICE_UUID")
+                hostedAvatarCharacteristic = avatarChar
+                LayoverFileLogger.log(
+                    "GATT Server successfully started and hosting service $LAYOVER_GATT_SERVICE_UUID " +
+                        "(initialAvatarBytes=${initialAvatarBytes.size}, framedTotal=${initialFramedAvatar.size})"
+                )
             } else {
                 setConnectionState(RfcommConnectionState.FAILED, "Failed to open GATT Server")
             }
@@ -949,6 +1025,7 @@ class GattSessionManager(
         } catch (_: Exception) {
         }
         gattServer = null
+        hostedAvatarCharacteristic = null
         synchronized(subscribedClients) { subscribedClients.clear() }
         serverHasSubscribedClient = false
         avatarReadOffsets.clear()
@@ -1754,6 +1831,11 @@ class GattSessionManager(
             return false
         }
 
+        if (frameType == "KEY_EXCHANGE" || frameType == "PROFILE_SYNC") {
+            val prefix = "$frameType|"
+            frameTargetAliases.keys.removeIf { it.startsWith(prefix) }
+            frameRoutePreferences.keys.removeIf { it.startsWith(prefix) }
+        }
         if (targetAliases.isNotEmpty()) {
             frameTargetAliases[text] = targetAliases
         }

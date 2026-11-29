@@ -627,6 +627,98 @@ class BleDiscoveryManager(
         }
     }
 
+    /**
+     * Caches and propagates compact avatar bytes received over an active GATT chat session
+     * (`PROFILE_SYNC`), where background avatar GATT probes in [maybeFetchAvatar] are skipped.
+     * Ensures subsequent BLE scan emissions preserve the latest avatar instead of reverting.
+     */
+    fun updatePeerAvatarFromProfileSync(
+        peerId: String,
+        avatarBytes: ByteArray,
+        extraAliases: Collection<String> = emptyList(),
+        validateBitmap: Boolean = true
+    ): Boolean {
+        if (avatarBytes.isEmpty()) return false
+        if (validateBitmap && !isValidDecodedAvatar(avatarBytes)) {
+            LayoverFileLogger.log(
+                "Ignoring invalid/undecodable avatar bytes from PROFILE_SYNC for peerId=$peerId (${avatarBytes.size} bytes)."
+            )
+            return false
+        }
+
+        val derivedInstanceId = peerId.takeIf { it.startsWith("dev_", ignoreCase = true) }
+            ?.let { LayoverBlePayloadEncoder.getInstanceIdHex(it) }
+
+        val seedAliases = LinkedHashSet<String>()
+        fun addSeed(raw: String?) {
+            val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            seedAliases.add(clean)
+            PeerAliasRegistry.resolveAliases(clean).forEach { resolved ->
+                val trimmed = resolved.trim()
+                if (trimmed.isNotEmpty()) seedAliases.add(trimmed)
+            }
+        }
+
+        addSeed(peerId)
+        addSeed(derivedInstanceId)
+        extraAliases.forEach { addSeed(it) }
+
+        val matchingEntries = peerMap.entries.filter { entry ->
+            seedAliases.any { alias ->
+                entry.key.equals(alias, ignoreCase = true) ||
+                    entry.value.peer.id.equals(alias, ignoreCase = true) ||
+                    entry.value.peer.handle.equals(alias, ignoreCase = true) ||
+                    entry.value.device.address.equals(alias, ignoreCase = true) ||
+                    (entry.value.peer.displayName.isNotBlank() &&
+                        entry.value.peer.displayName.equals(alias, ignoreCase = true))
+            }
+        }
+
+        val allAliases = LinkedHashSet<String>(seedAliases)
+        matchingEntries.forEach { entry ->
+            allAliases.add(entry.key)
+            if (entry.value.peer.id.isNotBlank()) allAliases.add(entry.value.peer.id)
+            if (entry.value.peer.handle.isNotBlank()) allAliases.add(entry.value.peer.handle)
+            if (entry.value.device.address.isNotBlank()) allAliases.add(entry.value.device.address)
+            PeerAliasRegistry.resolveAliases(entry.key).forEach { if (it.isNotBlank()) allAliases.add(it) }
+        }
+
+        val newDigest = computeAvatarDigest(avatarBytes)
+        val avatarCopy = avatarBytes.copyOf()
+        allAliases.forEach { alias ->
+            inFlightAvatarKeys.remove(alias)
+            fetchedAvatarKeys.add(alias)
+            cachedAvatarsByKey[alias] = avatarCopy
+            avatarVersionByKey[alias] = newDigest
+        }
+
+        if (matchingEntries.isNotEmpty()) {
+            matchingEntries.forEach { entry ->
+                val updatedPeer = entry.value.peer.copy(
+                    avatar = entry.value.peer.avatar.copy(avatarBase64OrBytes = avatarCopy)
+                )
+                peerMap[entry.key] = entry.value.copy(peer = updatedPeer)
+            }
+            _discoveredPeers.value = peerMap.values.map { it.peer }
+        }
+
+        LayoverFileLogger.log(
+            "Updated peer avatar cache from PROFILE_SYNC: peerId=$peerId, bytes=${avatarCopy.size}, " +
+                "digest=$newDigest, matchedPeers=${matchingEntries.size}, aliases=${allAliases.size}"
+        )
+        return true
+    }
+
+    fun getCachedAvatarBytes(peerKey: String): ByteArray? {
+        val candidates = (PeerAliasRegistry.resolveAliases(peerKey) + peerKey)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        return candidates.firstNotNullOfOrNull { key ->
+            cachedAvatarsByKey[key]
+                ?: cachedAvatarsByKey.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
+        }
+    }
+
     fun updatePeerStatus(peerId: String, newStatus: ConnectionStatus) {
         val aliases = PeerAliasRegistry.resolveAliases(peerId) + peerId
         val matchingEntries = peerMap.entries.filter { entry ->

@@ -179,6 +179,30 @@ class PeerDpCacheStore(
     }
 
     /**
+     * Looks up the most recently cached cropped full-res peer DP matching any alias in
+     * [peerAliases], useful for remote online calls when the peer is not currently nearby over BLE.
+     */
+    fun getLatestCachedPeerDpFile(peerAliases: Collection<String>): File? {
+        if (!cacheDir.exists()) return null
+        val expandedAliases = expandPeerCacheKeys(peerAliases)
+        if (expandedAliases.isEmpty()) return null
+        val prefixes = expandedAliases
+            .filter { it.isNotBlank() }
+            .map { "$PEER_DP_PREFIX${sanitizeKeySegment(it)}_" }
+            .distinct()
+        if (prefixes.isEmpty()) return null
+        return cacheDir.listFiles()
+            ?.asSequence()
+            ?.filter { file ->
+                file.isFile &&
+                    file.length() > 0L &&
+                    isCroppedPeerDpPath(file.absolutePath) &&
+                    prefixes.any { prefix -> file.name.startsWith(prefix) }
+            }
+            ?.maxByOrNull { it.lastModified() }
+    }
+
+    /**
      * Saves a verified full-res peer DP under a deterministic peer key + [avatarDigest] and removes
      * any stale cached full-res DPs for [peerAliases] with older digests.
      *

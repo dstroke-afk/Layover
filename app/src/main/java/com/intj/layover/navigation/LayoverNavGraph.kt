@@ -36,6 +36,7 @@ import com.intj.layover.model.LayoverUiState
 import com.intj.layover.model.MessageDeliveryStatus
 import com.intj.layover.ui.screens.ChatScreen
 import com.intj.layover.ui.screens.DEFAULT_LOADING_DISPLAY_MS
+import com.intj.layover.ui.screens.IncomingCallScreen
 import com.intj.layover.ui.screens.LayoverLoadingScreen
 import com.intj.layover.ui.screens.PeopleAroundScreen
 import com.intj.layover.ui.screens.ProfileScreen
@@ -61,6 +62,7 @@ sealed class LayoverRoute(val route: String) {
             fun createRoute(peerId: String) = "chat/$peerId"
         }
     }
+    data object IncomingCall : LayoverRoute("incoming_call")
 }
 
 internal fun resolveChatMessagesForPeer(
@@ -156,6 +158,9 @@ fun LayoverNavGraph(
     isRuntimeReady: Boolean = true,
     voiceCallState: VoiceCallUiState = VoiceCallUiState(),
     onStartVoiceCallForPeer: (peerId: String, displayName: String, aliases: Collection<String>) -> Unit = { _, _, _ -> },
+    onStartVideoCallForPeer: (peerId: String, displayName: String, aliases: Collection<String>) -> Unit = { _, _, _ -> },
+    onAnswerIncomingCall: () -> Unit = {},
+    onDeclineIncomingCall: () -> Unit = {},
     onDismissVoiceCallBanner: () -> Unit = {}
 ) {
     val toggleBlockPeer = { rawPeerId: String ->
@@ -534,9 +539,23 @@ fun LayoverNavGraph(
                     val targetPeerName = peer?.displayName?.takeIf { it.isNotBlank() } ?: "Layover Peer"
                     onStartVoiceCallForPeer(targetPeerId, targetPeerName, chatAliases)
                 },
+                onStartVideoCall = {
+                    if (isBlocked || isBlockedByPeer) return@ChatScreen
+                    val targetPeerId = peer?.id?.takeIf { it.isNotBlank() } ?: peerId
+                    val targetPeerName = peer?.displayName?.takeIf { it.isNotBlank() } ?: "Layover Peer"
+                    onStartVideoCallForPeer(targetPeerId, targetPeerName, chatAliases)
+                },
                 onNavigateBack = {
                     navController.popBackStack()
                 }
+            )
+        }
+
+        composable(LayoverRoute.IncomingCall.route) {
+            IncomingCallScreen(
+                callState = voiceCallState,
+                onAnswerCall = onAnswerIncomingCall,
+                onDeclineCall = onDeclineIncomingCall
             )
         }
 

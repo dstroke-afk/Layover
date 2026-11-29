@@ -2,16 +2,23 @@ package com.intj.layover.calling
 
 import android.content.Context
 import com.intj.layover.diagnostics.LayoverFileLogger
+import com.intj.layover.notifications.AndroidIncomingCallNotificationPresenter
+import com.intj.layover.notifications.IncomingCallNotificationCoordinator
+import com.intj.layover.notifications.IncomingCallNotificationPolicy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.webrtc.EglBase
 import org.webrtc.FrameCryptor
 import org.webrtc.PeerConnection
+import org.webrtc.VideoTrack
 import java.util.Locale
 
 enum class VoiceCallPhase {
@@ -23,39 +30,135 @@ enum class VoiceCallPhase {
 }
 
 /**
- * UI state for Phase 2 online WebRTC voice calling with Sprint 1 E2EE verification & frame encryption.
+ * Resolved profile picture data for a remote call peer (cropped full-res disk path preferred,
+ * compact BLE avatar bytes as fallback).
+ */
+data class ResolvedPeerAvatar(
+    val croppedFullResPath: String? = null,
+    val avatarBytes: ByteArray? = null
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as ResolvedPeerAvatar
+        if (croppedFullResPath != other.croppedFullResPath) return false
+        if (avatarBytes != null) {
+            if (other.avatarBytes == null) return false
+            if (!avatarBytes.contentEquals(other.avatarBytes)) return false
+        } else if (other.avatarBytes != null) {
+            return false
+        }
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = croppedFullResPath?.hashCode() ?: 0
+        result = 31 * result + (avatarBytes?.contentHashCode() ?: 0)
+        return result
+    }
+}
+
+/**
+ * UI state for Phase 2 online WebRTC voice & Sprint 2 video calling.
  *
  * IMPORTANT: Never display [identity]'s `onlineKey` or any internal routing key in UI text,
  * dialogs, snackbars, or banners. UI components must only render [remotePeerName] (human-readable
- * display name), verification status, and non-identifying call/status messages.
+ * display name), peer avatar, verification status, and non-identifying call/status messages.
  */
 data class VoiceCallUiState(
     val identity: OnlineIdentity? = null,
     val signalingUrl: String = "",
     val connectionState: SignalingConnectionState = SignalingConnectionState.Disconnected,
     val callPhase: VoiceCallPhase = VoiceCallPhase.IDLE,
+    val callMediaType: CallMediaType = CallMediaType.AUDIO,
+    val callRole: VoiceCallRole? = null,
     val remotePeerName: String? = null,
+    val remotePeerAvatarBytes: ByteArray? = null,
+    val remotePeerCroppedAvatarPath: String? = null,
     val isMuted: Boolean = false,
     val isSpeakerOn: Boolean = false,
     val callConnectedAtMillis: Long? = null,
     val iceRouteLabel: String? = null,
     val isKeyVerified: Boolean = false,
     val isFrameEncryptionActive: Boolean = false,
+    val hasRemoteVideoTrack: Boolean = false,
+    val foregroundRebindGeneration: Int = 0,
     val safetyCode: String? = null,
     val statusBanner: String? = null,
     val isPeerOfflineError: Boolean = false
-)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as VoiceCallUiState
+        if (identity != other.identity) return false
+        if (signalingUrl != other.signalingUrl) return false
+        if (connectionState != other.connectionState) return false
+        if (callPhase != other.callPhase) return false
+        if (callMediaType != other.callMediaType) return false
+        if (callRole != other.callRole) return false
+        if (remotePeerName != other.remotePeerName) return false
+        if (remotePeerAvatarBytes != null) {
+            if (other.remotePeerAvatarBytes == null) return false
+            if (!remotePeerAvatarBytes.contentEquals(other.remotePeerAvatarBytes)) return false
+        } else if (other.remotePeerAvatarBytes != null) {
+            return false
+        }
+        if (remotePeerCroppedAvatarPath != other.remotePeerCroppedAvatarPath) return false
+        if (isMuted != other.isMuted) return false
+        if (isSpeakerOn != other.isSpeakerOn) return false
+        if (callConnectedAtMillis != other.callConnectedAtMillis) return false
+        if (iceRouteLabel != other.iceRouteLabel) return false
+        if (isKeyVerified != other.isKeyVerified) return false
+        if (isFrameEncryptionActive != other.isFrameEncryptionActive) return false
+        if (hasRemoteVideoTrack != other.hasRemoteVideoTrack) return false
+        if (foregroundRebindGeneration != other.foregroundRebindGeneration) return false
+        if (safetyCode != other.safetyCode) return false
+        if (statusBanner != other.statusBanner) return false
+        if (isPeerOfflineError != other.isPeerOfflineError) return false
+        return true
+    }
+
+    override fun hashCode(): Int {
+        var result = identity?.hashCode() ?: 0
+        result = 31 * result + signalingUrl.hashCode()
+        result = 31 * result + connectionState.hashCode()
+        result = 31 * result + callPhase.hashCode()
+        result = 31 * result + callMediaType.hashCode()
+        result = 31 * result + (callRole?.hashCode() ?: 0)
+        result = 31 * result + (remotePeerName?.hashCode() ?: 0)
+        result = 31 * result + (remotePeerAvatarBytes?.contentHashCode() ?: 0)
+        result = 31 * result + (remotePeerCroppedAvatarPath?.hashCode() ?: 0)
+        result = 31 * result + isMuted.hashCode()
+        result = 31 * result + isSpeakerOn.hashCode()
+        result = 31 * result + (callConnectedAtMillis?.hashCode() ?: 0)
+        result = 31 * result + (iceRouteLabel?.hashCode() ?: 0)
+        result = 31 * result + isKeyVerified.hashCode()
+        result = 31 * result + isFrameEncryptionActive.hashCode()
+        result = 31 * result + hasRemoteVideoTrack.hashCode()
+        result = 31 * result + foregroundRebindGeneration
+        result = 31 * result + (safetyCode?.hashCode() ?: 0)
+        result = 31 * result + (statusBanner?.hashCode() ?: 0)
+        result = 31 * result + isPeerOfflineError.hashCode()
+        return result
+    }
+}
 
 /**
  * Coordinates [OnlineIdentityManager], [SignalingWebSocketClient], [VoiceCallE2eeHandshake],
- * and [WebRtcVoiceEngine] for verified end-to-end encrypted WebRTC voice calling without
- * exposing `online_key` anywhere in the UI.
+ * and [WebRtcVoiceEngine] for verified end-to-end encrypted WebRTC audio and video calling
+ * without exposing `online_key` anywhere in the UI.
  */
 class OnlineVoiceCallController(
     private val appContext: Context,
     private val identityManager: OnlineIdentityManager = OnlineIdentityManager(appContext),
     private val voiceEngine: WebRtcVoiceEngine = WebRtcVoiceEngine(appContext),
+    private val isAppInForegroundFlow: StateFlow<Boolean> = MutableStateFlow(true),
+    private val callToneCoordinator: CallToneCoordinator = CallToneCoordinator(AndroidCallTonePlayer(appContext)),
+    private val incomingCallNotificationCoordinator: IncomingCallNotificationCoordinator =
+        IncomingCallNotificationCoordinator(AndroidIncomingCallNotificationPresenter(appContext)),
     private val peerDisplayNameResolver: (onlineKey: String) -> String? = { null },
+    private val peerAvatarResolver: (onlineKey: String) -> ResolvedPeerAvatar? = { null },
     private val peerPinnedIdentityKeyResolver: (onlineKey: String) -> String? = { null },
     private val onPeerIdentityKeyVerified: (onlineKey: String, identityPublicKeyBase64: String) -> Unit = { _, _ -> },
     private val onLocalIdentityReady: (OnlineIdentity) -> Unit = {}
@@ -75,14 +178,32 @@ class OnlineVoiceCallController(
     )
     val uiState: StateFlow<VoiceCallUiState> = _uiState.asStateFlow()
 
+    val localVideoTrack: StateFlow<VideoTrack?> = voiceEngine.localVideoTrack
+    val remoteVideoTrack: StateFlow<VideoTrack?> = voiceEngine.remoteVideoTrack
+
+    fun getEglBaseContext(): EglBase.Context = voiceEngine.getEglBaseContext()
+
     private val pendingLock = Any()
+
+    companion object {
+        private const val TRANSIENT_ICE_DISCONNECT_GRACE_MS = 15_000L
+        private const val OUTGOING_RING_TIMEOUT_MS = 45_000L
+        const val INCOMING_RING_TIMEOUT_MS = IncomingCallNotificationPolicy.INCOMING_CALL_TIMEOUT_MS
+    }
 
     // Strictly internal routing & handshake state; never surfaced to UI state text.
     @Volatile
     private var activeRemotePeerKey: String? = null
+    @Volatile
+    private var wasBackgroundedDuringCall: Boolean = false
+    @Volatile
+    private var outgoingInviteSent: Boolean = false
     private var pendingOutgoingHandshake: PendingOutgoingHandshake? = null
     private var pendingVerifiedIncomingInvite: VerifiedIncomingInvite? = null
+    private var pendingIncomingMediaType: CallMediaType = CallMediaType.AUDIO
     private val pendingIncomingCandidates = mutableListOf<RemoteIceCandidateData>()
+    private var iceDisconnectGraceJob: Job? = null
+    private var ringTimeoutJob: Job? = null
 
     init {
         signalingClient.attachNetworkMonitor(appContext)
@@ -106,10 +227,174 @@ class OnlineVoiceCallController(
             }
         }
         scope.launch {
+            voiceEngine.remoteVideoTrack.collect { track ->
+                _uiState.update { current ->
+                    val hasTrack = track != null && current.callPhase != VoiceCallPhase.IDLE
+                    if (current.hasRemoteVideoTrack == hasTrack) current
+                    else current.copy(hasRemoteVideoTrack = hasTrack)
+                }
+            }
+        }
+        scope.launch {
+            isAppInForegroundFlow.collect { inForeground ->
+                syncCallToneState(isAppInForeground = inForeground)
+                syncCallNotificationState(isAppInForeground = inForeground)
+            }
+        }
+        scope.launch {
             signalingClient.events.collect { event ->
                 handleSignalingEvent(event)
             }
         }
+    }
+
+    fun onAppForegroundStateChanged(inForeground: Boolean) {
+        syncCallToneState(isAppInForeground = inForeground)
+        syncCallNotificationState(isAppInForeground = inForeground)
+    }
+
+    fun matchesIncomingCallId(callId: String?): Boolean {
+        val activeCallId = synchronized(pendingLock) { pendingVerifiedIncomingInvite?.callId }
+        return IncomingCallNotificationPolicy.matchesExpectedCallId(
+            activeCallPhase = _uiState.value.callPhase,
+            activeCallId = activeCallId,
+            expectedCallId = callId
+        )
+    }
+
+    fun onIncomingCallNotificationDismissed(expectedCallId: String? = null) {
+        if (matchesIncomingCallId(expectedCallId)) {
+            LayoverFileLogger.log("VoiceCall: incoming call notification dismissed/expired; stopping ringtone")
+            callToneCoordinator.stopAll()
+            incomingCallNotificationCoordinator.cancel()
+        }
+    }
+
+    fun stopAllCallTones() {
+        callToneCoordinator.stopAll()
+    }
+
+    fun releaseCallTones() {
+        cancelRingTimeoutTimer()
+        callToneCoordinator.release()
+        incomingCallNotificationCoordinator.cancel()
+    }
+
+    private fun syncCallToneState(
+        callPhase: VoiceCallPhase = _uiState.value.callPhase,
+        isAppInForeground: Boolean = isAppInForegroundFlow.value
+    ) {
+        callToneCoordinator.updateState(
+            callPhase = callPhase,
+            isAppInForeground = isAppInForeground,
+            outgoingInviteSent = outgoingInviteSent
+        )
+    }
+
+    private fun syncCallNotificationState(
+        callPhase: VoiceCallPhase = _uiState.value.callPhase,
+        isAppInForeground: Boolean = isAppInForegroundFlow.value
+    ) {
+        val current = _uiState.value
+        val activeCallId = synchronized(pendingLock) { pendingVerifiedIncomingInvite?.callId }
+        incomingCallNotificationCoordinator.updateState(
+            callPhase = callPhase,
+            isAppInForeground = isAppInForeground,
+            callId = activeCallId,
+            callerName = current.remotePeerName,
+            callMediaType = current.callMediaType,
+            callerAvatarBytes = current.remotePeerAvatarBytes,
+            callerCroppedAvatarPath = current.remotePeerCroppedAvatarPath
+        )
+    }
+
+    private fun cancelRingTimeoutTimer() {
+        ringTimeoutJob?.cancel()
+        ringTimeoutJob = null
+    }
+
+    private fun startOutgoingRingTimeoutTimer(targetKey: String, peerDisplayName: String) {
+        cancelRingTimeoutTimer()
+        ringTimeoutJob = scope.launch {
+            delay(OUTGOING_RING_TIMEOUT_MS)
+            val current = _uiState.value
+            if (current.callPhase == VoiceCallPhase.OUTGOING_RINGING &&
+                activeRemotePeerKey.equals(targetKey, ignoreCase = true)
+            ) {
+                LayoverFileLogger.log("VoiceCall: outgoing ring timed out after ${OUTGOING_RING_TIMEOUT_MS}ms")
+                runCatching {
+                    signalingClient.sendJson(
+                        SignalingJsonCodec.encodeCallHangup(to = targetKey, reason = "TIMEOUT")
+                    )
+                }
+                resetCallToIdle(
+                    banner = "No answer from $peerDisplayName.",
+                    isPeerOffline = false
+                )
+            }
+        }
+    }
+
+    private fun startIncomingRingTimeoutTimer(callerKey: String) {
+        cancelRingTimeoutTimer()
+        ringTimeoutJob = scope.launch {
+            delay(INCOMING_RING_TIMEOUT_MS)
+            val current = _uiState.value
+            if (current.callPhase == VoiceCallPhase.INCOMING_RINGING &&
+                activeRemotePeerKey.equals(callerKey, ignoreCase = true)
+            ) {
+                LayoverFileLogger.log("VoiceCall: incoming ring timed out after ${INCOMING_RING_TIMEOUT_MS}ms")
+                resetCallToIdle(banner = null, isPeerOffline = false)
+            }
+        }
+    }
+
+    /**
+     * Records that the Activity moved to background (`ON_STOP`) while a call is active without
+     * altering or clearing any process-scoped call state.
+     */
+    fun onAppBackgrounded() {
+        val current = _uiState.value
+        syncCallToneState(callPhase = current.callPhase, isAppInForeground = false)
+        syncCallNotificationState(callPhase = current.callPhase, isAppInForeground = false)
+        if (current.callPhase == VoiceCallPhase.IDLE) return
+        wasBackgroundedDuringCall = true
+        LayoverFileLogger.log(
+            "VoiceCall: app moved to background during active call (phase=${current.callPhase}, media=${current.callMediaType}); preserving process-scoped state"
+        )
+    }
+
+    /**
+     * Re-binds the active video renderer and refreshes WebRTC camera/audio/track state when the
+     * Activity returns to foreground (`ON_RESUME` / `onNewIntent`) after minimizing during a call.
+     */
+    fun onAppReturnedToForeground() {
+        val current = _uiState.value
+        syncCallToneState(callPhase = current.callPhase, isAppInForeground = true)
+        syncCallNotificationState(callPhase = current.callPhase, isAppInForeground = true)
+        if (current.callPhase == VoiceCallPhase.IDLE) return
+        val shouldTriggerSurfaceRebind = wasBackgroundedDuringCall
+        wasBackgroundedDuringCall = false
+        LayoverFileLogger.log(
+            "VoiceCall: returning to foreground during active call (phase=${current.callPhase}, media=${current.callMediaType}, rebindSurface=$shouldTriggerSurfaceRebind)"
+        )
+        voiceEngine.onAppReturnedToForeground()
+        if (shouldTriggerSurfaceRebind) {
+            _uiState.update { state ->
+                if (state.callPhase == VoiceCallPhase.IDLE) state
+                else state.copy(foregroundRebindGeneration = state.foregroundRebindGeneration + 1)
+            }
+        }
+    }
+
+    /**
+     * Ensures caller front-camera capture and receiver remote video track remain enabled once the
+     * Activity window acquires focus on Android 16+.
+     */
+    fun ensureActiveCallMediaResumed() {
+        val current = _uiState.value
+        if (current.callPhase == VoiceCallPhase.IDLE) return
+        voiceEngine.ensureActiveCallMediaResumed()
     }
 
     /**
@@ -151,19 +436,21 @@ class OnlineVoiceCallController(
         val safeName = peerDisplayName.trim().ifBlank { "This peer" }
         _uiState.update {
             it.copy(
-                statusBanner = message.ifBlank { "$safeName cannot be reached for voice calls right now." },
+                statusBanner = message.ifBlank { "$safeName cannot be reached for calls right now." },
                 isPeerOfflineError = true
             )
         }
     }
 
     /**
-     * Directly initiates a verified, frame-encrypted WebRTC voice call to [rawTargetOnlineKey]
-     * while presenting ONLY [targetDisplayName] in all UI state and status banners.
+     * Directly initiates a verified, frame-encrypted WebRTC audio or one-way front-camera video
+     * call to [rawTargetOnlineKey] while presenting ONLY [targetDisplayName] in all UI state.
      */
     fun startOutgoingCall(
         rawTargetOnlineKey: String,
-        targetDisplayName: String
+        targetDisplayName: String,
+        callMediaType: CallMediaType = CallMediaType.AUDIO,
+        targetAvatar: ResolvedPeerAvatar? = null
     ): DialTargetValidationResult {
         val currentState = _uiState.value
         val selfIdentity = currentState.identity
@@ -176,7 +463,7 @@ class OnlineVoiceCallController(
         if (validation is DialTargetValidationResult.Invalid) {
             _uiState.update {
                 it.copy(
-                    statusBanner = "Voice calling isn't ready for $safeDisplayName yet.",
+                    statusBanner = "Calling isn't ready for $safeDisplayName yet.",
                     isPeerOfflineError = false
                 )
             }
@@ -192,13 +479,14 @@ class OnlineVoiceCallController(
         if (!signalingClient.isRegistered() || selfIdentity == null) {
             reconnectNow()
             val err = DialTargetValidationResult.Invalid(
-                "Connecting to voice calling service. Please try again in a moment."
+                "Connecting to calling service. Please try again in a moment."
             )
             _uiState.update { it.copy(statusBanner = err.reason, isPeerOfflineError = false) }
             return err
         }
 
         val targetKey = (validation as DialTargetValidationResult.Valid).normalizedTargetKey
+        val resolvedAvatar = targetAvatar ?: peerAvatarResolver(targetKey)
         val callId = VoiceCallE2eeHandshake.generateCallId()
         val callerEphKeyPair = X25519Crypto.generateKeyPair()
         val pinnedRemoteIdentityKey = peerPinnedIdentityKeyResolver(targetKey)
@@ -214,28 +502,40 @@ class OnlineVoiceCallController(
         synchronized(pendingLock) {
             pendingOutgoingHandshake?.zeroize()
             activeRemotePeerKey = targetKey
+            outgoingInviteSent = false
             pendingOutgoingHandshake = outgoingHandshake
             pendingVerifiedIncomingInvite = null
+            pendingIncomingMediaType = CallMediaType.AUDIO
             pendingIncomingCandidates.clear()
         }
 
         _uiState.update {
             it.copy(
                 callPhase = VoiceCallPhase.OUTGOING_RINGING,
+                callMediaType = callMediaType,
+                callRole = VoiceCallRole.CALLER,
                 remotePeerName = safeDisplayName,
+                remotePeerAvatarBytes = resolvedAvatar?.avatarBytes,
+                remotePeerCroppedAvatarPath = resolvedAvatar?.croppedFullResPath,
                 isMuted = false,
-                isSpeakerOn = false,
+                isSpeakerOn = callMediaType.isVideo,
                 callConnectedAtMillis = null,
                 iceRouteLabel = null,
                 isKeyVerified = false,
                 isFrameEncryptionActive = false,
                 safetyCode = null,
-                statusBanner = "Calling $safeDisplayName...",
+                statusBanner = if (callMediaType.isVideo) {
+                    "Video calling $safeDisplayName..."
+                } else {
+                    "Calling $safeDisplayName..."
+                },
                 isPeerOfflineError = false
             )
         }
+        startOutgoingRingTimeoutTimer(targetKey = targetKey, peerDisplayName = safeDisplayName)
 
         voiceEngine.startOutgoingOffer(
+            callMediaType = callMediaType,
             callbacks = createVoiceCallbacks(targetKey),
             onOfferCreated = { offerSdp ->
                 scope.launch {
@@ -273,18 +573,34 @@ class OnlineVoiceCallController(
                         to = targetKey,
                         sdp = offerSdp,
                         callerUsername = selfIdentity.username,
-                        e2ee = e2eePayload
+                        e2ee = e2eePayload,
+                        callMediaType = callMediaType
                     )
                     val sent = signalingClient.sendJson(inviteJson)
                     if (!sent) {
                         LayoverFileLogger.logError("VoiceCall: failed to send signed CALL_INVITE")
                         resetCallToIdle(
-                            banner = "Could not reach voice calling server. Check your internet connection.",
+                            banner = "Could not reach calling server. Check your internet connection.",
                             isPeerOffline = false
                         )
                     } else {
+                        val stillRingingAfterSend = synchronized(pendingLock) {
+                            val active = pendingOutgoingHandshake === outgoingHandshake &&
+                                activeRemotePeerKey == targetKey &&
+                                _uiState.value.callPhase == VoiceCallPhase.OUTGOING_RINGING
+                            if (active) {
+                                outgoingInviteSent = true
+                            }
+                            active
+                        }
+                        if (stillRingingAfterSend) {
+                            // Start outgoing ringback cleanly AFTER WebRTC has configured MODE_IN_COMMUNICATION
+                            // and CALL_INVITE has been sent (applies identically to both AUDIO and VIDEO_ONE_WAY).
+                            syncCallToneState(callPhase = VoiceCallPhase.OUTGOING_RINGING)
+                        }
                         LayoverFileLogger.log(
-                            "VoiceCall -> signed E2EE CALL_INVITE sent for peer=$safeDisplayName (callId=$callId)"
+                            "VoiceCall -> signed E2EE CALL_INVITE sent for peer=$safeDisplayName " +
+                                "(media=$callMediaType, callId=$callId, ringbackStarted=$stillRingingAfterSend)"
                         )
                     }
                 }
@@ -296,15 +612,28 @@ class OnlineVoiceCallController(
         return validation
     }
 
-    fun acceptIncomingCall() {
+    fun acceptIncomingCall(expectedCallId: String? = null) {
         val state = _uiState.value
         val selfIdentity = state.identity
         val callerKey: String?
         val verifiedInvite: VerifiedIncomingInvite?
+        val mediaType: CallMediaType
         val bufferedCandidates: List<RemoteIceCandidateData>
         synchronized(pendingLock) {
             callerKey = activeRemotePeerKey
             verifiedInvite = pendingVerifiedIncomingInvite
+            mediaType = pendingIncomingMediaType
+            if (!IncomingCallNotificationPolicy.matchesExpectedCallId(
+                    activeCallPhase = state.callPhase,
+                    activeCallId = verifiedInvite?.callId,
+                    expectedCallId = expectedCallId
+                )
+            ) {
+                LayoverFileLogger.log(
+                    "VoiceCall: ignoring acceptIncomingCall for mismatched/stale callId=$expectedCallId (active=${verifiedInvite?.callId}, phase=${state.callPhase})"
+                )
+                return
+            }
             bufferedCandidates = pendingIncomingCandidates.toList()
             pendingIncomingCandidates.clear()
         }
@@ -316,17 +645,18 @@ class OnlineVoiceCallController(
             return
         }
 
-        _uiState.update {
-            it.copy(
-                callPhase = VoiceCallPhase.CONNECTING,
-                isKeyVerified = true,
-                statusBanner = "Establishing frame-encrypted audio...",
-                isPeerOfflineError = false
-            )
+        cancelRingTimeoutTimer()
+        incomingCallNotificationCoordinator.cancel()
+        _uiState.update { current ->
+            OneWayVideoCallPolicy.transitionOnIncomingAnswer(current)
+                .copy(isSpeakerOn = mediaType.isVideo)
         }
+        // Stop any active incoming ringtone immediately before WebRTC configures call audio focus.
+        syncCallToneState(callPhase = VoiceCallPhase.CONNECTING)
 
         voiceEngine.acceptIncomingOffer(
             remoteOfferSdp = verifiedInvite.offerSdp,
+            callMediaType = mediaType,
             preBufferedCandidates = bufferedCandidates,
             callbacks = createVoiceCallbacks(callerKey),
             onAnswerCreated = { answerSdp ->
@@ -365,8 +695,6 @@ class OnlineVoiceCallController(
                         return@launch
                     }
 
-                    // Pin caller's verified identity public key and install directional AES-GCM keys
-                    // BEFORE transmitting CALL_ANSWER so every media frame is encrypted from packet 0.
                     onPeerIdentityKeyVerified(callerKey, verifiedInvite.callerIdentityPublicKeyBase64)
                     voiceEngine.installMediaEncryptionKeys(
                         role = VoiceCallRole.CALLEE,
@@ -393,7 +721,7 @@ class OnlineVoiceCallController(
                                 )
                             } else {
                                 LayoverFileLogger.log(
-                                    "VoiceCall -> signed E2EE CALL_ANSWER sent (callId=${verifiedInvite.callId})"
+                                    "VoiceCall -> signed E2EE CALL_ANSWER sent (media=$mediaType, callId=${verifiedInvite.callId})"
                                 )
                             }
                         },
@@ -409,15 +737,67 @@ class OnlineVoiceCallController(
         )
     }
 
-    fun rejectIncomingCall() {
+    fun rejectIncomingCall(expectedCallId: String? = null) {
         val state = _uiState.value
+        val activeCallId = synchronized(pendingLock) { pendingVerifiedIncomingInvite?.callId }
+        if (!expectedCallId.isNullOrBlank() &&
+            !IncomingCallNotificationPolicy.matchesExpectedCallId(
+                activeCallPhase = state.callPhase,
+                activeCallId = activeCallId,
+                expectedCallId = expectedCallId
+            )
+        ) {
+            LayoverFileLogger.log(
+                "VoiceCall: ignoring stale rejectIncomingCall for callId=$expectedCallId (active=$activeCallId, phase=${state.callPhase})"
+            )
+            incomingCallNotificationCoordinator.cancel()
+            return
+        }
         val callerKey = activeRemotePeerKey
         if (state.callPhase == VoiceCallPhase.INCOMING_RINGING && !callerKey.isNullOrBlank()) {
             val hangupJson = SignalingJsonCodec.encodeCallHangup(to = callerKey, reason = "REJECTED")
-            signalingClient.sendJson(hangupJson)
-            LayoverFileLogger.log("VoiceCall -> rejected incoming call")
+            runCatching { signalingClient.sendJson(hangupJson) }
+            LayoverFileLogger.log("VoiceCall -> declined incoming call")
         }
-        resetCallToIdle(banner = "Call declined.", isPeerOffline = false)
+        cancelIceDisconnectGraceTimer()
+        cancelRingTimeoutTimer()
+        outgoingInviteSent = false
+        callToneCoordinator.stopAll()
+        incomingCallNotificationCoordinator.cancel()
+        wasBackgroundedDuringCall = false
+        synchronized(pendingLock) {
+            activeRemotePeerKey = null
+            pendingOutgoingHandshake?.zeroize()
+            pendingOutgoingHandshake = null
+            pendingVerifiedIncomingInvite = null
+            pendingIncomingMediaType = CallMediaType.AUDIO
+            pendingIncomingCandidates.clear()
+        }
+        voiceEngine.endCall()
+        _uiState.update { current ->
+            if (current.callPhase == VoiceCallPhase.INCOMING_RINGING) {
+                OneWayVideoCallPolicy.transitionOnIncomingDecline(current)
+            } else {
+                current.copy(
+                    callPhase = VoiceCallPhase.IDLE,
+                    callMediaType = CallMediaType.AUDIO,
+                    callRole = null,
+                    remotePeerName = null,
+                    remotePeerAvatarBytes = null,
+                    remotePeerCroppedAvatarPath = null,
+                    isMuted = false,
+                    isSpeakerOn = false,
+                    callConnectedAtMillis = null,
+                    iceRouteLabel = null,
+                    isKeyVerified = false,
+                    isFrameEncryptionActive = false,
+                    hasRemoteVideoTrack = false,
+                    safetyCode = null,
+                    statusBanner = "Call declined.",
+                    isPeerOfflineError = false
+                )
+            }
+        }
     }
 
     fun hangUp() {
@@ -425,16 +805,20 @@ class OnlineVoiceCallController(
         val targetKey = activeRemotePeerKey
         if (state.callPhase != VoiceCallPhase.IDLE && !targetKey.isNullOrBlank()) {
             val hangupJson = SignalingJsonCodec.encodeCallHangup(to = targetKey, reason = "HANGUP")
-            signalingClient.sendJson(hangupJson)
-            LayoverFileLogger.log("VoiceCall -> CALL_HANGUP sent")
+            val sent = runCatching { signalingClient.sendJson(hangupJson) }.getOrDefault(false)
+            LayoverFileLogger.log("VoiceCall -> CALL_HANGUP sent=$sent")
         }
+        // Always execute full local WebRTC/UI cleanup even if peer is offline or CALL_HANGUP fails.
         resetCallToIdle(banner = "Call ended.", isPeerOffline = false)
     }
 
+    /**
+     * Unified microphone mute toggle across both audio-only and one-way video calls.
+     */
     fun toggleMute() {
-        val next = !_uiState.value.isMuted
-        voiceEngine.setMuted(next)
-        _uiState.update { it.copy(isMuted = next) }
+        val updated = OneWayVideoCallPolicy.toggleUnifiedMute(_uiState.value)
+        voiceEngine.setMuted(updated.isMuted)
+        _uiState.value = updated
     }
 
     fun toggleSpeaker() {
@@ -499,36 +883,50 @@ class OnlineVoiceCallController(
                 }
 
                 val verifiedInvite = (verification as InviteVerifyResult.Verified).invite
+                val incomingMediaType = event.callMediaType
                 val resolvedCallerName = peerDisplayNameResolver(fromKey)
                     ?.takeIf { it.isNotBlank() }
                     ?: event.callerUsername?.trim()?.takeIf { it.isNotBlank() }
                     ?: "Layover Peer"
+                val resolvedCallerAvatar = peerAvatarResolver(fromKey)
 
                 synchronized(pendingLock) {
                     pendingOutgoingHandshake?.zeroize()
                     pendingOutgoingHandshake = null
                     activeRemotePeerKey = fromKey
                     pendingVerifiedIncomingInvite = verifiedInvite
+                    pendingIncomingMediaType = incomingMediaType
                     pendingIncomingCandidates.clear()
                 }
                 LayoverFileLogger.log(
-                    "VoiceCall <- verified E2EE CALL_INVITE from peer=$resolvedCallerName (callId=${verifiedInvite.callId})"
+                    "VoiceCall <- verified E2EE CALL_INVITE from peer=$resolvedCallerName (media=$incomingMediaType, callId=${verifiedInvite.callId})"
                 )
                 _uiState.update {
                     it.copy(
                         callPhase = VoiceCallPhase.INCOMING_RINGING,
+                        callMediaType = incomingMediaType,
+                        callRole = VoiceCallRole.CALLEE,
                         remotePeerName = resolvedCallerName,
+                        remotePeerAvatarBytes = resolvedCallerAvatar?.avatarBytes,
+                        remotePeerCroppedAvatarPath = resolvedCallerAvatar?.croppedFullResPath,
                         isMuted = false,
-                        isSpeakerOn = false,
+                        isSpeakerOn = incomingMediaType.isVideo,
                         callConnectedAtMillis = null,
                         iceRouteLabel = null,
                         isKeyVerified = true,
                         isFrameEncryptionActive = false,
                         safetyCode = null,
-                        statusBanner = "Incoming verified E2EE voice call",
+                        statusBanner = if (incomingMediaType.isVideo) {
+                            "Incoming verified E2EE video call"
+                        } else {
+                            "Incoming verified E2EE voice call"
+                        },
                         isPeerOfflineError = false
                     )
                 }
+                syncCallToneState(callPhase = VoiceCallPhase.INCOMING_RINGING)
+                syncCallNotificationState(callPhase = VoiceCallPhase.INCOMING_RINGING)
+                startIncomingRingTimeoutTimer(callerKey = fromKey)
             }
 
             is SignalingEvent.CallAnswer -> {
@@ -566,6 +964,7 @@ class OnlineVoiceCallController(
 
                 val verified = verification as AnswerVerifyResult.Verified
                 synchronized(pendingLock) {
+                    outgoingInviteSent = false
                     pendingOutgoingHandshake?.zeroize()
                     pendingOutgoingHandshake = null
                 }
@@ -574,14 +973,21 @@ class OnlineVoiceCallController(
                 LayoverFileLogger.log(
                     "VoiceCall <- verified E2EE CALL_ANSWER (callId=${verified.mediaKeys.callId}); installing FrameCryptor keys"
                 )
+                cancelRingTimeoutTimer()
                 _uiState.update {
                     it.copy(
                         callPhase = VoiceCallPhase.CONNECTING,
                         isKeyVerified = true,
                         safetyCode = verified.mediaKeys.safetyCode,
-                        statusBanner = "Verified keys • connecting encrypted audio..."
+                        statusBanner = if (it.callMediaType.isVideo) {
+                            "Verified keys • connecting encrypted video..."
+                        } else {
+                            "Verified keys • connecting encrypted audio..."
+                        }
                     )
                 }
+                // Stop outgoing caller dialer/ringback tone immediately once callee answers.
+                syncCallToneState(callPhase = VoiceCallPhase.CONNECTING)
 
                 voiceEngine.installMediaEncryptionKeys(
                     role = VoiceCallRole.CALLER,
@@ -652,10 +1058,17 @@ class OnlineVoiceCallController(
                 val expectedKey = activeRemotePeerKey
                 val matchesActive = expectedKey.isNullOrBlank() ||
                     event.to.equals(expectedKey, ignoreCase = true)
+                if (!matchesActive) return
+                if (!OneWayVideoCallPolicy.shouldAbortCallOnSignalFailed(event.signalType, current.callPhase)) {
+                    LayoverFileLogger.log(
+                        "VoiceCall <- ignoring non-fatal SIGNAL_FAILED signalType=${event.signalType} reason=${event.reason} phase=${current.callPhase}"
+                    )
+                    return
+                }
                 val peerName = current.remotePeerName?.takeIf { it.isNotBlank() }
                     ?: peerDisplayNameResolver(event.to)?.takeIf { it.isNotBlank() }
                     ?: "Peer"
-                if (event.isPeerOffline && matchesActive) {
+                if (event.isPeerOffline) {
                     LayoverFileLogger.log(
                         "VoiceCall <- SIGNAL_FAILED PEER_OFFLINE signalType=${event.signalType}"
                     )
@@ -663,9 +1076,9 @@ class OnlineVoiceCallController(
                         banner = "$peerName is currently offline.",
                         isPeerOffline = true
                     )
-                } else if (matchesActive) {
+                } else {
                     resetCallToIdle(
-                        banner = "Could not connect voice call to $peerName.",
+                        banner = "Could not connect call to $peerName.",
                         isPeerOffline = false
                     )
                 }
@@ -675,7 +1088,33 @@ class OnlineVoiceCallController(
                 LayoverFileLogger.log("VoiceCall <- ServerError code=${event.code}")
                 if (_uiState.value.callPhase != VoiceCallPhase.IDLE) {
                     resetCallToIdle(
-                        banner = "Voice call service error. Please try again.",
+                        banner = "Calling service error. Please try again.",
+                        isPeerOffline = false
+                    )
+                }
+            }
+        }
+    }
+
+    private fun cancelIceDisconnectGraceTimer() {
+        synchronized(pendingLock) {
+            iceDisconnectGraceJob?.cancel()
+            iceDisconnectGraceJob = null
+        }
+    }
+
+    private fun scheduleIceDisconnectGraceTimer() {
+        synchronized(pendingLock) {
+            if (iceDisconnectGraceJob?.isActive == true) return
+            iceDisconnectGraceJob = scope.launch {
+                delay(TRANSIENT_ICE_DISCONNECT_GRACE_MS)
+                val current = _uiState.value
+                if (current.callPhase == VoiceCallPhase.CONNECTED || current.callPhase == VoiceCallPhase.CONNECTING) {
+                    LayoverFileLogger.logError(
+                        "VoiceCall: ICE remained DISCONNECTED for ${TRANSIENT_ICE_DISCONNECT_GRACE_MS}ms; ending call"
+                    )
+                    resetCallToIdle(
+                        banner = "Call connection lost. Please try again.",
                         isPeerOffline = false
                     )
                 }
@@ -710,43 +1149,61 @@ class OnlineVoiceCallController(
             override fun onIceConnectionStateChanged(state: PeerConnection.IceConnectionState) {
                 when (state) {
                     PeerConnection.IceConnectionState.CHECKING -> {
+                        cancelIceDisconnectGraceTimer()
                         _uiState.update { current ->
                             if (current.callPhase == VoiceCallPhase.IDLE) current
                             else current.copy(
                                 callPhase = VoiceCallPhase.CONNECTING,
-                                statusBanner = "Connecting encrypted audio..."
+                                statusBanner = if (current.callMediaType.isVideo) {
+                                    "Connecting encrypted one-way video..."
+                                } else {
+                                    "Connecting encrypted audio..."
+                                }
                             )
                         }
                     }
 
                     PeerConnection.IceConnectionState.CONNECTED,
                     PeerConnection.IceConnectionState.COMPLETED -> {
+                        cancelIceDisconnectGraceTimer()
                         _uiState.update { current ->
                             if (current.callPhase == VoiceCallPhase.IDLE) current
                             else current.copy(
                                 callPhase = VoiceCallPhase.CONNECTED,
                                 callConnectedAtMillis = current.callConnectedAtMillis
                                     ?: System.currentTimeMillis(),
-                                statusBanner = "Verified E2EE • Frame-encrypted voice call"
+                                statusBanner = if (current.callMediaType.isVideo) {
+                                    "Verified E2EE • One-way video call"
+                                } else {
+                                    "Verified E2EE • Frame-encrypted voice call"
+                                }
                             )
                         }
                     }
 
                     PeerConnection.IceConnectionState.FAILED -> {
-                        resetCallToIdle(
-                            banner = "Call connection failed. Please try again.",
-                            isPeerOffline = false
-                        )
+                        cancelIceDisconnectGraceTimer()
+                        if (OneWayVideoCallPolicy.shouldAbortImmediatelyOnIceState(state)) {
+                            resetCallToIdle(
+                                banner = "Call connection failed. Please try again.",
+                                isPeerOffline = false
+                            )
+                        }
                     }
 
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
+                        // Do NOT immediately tear down on transient ICE DISCONNECTED; allow grace recovery.
+                        LayoverFileLogger.log("VoiceCall: transient ICE DISCONNECTED; waiting for automatic recovery")
                         _uiState.update { current ->
-                            if (current.callPhase == VoiceCallPhase.CONNECTED) {
-                                current.copy(statusBanner = "Reconnecting audio...")
+                            if (current.callPhase == VoiceCallPhase.CONNECTED ||
+                                current.callPhase == VoiceCallPhase.CONNECTING
+                            ) {
+                                current.copy(statusBanner = "Reconnecting call...")
                             } else {
                                 current
                             }
                         }
+                        scheduleIceDisconnectGraceTimer()
                     }
 
                     else -> {}
@@ -791,24 +1248,36 @@ class OnlineVoiceCallController(
     }
 
     private fun resetCallToIdle(banner: String?, isPeerOffline: Boolean) {
+        cancelIceDisconnectGraceTimer()
+        cancelRingTimeoutTimer()
+        outgoingInviteSent = false
+        callToneCoordinator.stopAll()
+        incomingCallNotificationCoordinator.cancel()
+        wasBackgroundedDuringCall = false
         synchronized(pendingLock) {
             activeRemotePeerKey = null
             pendingOutgoingHandshake?.zeroize()
             pendingOutgoingHandshake = null
             pendingVerifiedIncomingInvite = null
+            pendingIncomingMediaType = CallMediaType.AUDIO
             pendingIncomingCandidates.clear()
         }
         voiceEngine.endCall()
         _uiState.update {
             it.copy(
                 callPhase = VoiceCallPhase.IDLE,
+                callMediaType = CallMediaType.AUDIO,
+                callRole = null,
                 remotePeerName = null,
+                remotePeerAvatarBytes = null,
+                remotePeerCroppedAvatarPath = null,
                 isMuted = false,
                 isSpeakerOn = false,
                 callConnectedAtMillis = null,
                 iceRouteLabel = null,
                 isKeyVerified = false,
                 isFrameEncryptionActive = false,
+                hasRemoteVideoTrack = false,
                 safetyCode = null,
                 statusBanner = banner,
                 isPeerOfflineError = isPeerOffline
