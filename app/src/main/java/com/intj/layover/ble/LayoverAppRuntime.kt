@@ -10,6 +10,8 @@ import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.intj.layover.audio.ChatSoundPlayer
+import com.intj.layover.audio.ChatSoundPolicy
 import com.intj.layover.calling.CallMediaType
 import com.intj.layover.calling.DialTargetValidationResult
 import com.intj.layover.calling.MissedCallEvent
@@ -19,6 +21,7 @@ import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.calling.OnlineVoiceCallController
 import com.intj.layover.calling.PeerSearchAndReconnectPolicy
 import com.intj.layover.calling.VoiceCallE2eeHandshake
+import com.intj.layover.calling.VoiceCallPhase
 import com.intj.layover.data.ChatMessageEntity
 import com.intj.layover.data.KnownPeerEntity
 import com.intj.layover.data.LayoverDatabase
@@ -294,7 +297,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             var modified = false
             val updated = chatMessages.mapValues { (_, list) ->
                 list.map { msg ->
-                    if (msg.isOutgoing && msg.id in targetIds) {
+                    if (msg.isOutgoing && msg.id.trim() in targetIds) {
                         val currentRank = deliveryStatusRank(msg.deliveryStatus)
                         if (newRank > currentRank) {
                             modified = true
@@ -322,6 +325,177 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 }
             }
             return (if (modified) updated else chatMessages) to modified
+        }
+
+        /**
+         * Preserves the highest monotonic outgoing delivery status (`SENDING -> SENT -> DELIVERED -> SEEN`)
+         * and timestamps across all alias buckets when merging a UI-originated `chatMessages` update
+         * against the latest runtime state and cached delivery receipts, ensuring stale Compose
+         * snapshots can never regress a green `SEEN` tick back to white `SENT`/`DELIVERED`.
+         */
+        internal fun preserveHighestDeliveryStatuses(
+            currentChatMessages: Map<String, List<ChatMessage>>,
+            incomingChatMessages: Map<String, List<ChatMessage>>,
+            highestStatusByMsgId: Map<String, Pair<MessageDeliveryStatus, Long>> = emptyMap()
+        ): Map<String, List<ChatMessage>> {
+            if (incomingChatMessages.isEmpty()) return incomingChatMessages
+
+            data class BestStatus(
+                val status: MessageDeliveryStatus,
+                val deliveredAtMillis: Long?,
+                val seenAtMillis: Long?
+            )
+
+            val bestById = HashMap<String, BestStatus>()
+            fun recordCandidate(
+                msgId: String,
+                status: MessageDeliveryStatus,
+                deliveredAt: Long?,
+                seenAt: Long?
+            ) {
+                val key = msgId.trim()
+                if (key.isEmpty()) return
+                val existing = bestById[key]
+                if (existing == null) {
+                    bestById[key] = BestStatus(status, deliveredAt, seenAt)
+                } else {
+                    val existingRank = deliveryStatusRank(existing.status)
+                    val newRank = deliveryStatusRank(status)
+                    val winningStatus = if (newRank > existingRank) status else existing.status
+                    val winningDeliveredAt = existing.deliveredAtMillis ?: deliveredAt
+                    val winningSeenAt = existing.seenAtMillis ?: seenAt
+                    bestById[key] = BestStatus(winningStatus, winningDeliveredAt, winningSeenAt)
+                }
+            }
+
+            currentChatMessages.values.forEach { list ->
+                list.forEach { msg ->
+                    if (msg.isOutgoing) {
+                        recordCandidate(msg.id, msg.deliveryStatus, msg.deliveredAtMillis, msg.seenAtMillis)
+                    }
+                }
+            }
+            incomingChatMessages.values.forEach { list ->
+                list.forEach { msg ->
+                    if (msg.isOutgoing) {
+                        recordCandidate(msg.id, msg.deliveryStatus, msg.deliveredAtMillis, msg.seenAtMillis)
+                    }
+                }
+            }
+            highestStatusByMsgId.forEach { (id, statusAndTs) ->
+                val (status, ts) = statusAndTs
+                recordCandidate(
+                    msgId = id,
+                    status = status,
+                    deliveredAt = if (status == MessageDeliveryStatus.DELIVERED || status == MessageDeliveryStatus.SEEN) ts else null,
+                    seenAt = if (status == MessageDeliveryStatus.SEEN) ts else null
+                )
+            }
+
+            return incomingChatMessages.mapValues { (_, list) ->
+                list.map { msg ->
+                    if (!msg.isOutgoing) return@map msg
+                    val best = bestById[msg.id.trim()] ?: return@map msg
+                    val bestRank = deliveryStatusRank(best.status)
+                    val msgRank = deliveryStatusRank(msg.deliveryStatus)
+                    val nextStatus = if (bestRank > msgRank) best.status else msg.deliveryStatus
+                    val nextDeliveredAt = msg.deliveredAtMillis ?: best.deliveredAtMillis
+                    val nextSeenAt = msg.seenAtMillis ?: best.seenAtMillis
+                    if (nextStatus != msg.deliveryStatus ||
+                        nextDeliveredAt != msg.deliveredAtMillis ||
+                        nextSeenAt != msg.seenAtMillis
+                    ) {
+                        msg.copy(
+                            deliveryStatus = nextStatus,
+                            deliveredAtMillis = nextDeliveredAt,
+                            seenAtMillis = nextSeenAt
+                        )
+                    } else {
+                        msg
+                    }
+                }
+            }
+        }
+
+        /**
+         * Determines whether the peer identified by [incomingPeerCandidates] matches the currently
+         * viewed foreground chat ([activeChatPeerId]), resolving across all stable peer aliases,
+         * rotated BLE RPA MACs, 8-hex advertisement keys, and optional online-key aliases.
+         */
+        internal fun isPeerViewedInActiveChat(
+            isAppInForeground: Boolean,
+            activeChatPeerId: String?,
+            incomingPeerCandidates: Collection<String?>,
+            activeChatExtraAliases: Collection<String?> = emptyList(),
+            incomingExtraAliases: Collection<String?> = emptyList()
+        ): Boolean {
+            if (!isAppInForeground) return false
+            val activeClean = activeChatPeerId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+
+            val activeSeeds = buildList {
+                add(activeClean)
+                activeChatExtraAliases.mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }.forEach { add(it) }
+            }
+            val incomingSeeds = buildList {
+                incomingPeerCandidates.mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }.forEach { add(it) }
+                incomingExtraAliases.mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }.forEach { add(it) }
+            }
+            if (incomingSeeds.isEmpty()) return false
+
+            val activeStable = PeerAliasRegistry.resolveStableIdentifiers(activeSeeds)
+            val incomingStable = PeerAliasRegistry.resolveStableIdentifiers(incomingSeeds)
+            if (activeStable.isNotEmpty() && incomingStable.isNotEmpty()) {
+                if (activeStable.any { a -> incomingStable.any { b -> a.equals(b, ignoreCase = true) } }) {
+                    return true
+                }
+            }
+            if (activeSeeds.any { a -> incomingSeeds.any { b -> a.equals(b, ignoreCase = true) } }) {
+                return true
+            }
+            val activeExpanded = activeSeeds.flatMap { PeerAliasRegistry.resolveAliases(it) + it }
+            val incomingExpanded = incomingSeeds.flatMap { PeerAliasRegistry.resolveAliases(it) + it }
+            return activeExpanded.any { a ->
+                PeerAliasRegistry.isStablePeerIdentifier(a) &&
+                    incomingExpanded.any { b -> a.equals(b, ignoreCase = true) }
+            }
+        }
+
+        /**
+         * Collects all unseen incoming (non-outgoing, non-missed-call) message IDs for a peer
+         * across all matching alias buckets in [chatMessages], ordered chronologically and
+         * deduplicated so opening or resuming `ChatScreen` dispatches a complete `MESSAGE_SEEN`
+         * receipt even after MAC rotations or background/foreground transitions.
+         */
+        internal fun collectUnseenIncomingMessageIds(
+            chatMessages: Map<String, List<ChatMessage>>,
+            peerAliases: Set<String>,
+            alreadySentSeenAckIds: Set<String>
+        ): List<String> {
+            val normalizedAliases = peerAliases
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            if (normalizedAliases.isEmpty() || chatMessages.isEmpty()) return emptyList()
+
+            val unseenById = LinkedHashMap<String, Long>()
+            for ((bucketKey, list) in chatMessages) {
+                val bucketMatches = bucketKey.trim().lowercase() in normalizedAliases
+                for (msg in list) {
+                    if (msg.isOutgoing || msg.isMissedCall) continue
+                    val id = msg.id.trim()
+                    if (id.isEmpty() || id in alreadySentSeenAckIds) continue
+                    val senderMatches = msg.senderId.trim().lowercase() in normalizedAliases
+                    if (bucketMatches || senderMatches) {
+                        val existingTs = unseenById[id]
+                        if (existingTs == null || msg.timestampMillis < existingTs) {
+                            unseenById[id] = msg.timestampMillis
+                        }
+                    }
+                }
+            }
+            return unseenById.entries
+                .sortedBy { it.value }
+                .map { it.key }
         }
 
         /**
@@ -388,6 +562,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     val onlineVoiceCallController: OnlineVoiceCallController
     val notificationEvaluator = NotificationEligibilityEvaluator()
     val unreadTracker = UnreadMessageTracker()
+    val outgoingDeclineTracker = OutgoingConnectionDeclineTracker()
 
     private val peerOnlineKeyByAlias = ConcurrentHashMap<String, String>()
     private val peerDisplayNameByOnlineKey = ConcurrentHashMap<String, String>()
@@ -402,6 +577,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     private val cachedPeerMetaByAlias = ConcurrentHashMap<String, CachedPeerProfileMeta>()
     private val sentSeenAckMsgIds = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+    private val highestDeliveryStatusByMsgId = ConcurrentHashMap<String, Pair<MessageDeliveryStatus, Long>>()
 
     private val _hasSetUsername: MutableStateFlow<Boolean>
     val hasSetUsername: StateFlow<Boolean>
@@ -416,9 +592,18 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     private val _acceptedRequestPeer = MutableStateFlow<AcceptedConnectionRequestUi?>(null)
     val acceptedRequestPeer: StateFlow<AcceptedConnectionRequestUi?> = _acceptedRequestPeer.asStateFlow()
+    private val lastAcceptedDialogMsByPeerKey = ConcurrentHashMap<String, Long>()
 
     private val _isAppInForeground = MutableStateFlow(false)
     val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
+
+    /**
+     * Tracks the currently mounted `ChatScreen` peer route independently of background/foreground
+     * lifecycle transitions so returning from screen lock, app switch, or system pickers/sheets
+     * immediately restores [_activeChatPeerId] and dispatches pending `MESSAGE_SEEN` ACKs.
+     */
+    @Volatile
+    private var openChatRoutePeerId: String? = null
 
     private val _activeChatPeerId = MutableStateFlow<String?>(null)
     val activeChatPeerId: StateFlow<String?> = _activeChatPeerId.asStateFlow()
@@ -456,8 +641,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         }
     }
 
+    private val chatSoundPlayer = ChatSoundPlayer(appContext)
+
     init {
         LayoverNotificationManager.ensureChannelsCreated(appContext)
+        chatSoundPlayer.preload()
         loadPersistedPeerOnlineKeys()
 
         onlineVoiceCallController = OnlineVoiceCallController(
@@ -645,6 +833,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             },
             onPeerDpStateUpdated = { peerId, avatarDigest, dpState ->
                 updatePeerDpDownloadState(peerId, avatarDigest, dpState)
+            },
+            onHotspotTransferEnded = { peerId ->
+                bleTransport.onPostHotspotCleanup(peerId)
             }
         )
 
@@ -740,31 +931,61 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         _isAppInForeground.value = inForeground
         onlineVoiceCallController.onAppForegroundStateChanged(inForeground)
         if (!inForeground) {
+            // Clear foreground activeChatPeerId so background notifications fire, while preserving
+            // openChatRoutePeerId so returning to the same ChatScreen restores activeChat immediately.
             _activeChatPeerId.value = null
         } else {
-            _activeChatPeerId.value?.let { activePeer ->
-                clearMissedCallsForPeer(activePeer)
-                sendPendingSeenAcksForChat(activePeer)
+            val restoredPeer = openChatRoutePeerId
+            _activeChatPeerId.value = restoredPeer
+            if (restoredPeer != null) {
+                onActiveChatViewed(restoredPeer)
             }
         }
-        LayoverFileLogger.log("LayoverAppRuntime foreground state changed: inForeground=$inForeground")
+        LayoverFileLogger.log(
+            "LayoverAppRuntime foreground state changed: inForeground=$inForeground, " +
+                "activeChat=${_activeChatPeerId.value}, openChatRoute=$openChatRoutePeerId"
+        )
     }
 
     fun setActiveChatPeerId(peerId: String?) {
-        val clean = peerId?.takeIf { it.isNotBlank() }
-        _activeChatPeerId.value = clean
+        val clean = peerId?.trim()?.takeIf { it.isNotEmpty() }
+        openChatRoutePeerId = clean
+        _activeChatPeerId.value = if (_isAppInForeground.value) clean else null
         if (clean != null) {
             LayoverNotificationManager.cancelMessageNotification(appContext, clean)
-            val matchedPeer = findMatchingPeer(_uiState.value.nearbyPeers, clean)
-            val updatedUnread = unreadTracker.markChatRead(
-                listOfNotNull(clean, matchedPeer?.id, matchedPeer?.handle, matchedPeer?.displayName)
-            )
+            val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, clean)
+            val unreadKeys = buildList {
+                add(clean)
+                matchedPeers.forEach { p ->
+                    if (p.id.isNotBlank()) add(p.id)
+                    if (p.handle.isNotBlank()) add(p.handle)
+                    if (p.displayName.isNotBlank()) add(p.displayName)
+                }
+            }
+            val updatedUnread = unreadTracker.markChatRead(unreadKeys)
             _uiState.update { it.copy(unreadCountsByPeerId = updatedUnread) }
             clearMissedCallsForPeer(clean)
             if (_isAppInForeground.value) {
                 sendPendingSeenAcksForChat(clean)
             }
         }
+    }
+
+    private fun onActiveChatViewed(peerId: String) {
+        LayoverNotificationManager.cancelMessageNotification(appContext, peerId)
+        val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+        val unreadKeys = buildList {
+            add(peerId)
+            matchedPeers.forEach { p ->
+                if (p.id.isNotBlank()) add(p.id)
+                if (p.handle.isNotBlank()) add(p.handle)
+                if (p.displayName.isNotBlank()) add(p.displayName)
+            }
+        }
+        val updatedUnread = unreadTracker.markChatRead(unreadKeys)
+        _uiState.update { it.copy(unreadCountsByPeerId = updatedUnread) }
+        clearMissedCallsForPeer(peerId)
+        sendPendingSeenAcksForChat(peerId)
     }
 
     /**
@@ -1177,60 +1398,150 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             .apply()
     }
 
-    private fun isPeerCurrentlyViewedInChat(peerId: String, matchedPeer: NearbyPeer?): Boolean {
-        if (!_isAppInForeground.value) return false
-        val activeChat = _activeChatPeerId.value ?: return false
-        val activeStable = PeerAliasRegistry.resolveStableIdentifiers(activeChat)
-        val peerStable = PeerAliasRegistry.resolveStableIdentifiers(
-            listOfNotNull(peerId, matchedPeer?.id, matchedPeer?.handle)
-        )
-        if (activeStable.isNotEmpty() && peerStable.isNotEmpty()) {
-            return activeStable.any { a -> peerStable.any { b -> a.equals(b, ignoreCase = true) } }
+    private fun expandAllKnownAliasesForPeer(
+        peerId: String,
+        matchedPeers: List<NearbyPeer> = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+    ): Set<String> {
+        val out = LinkedHashSet<String>()
+        val candidateOnlineKeys = LinkedHashSet<String>()
+        fun addSeed(raw: String?) {
+            val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            out.add(clean)
+            PeerAliasRegistry.resolveStableIdentifiers(clean).forEach { out.add(it) }
+            PeerAliasRegistry.resolveAliases(clean).forEach { if (it.isNotBlank()) out.add(it) }
+            peerOnlineKeyByAlias[clean.lowercase()]?.let { candidateOnlineKeys.add(it.lowercase()) }
         }
-        return activeChat.equals(peerId, ignoreCase = true) ||
-            (matchedPeer != null && activeChat.equals(matchedPeer.id, ignoreCase = true))
+        addSeed(peerId)
+        matchedPeers.forEach { peer ->
+            addSeed(peer.id)
+            addSeed(peer.handle)
+            peer.onlineKey?.trim()?.takeIf { it.isNotEmpty() }?.let { candidateOnlineKeys.add(it.lowercase()) }
+        }
+        candidateOnlineKeys.forEach { onlineKey ->
+            out.add("peer_online_$onlineKey")
+            peerOnlineKeyByAlias.entries
+                .filter { it.value.equals(onlineKey, ignoreCase = true) && PeerAliasRegistry.isStablePeerIdentifier(it.key) }
+                .forEach { alias ->
+                    out.add(alias.key)
+                    PeerAliasRegistry.resolveStableIdentifiers(alias.key).forEach { out.add(it) }
+                }
+        }
+        return out
     }
 
-    private fun sendPendingSeenAcksForChat(peerId: String) {
-        val state = _uiState.value
-        val matchedPeer = findMatchingPeer(state.nearbyPeers, peerId)
+    private fun isPeerCurrentlyViewedInChat(peerId: String, matchedPeer: NearbyPeer?): Boolean {
+        val activeChat = _activeChatPeerId.value ?: return false
+        val activeAliases = expandAllKnownAliasesForPeer(activeChat)
+        val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+        val incomingAliases = expandAllKnownAliasesForPeer(peerId, matchedPeers)
+        return isPeerViewedInActiveChat(
+            isAppInForeground = _isAppInForeground.value,
+            activeChatPeerId = activeChat,
+            incomingPeerCandidates = listOfNotNull(peerId, matchedPeer?.id, matchedPeer?.handle),
+            activeChatExtraAliases = activeAliases,
+            incomingExtraAliases = incomingAliases
+        )
+    }
+
+    /**
+     * Plays the crisp outgoing sent chime when sending a chat message from an active foreground
+     * `ChatScreen`, respecting ringer mode and active voice/video call state.
+     */
+    fun playOutgoingChatChime(peerId: String) {
+        val currentState = _uiState.value
+        val matchedPeer = findMatchingPeer(currentState.nearbyPeers, peerId)
         val stableIds = PeerAliasRegistry.resolveStableIdentifiers(
             listOfNotNull(peerId, matchedPeer?.id, matchedPeer?.handle)
         )
-        if (PeerAliasRegistry.matchesBlocklist(stableIds, state.blockedPeerIds) ||
-            PeerAliasRegistry.matchesBlocklist(stableIds, state.blockedByPeerIds)
+        val isBlocked = PeerAliasRegistry.matchesBlocklist(stableIds, currentState.blockedPeerIds) ||
+            PeerAliasRegistry.matchesBlocklist(stableIds, currentState.blockedByPeerIds)
+        val isCallActive = onlineVoiceCallController.uiState.value.callPhase != VoiceCallPhase.IDLE
+        val viewingTarget = isPeerCurrentlyViewedInChat(peerId, matchedPeer)
+        if (ChatSoundPolicy.shouldPlaySentChime(
+                isAppInForeground = _isAppInForeground.value,
+                isViewingTargetChat = viewingTarget,
+                isBlockedOrBlockedByPeer = isBlocked,
+                ringerMode = chatSoundPlayer.currentRingerMode(),
+                isCallActive = isCallActive,
+                audioMode = chatSoundPlayer.currentAudioMode()
+            )
         ) {
-            return
+            chatSoundPlayer.playSent(isCallActive = isCallActive)
         }
-        val chatAliases = buildSet {
-            add(peerId)
-            addAll(stableIds)
-            matchedPeer?.id?.takeIf { it.isNotBlank() }?.let { add(it) }
-            matchedPeer?.handle?.takeIf { it.isNotBlank() }?.let { add(it) }
-            matchedPeer?.displayName?.takeIf { it.isNotBlank() }?.let { add(it) }
-        }
-        val unseenIncomingIds = LinkedHashSet<String>()
-        for ((key, list) in state.chatMessages) {
-            if (chatAliases.any { alias -> key.equals(alias, ignoreCase = true) }) {
-                for (msg in list) {
-                    if (!msg.isOutgoing && !sentSeenAckMsgIds.contains(msg.id)) {
-                        unseenIncomingIds.add(msg.id)
-                    }
-                }
-            }
-        }
-        if (unseenIncomingIds.isEmpty()) return
+    }
 
-        val batch = unseenIncomingIds.toList().takeLast(25)
+    private fun playIncomingChatChimeIfActive(
+        peerId: String,
+        matchedPeer: NearbyPeer?,
+        isOutgoing: Boolean,
+        isMissedCall: Boolean,
+        isDuplicate: Boolean
+    ) {
+        val isCallActive = onlineVoiceCallController.uiState.value.callPhase != VoiceCallPhase.IDLE
+        val viewingSender = isPeerCurrentlyViewedInChat(peerId, matchedPeer)
+        if (ChatSoundPolicy.shouldPlayReceivedChime(
+                isAppInForeground = _isAppInForeground.value,
+                isViewingSenderChat = viewingSender,
+                isOutgoingMessage = isOutgoing,
+                isMissedCallEntry = isMissedCall,
+                isDuplicateMessage = isDuplicate,
+                isBlockedOrBlockedByPeer = false,
+                ringerMode = chatSoundPlayer.currentRingerMode(),
+                isCallActive = isCallActive,
+                audioMode = chatSoundPlayer.currentAudioMode()
+            )
+        ) {
+            chatSoundPlayer.playReceived(isCallActive = isCallActive)
+        }
+    }
+
+    fun releaseChatSoundPlayer() {
+        chatSoundPlayer.release()
+    }
+
+    private fun recordSentSeenAckMsgIds(msgIds: Collection<String>) {
+        if (msgIds.isEmpty()) return
         synchronized(sentSeenAckMsgIds) {
-            sentSeenAckMsgIds.addAll(batch)
+            sentSeenAckMsgIds.addAll(msgIds)
             while (sentSeenAckMsgIds.size > 1_000) {
                 val oldest = sentSeenAckMsgIds.firstOrNull() ?: break
                 sentSeenAckMsgIds.remove(oldest)
             }
         }
+    }
+
+    private fun sendPendingSeenAcksForChat(peerId: String) {
+        val state = _uiState.value
+        val matchedPeers = findAllMatchingPeers(state.nearbyPeers, peerId)
+        val matchedPeer = matchedPeers.firstOrNull()
+        val expandedAliases = expandAllKnownAliasesForPeer(peerId, matchedPeers)
+        val stableIds = PeerAliasRegistry.resolveStableIdentifiers(expandedAliases)
+        if (PeerAliasRegistry.matchesBlocklist(stableIds, state.blockedPeerIds) ||
+            PeerAliasRegistry.matchesBlocklist(stableIds, state.blockedByPeerIds)
+        ) {
+            return
+        }
+        val chatAliases = LinkedHashSet<String>().apply {
+            addAll(expandedAliases)
+            matchedPeers.forEach { p ->
+                p.displayName.takeIf { it.isNotBlank() }?.let { add(it) }
+            }
+        }
+        val sentSnapshot = synchronized(sentSeenAckMsgIds) { sentSeenAckMsgIds.toSet() }
+        val unseenIncomingIds = collectUnseenIncomingMessageIds(
+            chatMessages = state.chatMessages,
+            peerAliases = chatAliases,
+            alreadySentSeenAckIds = sentSnapshot
+        )
+        if (unseenIncomingIds.isEmpty()) return
+
         val targetPeerId = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
-        bleTransport.sendMessageSeenAck(targetPeerId, batch)
+        for (batch in unseenIncomingIds.chunked(25)) {
+            val sent = bleTransport.sendMessageSeenAck(targetPeerId, batch)
+            if (sent) {
+                recordSentSeenAckMsgIds(batch)
+            }
+        }
     }
 
     private fun advanceOutgoingMessageDeliveryStatus(
@@ -1238,19 +1549,61 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         newStatus: MessageDeliveryStatus,
         eventTimestampMillis: Long = System.currentTimeMillis()
     ) {
-        if (msgIds.isEmpty()) return
+        val cleanIds = msgIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isEmpty()) return
+
+        val newRank = deliveryStatusRank(newStatus)
+        cleanIds.forEach { id ->
+            highestDeliveryStatusByMsgId.compute(id) { _, existing ->
+                if (existing == null || newRank > deliveryStatusRank(existing.first)) {
+                    newStatus to eventTimestampMillis
+                } else {
+                    existing
+                }
+            }
+        }
+        if (highestDeliveryStatusByMsgId.size > 2_000) {
+            val iterator = highestDeliveryStatusByMsgId.keys.iterator()
+            var removed = 0
+            while (iterator.hasNext() && removed < 500) {
+                iterator.next()
+                iterator.remove()
+                removed++
+            }
+        }
+
+        var updatedSnapshot: Map<String, List<ChatMessage>>? = null
         _uiState.update { state ->
             val (updatedMap, modified) = applyMessageDeliveryStatusUpdate(
                 chatMessages = state.chatMessages,
-                msgIds = msgIds,
+                msgIds = cleanIds,
                 newStatus = newStatus,
                 eventTimestampMillis = eventTimestampMillis
             )
             if (modified) {
-                persistChatHistory(updatedMap)
+                updatedSnapshot = updatedMap
                 state.copy(chatMessages = updatedMap)
             } else {
                 state
+            }
+        }
+        updatedSnapshot?.let { persistChatHistory(it) }
+
+        // Immediately execute monotonic Room SQL UPDATE across all peerKey aliases so Room never
+        // stays stale and concurrent lower-rank writes cannot downgrade SEEN.
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                when (newStatus) {
+                    MessageDeliveryStatus.SEEN ->
+                        chatMessageDao.markOutgoingMessagesSeen(cleanIds, eventTimestampMillis)
+                    MessageDeliveryStatus.DELIVERED ->
+                        chatMessageDao.markOutgoingMessagesDelivered(cleanIds, eventTimestampMillis)
+                    MessageDeliveryStatus.SENT ->
+                        chatMessageDao.markOutgoingMessagesSent(cleanIds)
+                    MessageDeliveryStatus.SENDING -> Unit
+                }
+            }.onFailure { err ->
+                LayoverFileLogger.logError("Room: failed to update outgoing delivery status ($newStatus) for $cleanIds", err)
             }
         }
     }
@@ -1282,7 +1635,6 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             .putInt("age", chosenAge)
             .putBoolean("is_visible", true)
             .putBoolean("username_set", true)
-            .putBoolean("initial_permission_flow_done", true)
             .apply()
 
         LayoverFileLogger.log("Confirmed profile: name=$cleanedName, gender=${chosenGender.name}, age=$chosenAge, visible=$visiblePref")
@@ -1436,31 +1788,42 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             }
         }
 
-        val sanitizedChatMessages = sanitizedState.chatMessages.mapValues { (_, list) ->
-            list.map { msg ->
-                if (msg.timestampMillis <= 0L) {
-                    val safeTs = System.currentTimeMillis()
-                    msg.copy(
-                        timestampMillis = safeTs,
-                        timestampLabel = formatMessageBubbleTimestamp(safeTs)
-                    )
-                } else {
-                    msg
+        val sanitizedChatMessages = preserveHighestDeliveryStatuses(
+            currentChatMessages = _uiState.value.chatMessages,
+            incomingChatMessages = sanitizedState.chatMessages.mapValues { (_, list) ->
+                list.map { msg ->
+                    if (msg.timestampMillis <= 0L) {
+                        val safeTs = System.currentTimeMillis()
+                        msg.copy(
+                            timestampMillis = safeTs,
+                            timestampLabel = formatMessageBubbleTimestamp(safeTs)
+                        )
+                    } else {
+                        msg
+                    }
                 }
-            }
-        }
+            },
+            highestStatusByMsgId = highestDeliveryStatusByMsgId
+        )
 
         if (sanitizedChatMessages != oldState.chatMessages) {
             persistChatHistory(sanitizedChatMessages)
         }
 
-        _uiState.value = sanitizedState.copy(
-            nearbyPeers = canonicalDeduplicatePeers(updatedNearbyPeers),
-            chatMessages = sanitizedChatMessages,
-            unreadCountsByPeerId = unreadTracker.snapshot(),
-            transport = bleTransport,
-            diagnostics = bleTransport.diagnosticsTracker.diagnosticsState.value
-        )
+        _uiState.update { latest ->
+            val mergedMessages = preserveHighestDeliveryStatuses(
+                currentChatMessages = latest.chatMessages,
+                incomingChatMessages = sanitizedChatMessages,
+                highestStatusByMsgId = highestDeliveryStatusByMsgId
+            )
+            sanitizedState.copy(
+                nearbyPeers = canonicalDeduplicatePeers(updatedNearbyPeers),
+                chatMessages = mergedMessages,
+                unreadCountsByPeerId = unreadTracker.snapshot(),
+                transport = bleTransport,
+                diagnostics = bleTransport.diagnosticsTracker.diagnosticsState.value
+            )
+        }
 
         if (newState.isScanning != oldState.isScanning) {
             if (newState.isScanning) {
@@ -1480,17 +1843,27 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         val currentPeers = _uiState.value.nearbyPeers
         val matchingPeers = findAllMatchingPeers(currentPeers, peerId)
         val targetPeer = matchingPeers.firstOrNull()
-        if (targetPeer?.status == ConnectionStatus.ACCEPTED) {
+        val allAliases = (listOfNotNull(
+            peerId,
+            targetPeer?.id,
+            targetPeer?.handle?.ifEmpty { null },
+            targetPeer?.displayName?.ifEmpty { null },
+            targetPeer?.onlineKey?.ifEmpty { null }
+        ) + expandAllKnownAliasesForPeer(peerId, matchingPeers) + PeerAliasRegistry.resolveStableIdentifiers(peerId))
+            .filter { it.isNotBlank() }
+        val existingDeclineCount = maxOf(
+            outgoingDeclineTracker.getDeclineCount(allAliases),
+            matchingPeers.maxOfOrNull { it.declineCount } ?: 0
+        )
+        val currentStatus = targetPeer?.status ?: ConnectionStatus.NONE
+        if (!ConnectionRequestPolicy.canSendConnectionRequest(currentStatus, existingDeclineCount)) {
+            LayoverFileLogger.log(
+                "Blocked outgoing CONNECTION_REQUEST to peerId=$peerId: status=$currentStatus, declineCount=$existingDeclineCount"
+            )
             return
         }
-        PeerAliasRegistry.linkAliases(
-            listOfNotNull(
-                peerId,
-                targetPeer?.id,
-                targetPeer?.handle?.ifEmpty { null },
-                targetPeer?.displayName?.ifEmpty { null }
-            )
-        )
+        PeerAliasRegistry.linkAliases(allAliases)
+        outgoingDeclineTracker.recordOutgoingRequestSent(allAliases)
         val targetId = targetPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
         bleTransport.sendConnectionRequest(targetId)
         bleDiscoveryManager.updatePeerStatus(targetId, ConnectionStatus.REQUESTED)
@@ -1500,13 +1873,19 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             val updatedPeers = canonicalDeduplicatePeers(
                 state.nearbyPeers.map { peer ->
                     if (peer.id in matchedIds && peer.status != ConnectionStatus.ACCEPTED) {
-                        peer.copy(status = ConnectionStatus.REQUESTED)
+                        peer.copy(
+                            status = ConnectionStatus.REQUESTED,
+                            declineCount = maxOf(peer.declineCount, existingDeclineCount)
+                        )
                     } else {
                         peer
                     }
                 }
             )
-            state.copy(nearbyPeers = updatedPeers)
+            state.copy(
+                nearbyPeers = updatedPeers,
+                outgoingDeclineCountsByPeerKey = outgoingDeclineTracker.snapshot()
+            )
         }
     }
 
@@ -1515,9 +1894,22 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         _incomingRequestPeer.value = null
         notificationEvaluator.clearRequestDedupe(peerId, displayName)
         LayoverNotificationManager.cancelConnectionRequestNotification(appContext, peerId)
-        recordAcceptedPeer(peerId, displayName)
+        val initialMatchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId, displayName)
+        val expandedAliases = expandAllKnownAliasesForPeer(peerId, initialMatchedPeers)
+        val acceptAliases = (listOfNotNull(peerId, displayName.ifBlank { null }) +
+            expandedAliases +
+            PeerAliasRegistry.resolveStableIdentifiers(peerId) +
+            initialMatchedPeers.flatMap {
+                listOfNotNull(it.id, it.handle.ifEmpty { null }, it.displayName.ifEmpty { null }, it.onlineKey?.ifEmpty { null })
+            })
+            .filter { it.isNotBlank() }
+        PeerAliasRegistry.linkAliases(acceptAliases)
+        outgoingDeclineTracker.resetForPeer(acceptAliases)
+        recordAcceptedPeer(peerId, displayName, *initialMatchedPeers.map { it.id }.toTypedArray())
         bleTransport.acceptConnectionRequest(peerId)
-        bleDiscoveryManager.updatePeerStatus(peerId, ConnectionStatus.ACCEPTED)
+        (listOf(peerId) + initialMatchedPeers.map { it.id } + PeerAliasRegistry.resolveStableIdentifiers(peerId))
+            .distinct()
+            .forEach { alias -> bleDiscoveryManager.updatePeerStatus(alias, ConnectionStatus.ACCEPTED) }
 
         val cachedMeta = lookupCachedPeerMeta(peerId, displayName)
         _uiState.update { state ->
@@ -1535,6 +1927,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     gender = cachedMeta?.gender,
                     age = cachedMeta?.age,
                     status = ConnectionStatus.ACCEPTED,
+                    declineCount = 0,
                     avatar = PeerAvatar(
                         peerId = peerId,
                         initials = resolvedName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("").ifEmpty { "?" },
@@ -1549,6 +1942,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                             gender = p.gender ?: cachedMeta?.gender,
                             age = p.age ?: cachedMeta?.age,
                             status = ConnectionStatus.ACCEPTED,
+                            declineCount = 0,
                             avatar = if (p.avatar.avatarBase64OrBytes == null && cachedMeta?.avatarBytes != null) {
                                 p.avatar.copy(avatarBase64OrBytes = cachedMeta.avatarBytes)
                             } else {
@@ -1560,7 +1954,10 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     }
                 }
             }
-            state.copy(nearbyPeers = canonicalDeduplicatePeers(updatedPeers))
+            state.copy(
+                nearbyPeers = canonicalDeduplicatePeers(updatedPeers),
+                outgoingDeclineCountsByPeerKey = outgoingDeclineTracker.snapshot()
+            )
         }
     }
 
@@ -1643,10 +2040,32 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     }
 
     private fun syncChatHistoryToRoom(chatMessages: Map<String, List<ChatMessage>>) {
-        val snapshot = chatMessages.entries.flatMap { (peerKey, list) ->
-            if (peerKey.isBlank()) emptyList()
-            else list.map { msg -> ChatMessageEntity.fromChatMessage(peerKey, msg) }
+        val bestById = LinkedHashMap<String, ChatMessageEntity>()
+        for ((peerKey, list) in chatMessages) {
+            if (peerKey.isBlank()) continue
+            for (msg in list) {
+                val candidate = ChatMessageEntity.fromChatMessage(peerKey, msg)
+                val existing = bestById[msg.id]
+                if (existing == null) {
+                    bestById[msg.id] = candidate
+                } else {
+                    val existingRank = deliveryStatusRank(
+                        runCatching { MessageDeliveryStatus.valueOf(existing.deliveryStatus) }
+                            .getOrDefault(MessageDeliveryStatus.SENDING)
+                    )
+                    val candRank = deliveryStatusRank(msg.deliveryStatus)
+                    val winningStatus = if (candRank > existingRank) candidate.deliveryStatus else existing.deliveryStatus
+                    val winningDeliveredAt = existing.deliveredAtMillis ?: candidate.deliveredAtMillis
+                    val winningSeenAt = existing.seenAtMillis ?: candidate.seenAtMillis
+                    bestById[msg.id] = (if (candRank >= existingRank) candidate else existing).copy(
+                        deliveryStatus = winningStatus,
+                        deliveredAtMillis = winningDeliveredAt,
+                        seenAtMillis = winningSeenAt
+                    )
+                }
+            }
         }
+        val snapshot = bestById.values.toList()
         if (snapshot.isEmpty()) return
         scope.launch(Dispatchers.IO) {
             runCatching {
@@ -1688,6 +2107,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                 changed = true
                             } else {
                                 val existing = bucket[existingIdx]
+                                val existingRank = deliveryStatusRank(existing.deliveryStatus)
+                                val roomRank = deliveryStatusRank(roomMsg.deliveryStatus)
                                 if (existing.isMissedCall &&
                                     !MissedCallPolicy.isMissedCallSeen(existing) &&
                                     MissedCallPolicy.isMissedCallSeen(roomMsg)
@@ -1697,13 +2118,24 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                         seenAtMillis = roomMsg.seenAtMillis ?: existing.seenAtMillis
                                     )
                                     changed = true
+                                } else if (existing.isOutgoing && roomRank > existingRank) {
+                                    bucket[existingIdx] = existing.copy(
+                                        deliveryStatus = roomMsg.deliveryStatus,
+                                        deliveredAtMillis = existing.deliveredAtMillis ?: roomMsg.deliveredAtMillis,
+                                        seenAtMillis = existing.seenAtMillis ?: roomMsg.seenAtMillis
+                                    )
+                                    changed = true
                                 }
                             }
                         }
                         if (changed) {
-                            val sortedMap = merged.mapValues { (_, list) ->
-                                list.sortedBy { it.timestampMillis }
-                            }
+                            val sortedMap = preserveHighestDeliveryStatuses(
+                                currentChatMessages = current.chatMessages,
+                                incomingChatMessages = merged.mapValues { (_, list) ->
+                                    list.sortedBy { it.timestampMillis }
+                                },
+                                highestStatusByMsgId = highestDeliveryStatusByMsgId
+                            )
                             current.copy(chatMessages = sortedMap)
                         } else {
                             current
@@ -2001,6 +2433,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     private fun appendPhotoMessageToState(peerId: String, message: ChatMessage, isIncoming: Boolean) {
         var matchedPeer: NearbyPeer? = null
+        var photoMessageInserted = false
         _uiState.update { state ->
             val updatedMap = state.chatMessages.toMutableMap()
             val targetKeys = LinkedHashSet<String>()
@@ -2030,6 +2463,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     changed = true
                 }
             }
+            photoMessageInserted = changed
             if (changed) {
                 persistChatHistory(updatedMap)
             }
@@ -2068,17 +2502,33 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 !PeerAliasRegistry.matchesBlocklist(stableIds, currentState.blockedByPeerIds)
             if (notBlocked) {
                 bleTransport.sendMessageDeliveredAck(routePeerId, listOf(message.id))
-                if (isPeerCurrentlyViewedInChat(peerId, matchedPeer) && sentSeenAckMsgIds.add(message.id)) {
-                    bleTransport.sendMessageSeenAck(routePeerId, listOf(message.id))
+                if (isPeerCurrentlyViewedInChat(peerId, matchedPeer)) {
+                    if (bleTransport.sendMessageSeenAck(routePeerId, listOf(message.id))) {
+                        recordSentSeenAckMsgIds(listOf(message.id))
+                    }
+                    playIncomingChatChimeIfActive(
+                        peerId = peerId,
+                        matchedPeer = matchedPeer,
+                        isOutgoing = message.isOutgoing,
+                        isMissedCall = message.isMissedCall,
+                        isDuplicate = !photoMessageInserted
+                    )
                 }
             }
-            val senderCandidates = listOfNotNull(
+            val expandedSenderAliases = expandAllKnownAliasesForPeer(
+                peerId,
+                findAllMatchingPeers(currentState.nearbyPeers, peerId)
+            )
+            val senderCandidates = (listOfNotNull(
                 peerId,
                 message.senderId,
                 matchedPeer?.id,
                 matchedPeer?.handle,
                 matchedPeer?.displayName
-            )
+            ) + expandedSenderAliases).distinct()
+            val activeChatAliases = _activeChatPeerId.value
+                ?.let { expandAllKnownAliasesForPeer(it) }
+                ?: emptySet()
             val decision = notificationEvaluator.evaluateIncomingMessage(
                 isSetupComplete = _hasSetUsername.value,
                 localDisplayName = currentState.userProfile.displayName,
@@ -2092,15 +2542,16 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 blockedByPeerIds = currentState.blockedByPeerIds,
                 mutedPeerIds = currentState.mutedPeerIds,
                 isAppInForeground = _isAppInForeground.value,
-                activeChatPeerId = _activeChatPeerId.value
+                activeChatPeerId = _activeChatPeerId.value,
+                activeChatExtraAliases = activeChatAliases
             )
             if (decision.shouldNotify) {
-                val routePeerId = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
+                val notifyRoutePeerId = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
                 val senderDisplayName = matchedPeer?.displayName?.takeIf { it.isNotBlank() }
-                    ?: if (routePeerId.isNotBlank()) "Peer (${routePeerId.takeLast(4)})" else "Nearby Peer"
+                    ?: if (notifyRoutePeerId.isNotBlank()) "Peer (${notifyRoutePeerId.takeLast(4)})" else "Nearby Peer"
                 LayoverNotificationManager.showIncomingMessageNotification(
                     context = appContext,
-                    peerId = routePeerId,
+                    peerId = notifyRoutePeerId,
                     senderName = senderDisplayName,
                     messageText = "Sent a photo"
                 )
@@ -2501,12 +2952,6 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                             cachedName != null -> cachedName
                             else -> discovered.displayName
                         }
-                        val resolvedStatus = when {
-                            existing != null && existing.status != ConnectionStatus.NONE -> existing.status
-                            discovered.status != ConnectionStatus.NONE -> discovered.status
-                            isPeerInAcceptedSet(discovered.id, discovered.handle, resolvedDisplayName) -> ConnectionStatus.ACCEPTED
-                            else -> ConnectionStatus.NONE
-                        }
                         val resolvedOnlineKey = discovered.onlineKey
                             ?: existing?.onlineKey
                             ?: lookupPeerOnlineKey(
@@ -2521,7 +2966,49 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                         val resolvedOnlinePublicKey = discovered.onlinePublicKey
                             ?: existing?.onlinePublicKey
                             ?: resolvedOnlineKey?.let { peerPinnedPublicKeyByOnlineKey[it] }
-                        if (existing != null && resolvedStatus != ConnectionStatus.NONE) {
+                        val declineLookupAliases = (listOfNotNull(
+                            discovered.id,
+                            discovered.handle.ifEmpty { null },
+                            existing?.id,
+                            existing?.handle?.ifEmpty { null },
+                            resolvedDisplayName.ifEmpty { null },
+                            resolvedOnlineKey?.ifEmpty { null }
+                        ) + PeerAliasRegistry.resolveAliases(discovered.id) +
+                            existing?.id?.let { PeerAliasRegistry.resolveAliases(it) }.orEmpty())
+                            .filter { it.isNotBlank() }
+                        val trackedDeclineCount = maxOf(
+                            existing?.declineCount ?: 0,
+                            discovered.declineCount,
+                            outgoingDeclineTracker.getDeclineCount(declineLookupAliases)
+                        )
+                        val hasPendingOutgoingRequest = outgoingDeclineTracker.hasPendingOutgoingRequest(declineLookupAliases)
+                        val sanitizedDiscoveredStatus = if (discovered.status == ConnectionStatus.REQUESTED &&
+                            trackedDeclineCount > 0 &&
+                            !hasPendingOutgoingRequest
+                        ) {
+                            ConnectionStatus.NONE
+                        } else {
+                            discovered.status
+                        }
+                        val baseResolvedStatus = when {
+                            existing != null && existing.status != ConnectionStatus.NONE -> existing.status
+                            sanitizedDiscoveredStatus != ConnectionStatus.NONE -> sanitizedDiscoveredStatus
+                            isPeerInAcceptedSet(discovered.id, discovered.handle, resolvedDisplayName) -> ConnectionStatus.ACCEPTED
+                            else -> ConnectionStatus.NONE
+                        }
+                        val resolvedDeclineCount = if (baseResolvedStatus == ConnectionStatus.ACCEPTED) {
+                            0
+                        } else {
+                            trackedDeclineCount
+                        }
+                        val resolvedStatus = if (baseResolvedStatus != ConnectionStatus.ACCEPTED &&
+                            resolvedDeclineCount >= ConnectionRequestPolicy.MAX_DECLINES_BEFORE_LOCKOUT
+                        ) {
+                            ConnectionStatus.DECLINED
+                        } else {
+                            baseResolvedStatus
+                        }
+                        if (existing != null && (resolvedStatus != ConnectionStatus.NONE || resolvedDeclineCount > 0)) {
                             discovered.copy(
                                 id = existing.id,
                                 handle = existing.handle.ifEmpty { discovered.handle },
@@ -2529,6 +3016,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                 gender = resolvedGender,
                                 age = resolvedAge,
                                 status = resolvedStatus,
+                                declineCount = resolvedDeclineCount,
                                 onlineKey = resolvedOnlineKey,
                                 onlinePublicKey = resolvedOnlinePublicKey,
                                 avatar = resolvedAvatar
@@ -2539,6 +3027,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                 gender = resolvedGender,
                                 age = resolvedAge,
                                 status = resolvedStatus,
+                                declineCount = resolvedDeclineCount,
                                 onlineKey = resolvedOnlineKey,
                                 onlinePublicKey = resolvedOnlinePublicKey,
                                 avatar = resolvedAvatar
@@ -2551,7 +3040,10 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     }
                     val merged = canonicalDeduplicatePeers(mergedLive + retainedActivePeers)
                     bleTransport.diagnosticsTracker.updateDiscoveredPeersCount(merged.size)
-                    current.copy(nearbyPeers = merged)
+                    current.copy(
+                        nearbyPeers = merged,
+                        outgoingDeclineCountsByPeerKey = outgoingDeclineTracker.snapshot()
+                    )
                 }
             }
         }
@@ -2645,19 +3137,34 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 val peerNotBlocked = !PeerAliasRegistry.matchesBlocklist(ackStableIds, currentState.blockedPeerIds) &&
                     !PeerAliasRegistry.matchesBlocklist(ackStableIds, currentState.blockedByPeerIds)
                 if (!message.isOutgoing && peerNotBlocked &&
-                    isPeerCurrentlyViewedInChat(peerId, matchedPeer) &&
-                    sentSeenAckMsgIds.add(message.id)
+                    isPeerCurrentlyViewedInChat(peerId, matchedPeer)
                 ) {
-                    bleTransport.sendMessageSeenAck(routePeerIdForAck, listOf(message.id))
+                    if (bleTransport.sendMessageSeenAck(routePeerIdForAck, listOf(message.id))) {
+                        recordSentSeenAckMsgIds(listOf(message.id))
+                    }
+                    playIncomingChatChimeIfActive(
+                        peerId = peerId,
+                        matchedPeer = matchedPeer,
+                        isOutgoing = message.isOutgoing,
+                        isMissedCall = message.isMissedCall,
+                        isDuplicate = updatedKeysCount == 0
+                    )
                 }
 
-                val senderCandidates = listOfNotNull(
+                val expandedSenderAliases = expandAllKnownAliasesForPeer(
+                    peerId,
+                    findAllMatchingPeers(currentState.nearbyPeers, peerId)
+                )
+                val senderCandidates = (listOfNotNull(
                     peerId,
                     message.senderId,
                     matchedPeer?.id,
                     matchedPeer?.handle,
                     matchedPeer?.displayName
-                )
+                ) + expandedSenderAliases).distinct()
+                val activeChatAliases = _activeChatPeerId.value
+                    ?.let { expandAllKnownAliasesForPeer(it) }
+                    ?: emptySet()
                 val decision = notificationEvaluator.evaluateIncomingMessage(
                     isSetupComplete = _hasSetUsername.value,
                     localDisplayName = currentState.userProfile.displayName,
@@ -2671,7 +3178,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     blockedByPeerIds = currentState.blockedByPeerIds,
                     mutedPeerIds = currentState.mutedPeerIds,
                     isAppInForeground = _isAppInForeground.value,
-                    activeChatPeerId = _activeChatPeerId.value
+                    activeChatPeerId = _activeChatPeerId.value,
+                    activeChatExtraAliases = activeChatAliases
                 )
 
                 LayoverFileLogger.log(
@@ -2782,12 +3290,20 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     requestSeq = connectionEventSeq.incrementAndGet()
                 )
 
+                val requesterAliases = (listOfNotNull(
+                    peerId,
+                    resolvedPeerId,
+                    displayName.ifBlank { null },
+                    resolvedName.ifBlank { null },
+                    resolvedMatch?.id,
+                    resolvedMatch?.handle?.ifBlank { null }
+                ) + expandAllKnownAliasesForPeer(resolvedPeerId)).distinct()
                 val decision = notificationEvaluator.evaluateConnectionRequest(
                     isSetupComplete = _hasSetUsername.value,
                     localDisplayName = currentState.userProfile.displayName,
                     isBluetoothEnabled = isBluetoothEnabled(),
                     hasNotificationPermission = LayoverNotificationManager.hasNotificationPermission(appContext),
-                    senderCandidates = listOf(peerId, resolvedPeerId, displayName, resolvedName),
+                    senderCandidates = requesterAliases,
                     blockedPeerIds = currentState.blockedPeerIds,
                     blockedByPeerIds = currentState.blockedByPeerIds,
                     mutedPeerIds = currentState.mutedPeerIds,
@@ -2819,13 +3335,23 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 LayoverFileLogger.log("Incoming CONNECTION_ACCEPT in runtime: peerId=$peerId")
                 val cachedMeta = lookupCachedPeerMeta(peerId)
                 val existingPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
-                PeerAliasRegistry.linkAliases(
-                    listOf(peerId) + existingPeers.flatMap { listOfNotNull(it.id, it.handle.ifEmpty { null }, it.displayName.ifEmpty { null }) }
-                )
+                val expandedAcceptAliases = expandAllKnownAliasesForPeer(peerId, existingPeers)
+                val acceptAliases = (listOf(peerId) +
+                    expandedAcceptAliases +
+                    PeerAliasRegistry.resolveStableIdentifiers(peerId) +
+                    existingPeers.flatMap {
+                        listOfNotNull(it.id, it.handle.ifEmpty { null }, it.displayName.ifEmpty { null }, it.onlineKey?.ifEmpty { null })
+                    })
+                    .filter { it.isNotBlank() }
+                PeerAliasRegistry.linkAliases(acceptAliases)
+                outgoingDeclineTracker.resetForPeer(acceptAliases)
                 val existingPeer = existingPeers.firstOrNull()
+                val wasAlreadyAccepted = existingPeers.any { it.status == ConnectionStatus.ACCEPTED }
                 notificationEvaluator.clearRequestDedupe(peerId, existingPeer?.id, existingPeer?.displayName)
                 LayoverNotificationManager.cancelConnectionRequestNotification(appContext, peerId)
-                bleDiscoveryManager.updatePeerStatus(peerId, ConnectionStatus.ACCEPTED)
+                (listOf(peerId) + existingPeers.map { it.id } + PeerAliasRegistry.resolveStableIdentifiers(peerId))
+                    .distinct()
+                    .forEach { alias -> bleDiscoveryManager.updatePeerStatus(alias, ConnectionStatus.ACCEPTED) }
 
                 _uiState.update { state ->
                     val matchedPeers = findAllMatchingPeers(state.nearbyPeers, peerId)
@@ -2839,6 +3365,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                             gender = cachedMeta?.gender,
                             age = cachedMeta?.age,
                             status = ConnectionStatus.ACCEPTED,
+                            declineCount = 0,
                             avatar = PeerAvatar(
                                 peerId = peerId,
                                 initials = fallbackName.split(" ").mapNotNull { it.firstOrNull()?.toString() }.take(2).joinToString("").ifEmpty { "?" },
@@ -2847,10 +3374,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                         )
                     } else {
                         state.nearbyPeers.map { p ->
-                            if (p.id in matchedIds) p.copy(status = ConnectionStatus.ACCEPTED) else p
+                            if (p.id in matchedIds) p.copy(status = ConnectionStatus.ACCEPTED, declineCount = 0) else p
                         }
                     }
-                    state.copy(nearbyPeers = canonicalDeduplicatePeers(updatedPeers))
+                    state.copy(
+                        nearbyPeers = canonicalDeduplicatePeers(updatedPeers),
+                        outgoingDeclineCountsByPeerKey = outgoingDeclineTracker.snapshot()
+                    )
                 }
 
                 val resolvedPeer = findMatchingPeer(_uiState.value.nearbyPeers, peerId)
@@ -2871,32 +3401,92 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     _incomingRequestPeer.value = null
                 }
 
-                _acceptedRequestPeer.value = AcceptedConnectionRequestUi(
-                    peerId = resolvedAcceptedPeerId,
-                    displayName = resolvedAcceptedName,
-                    acceptSeq = connectionEventSeq.incrementAndGet()
-                )
+                val nowMs = System.currentTimeMillis()
+                val dialogAliases = (expandAllKnownAliasesForPeer(resolvedAcceptedPeerId) +
+                    PeerAliasRegistry.resolveStableIdentifiers(listOf(peerId, resolvedAcceptedPeerId)))
+                    .map { it.lowercase() }
+                    .toSet()
+                val lastShownMs = dialogAliases.mapNotNull { lastAcceptedDialogMsByPeerKey[it] }.maxOrNull()
+                val viewingChatNow = isPeerCurrentlyViewedInChat(resolvedAcceptedPeerId, resolvedPeer)
+                if (ConnectionRequestPolicy.shouldEmitAcceptedDialog(
+                        peerAlreadyAccepted = wasAlreadyAccepted,
+                        isPeerCurrentlyViewedInChat = viewingChatNow,
+                        lastAcceptedDialogMs = lastShownMs,
+                        nowMs = nowMs
+                    )
+                ) {
+                    dialogAliases.forEach { alias -> lastAcceptedDialogMsByPeerKey[alias] = nowMs }
+                    _acceptedRequestPeer.value = AcceptedConnectionRequestUi(
+                        peerId = resolvedAcceptedPeerId,
+                        displayName = resolvedAcceptedName,
+                        acceptSeq = connectionEventSeq.incrementAndGet()
+                    )
+                } else {
+                    LayoverFileLogger.log(
+                        "Incoming CONNECTION_ACCEPT applied cleanly without duplicate popup: " +
+                            "peerId=$resolvedAcceptedPeerId, wasAlreadyAccepted=$wasAlreadyAccepted, viewingChatNow=$viewingChatNow"
+                    )
+                }
             }
         }
 
         scope.launch {
             bleTransport.incomingConnectionDeclineFlow.collect { peerId ->
-                LayoverFileLogger.log("Incoming CONNECTION_DECLINE in runtime: peerId=$peerId")
-                val existingPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
-                PeerAliasRegistry.linkAliases(
-                    listOf(peerId) + existingPeers.flatMap { listOfNotNull(it.id, it.handle.ifEmpty { null }, it.displayName.ifEmpty { null }) }
+                val directMatches = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+                val existingPeers = if (directMatches.isNotEmpty()) {
+                    directMatches
+                } else {
+                    val requestedPeers = _uiState.value.nearbyPeers.filter { it.status == ConnectionStatus.REQUESTED }
+                    if (requestedPeers.size == 1 &&
+                        !(peerId.startsWith("dev_", ignoreCase = true) &&
+                            requestedPeers.first().id.startsWith("dev_", ignoreCase = true) &&
+                            !peerId.equals(requestedPeers.first().id, ignoreCase = true))
+                    ) {
+                        requestedPeers
+                    } else {
+                        emptyList()
+                    }
+                }
+                val expandedDeclineAliases = expandAllKnownAliasesForPeer(peerId, existingPeers)
+                val declineAliases = (listOf(peerId) +
+                    expandedDeclineAliases +
+                    PeerAliasRegistry.resolveStableIdentifiers(peerId) +
+                    existingPeers.flatMap {
+                        listOfNotNull(it.id, it.handle.ifEmpty { null }, it.displayName.ifEmpty { null }, it.onlineKey?.ifEmpty { null })
+                    })
+                    .filter { it.isNotBlank() }
+                PeerAliasRegistry.linkAliases(declineAliases)
+                val declineResult = outgoingDeclineTracker.recordIncomingDecline(declineAliases)
+                LayoverFileLogger.log(
+                    "Incoming CONNECTION_DECLINE in runtime: peerId=$peerId, " +
+                        "declineCount=${declineResult.declineCount}, incremented=${declineResult.incremented}, " +
+                        "resultingStatus=${declineResult.resultingStatus}"
                 )
                 removeAcceptedPeer(peerId)
                 notificationEvaluator.clearRequestDedupe(peerId)
                 LayoverNotificationManager.cancelConnectionRequestNotification(appContext, peerId)
-                bleDiscoveryManager.updatePeerStatus(peerId, ConnectionStatus.DECLINED)
+                declineAliases
+                    .distinct()
+                    .forEach { alias -> bleDiscoveryManager.updatePeerStatus(alias, declineResult.resultingStatus) }
 
                 _uiState.update { state ->
-                    val matchedIds = findAllMatchingPeers(state.nearbyPeers, peerId).map { it.id }.toSet()
+                    val matchedIds = (findAllMatchingPeers(state.nearbyPeers, peerId) + existingPeers)
+                        .map { it.id }
+                        .toSet()
                     val updatedPeers = state.nearbyPeers.map { p ->
-                        if (p.id in matchedIds) p.copy(status = ConnectionStatus.DECLINED) else p
+                        if (p.id in matchedIds) {
+                            p.copy(
+                                status = declineResult.resultingStatus,
+                                declineCount = declineResult.declineCount
+                            )
+                        } else {
+                            p
+                        }
                     }
-                    state.copy(nearbyPeers = canonicalDeduplicatePeers(updatedPeers))
+                    state.copy(
+                        nearbyPeers = canonicalDeduplicatePeers(updatedPeers),
+                        outgoingDeclineCountsByPeerKey = outgoingDeclineTracker.snapshot()
+                    )
                 }
             }
         }

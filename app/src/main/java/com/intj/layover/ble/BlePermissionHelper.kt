@@ -1,12 +1,17 @@
 package com.intj.layover.ble
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 
 object BlePermissionHelper {
+
+    private const val API_LEVEL_S = 31
+    private const val API_LEVEL_TIRAMISU = 33
 
     fun getRequiredPermissions(): Array<String> {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -34,6 +39,49 @@ object BlePermissionHelper {
         }
     }
 
+    /**
+     * Returns all Nearby permissions required for `BlePermissionRecoveryCard` checks and runtime
+     * permission requests on the given Android API level:
+     * - API 33+ (Android 13+): `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT`,
+     *   and `NEARBY_WIFI_DEVICES`.
+     * - API 31–32 (Android 12): `BLUETOOTH_SCAN`, `BLUETOOTH_ADVERTISE`, `BLUETOOTH_CONNECT`.
+     * - API < 31: `ACCESS_FINE_LOCATION`.
+     */
+    @SuppressLint("InlinedApi")
+    fun getNearbyRecoveryPermissionsForSdk(sdkInt: Int): Array<String> {
+        return when {
+            sdkInt >= API_LEVEL_TIRAMISU -> arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.NEARBY_WIFI_DEVICES,
+            )
+            sdkInt >= API_LEVEL_S -> arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_CONNECT,
+            )
+            else -> arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+            )
+        }
+    }
+
+    fun getNearbyRecoveryPermissions(): Array<String> =
+        getNearbyRecoveryPermissionsForSdk(Build.VERSION.SDK_INT)
+
+    fun hasAllNearbyRecoveryPermissions(context: Context): Boolean {
+        return getNearbyRecoveryPermissions().all { permission ->
+            ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun getMissingNearbyRecoveryPermissions(context: Context): Array<String> {
+        return getNearbyRecoveryPermissions().filter { permission ->
+            ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
+    }
+
     fun getAllLaunchPermissions(): Array<String> {
         return (getRequiredPermissions().toList() + getWifiHotspotPermissions().toList())
             .distinct()
@@ -44,6 +92,12 @@ object BlePermissionHelper {
         return getRequiredPermissions().all { permission ->
             ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
         }
+    }
+
+    fun getMissingRequiredPermissions(context: Context): Array<String> {
+        return getRequiredPermissions().filter { permission ->
+            ContextCompat.checkSelfPermission(context, permission) != PackageManager.PERMISSION_GRANTED
+        }.toTypedArray()
     }
 
     fun hasWifiHotspotPermissions(context: Context): Boolean {
@@ -70,9 +124,18 @@ object BlePermissionHelper {
         }
     }
 
-    fun hasNotificationPermission(context: Context): Boolean {
+    fun hasPostNotificationsRuntimePermission(context: Context): Boolean {
         val perm = getNotificationPermissionOrNull() ?: return true
         return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun areNotificationsEnabled(context: Context): Boolean {
+        return runCatching { NotificationManagerCompat.from(context).areNotificationsEnabled() }
+            .getOrDefault(true)
+    }
+
+    fun hasNotificationPermission(context: Context): Boolean {
+        return hasPostNotificationsRuntimePermission(context) && areNotificationsEnabled(context)
     }
 
     fun hasRecordAudioPermission(context: Context): Boolean {

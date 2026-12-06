@@ -163,7 +163,9 @@ class PhotoDownloadQueueStateMachine {
         val entry = entries[transferId] ?: return SenderApFailureOutcome.Ignored
         if (activeId != transferId) return SenderApFailureOutcome.Ignored
 
-        if (allowRoleInversionFallback && !entry.attemptedRoleInversion) {
+        val canInvertRole = allowRoleInversionFallback &&
+            DirectWifiTransferRolePolicy.allowReceiverRoleInversionFallback(transferId)
+        if (canInvertRole && !entry.attemptedRoleInversion) {
             entries[transferId] = entry.copy(
                 state = PhotoTransferState.CONNECTING_WIFI,
                 progress = 0f,

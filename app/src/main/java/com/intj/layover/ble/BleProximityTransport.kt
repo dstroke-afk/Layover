@@ -23,16 +23,17 @@ import com.intj.layover.ui.screens.formatMessageBubbleTimestamp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
-
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withTimeoutOrNull
 
 object PeerAliasRegistry {
     private val aliasGroups = CopyOnWriteArraySet<MutableSet<String>>()
@@ -224,6 +225,339 @@ class BleProximityTransport(
         private const val RESET_RESPONSE_DEBOUNCE_MS = 2_000L
         private const val COMPACT_FALLBACK_DIM_PX = 112
         private const val COMPACT_FALLBACK_TARGET_BYTES = 6 * 1024
+        internal const val MAX_CHAT_DELIVERY_ATTEMPTS = 3
+        internal const val CHAT_DELIVERY_ACK_TIMEOUT_MS = 2_500L
+        internal const val CHAT_DELIVERY_RETRY_ACK_TIMEOUT_MS = 3_000L
+        internal const val MAX_ACCEPT_DELIVERY_ATTEMPTS = 3
+        internal const val ACCEPT_FALLBACK_DELAY_MS = 700L
+        internal const val MAX_DECLINE_DELIVERY_ATTEMPTS = 3
+        internal const val DECLINE_FALLBACK_DELAY_MS = 250L
+        internal const val CHAT_CLIENT_FRESH_GRACE_MS = 3_000L
+        internal const val DISCOVERED_MAC_STALE_MS = 15_000L
+        private const val POST_HOTSPOT_CLEANUP_DEBOUNCE_MS = 1_500L
+
+        /**
+         * Pure-coroutine coordinator for reliable outbound `CHAT_ENCRYPTED` delivery:
+         * - Attempt 1 prefers ATT-acknowledged `CLIENT_WRITE` when available (still allowing
+         *   immediate `SERVER_NOTIFY` when server-only) and uses `BOTH_IF_AVAILABLE` if no live
+         *   session explicitly matches any of the peer's known aliases/MACs yet.
+         * - Monitors for remote `MESSAGE_DELIVERED` / `MESSAGE_SEEN` acknowledgement.
+         * - If a notification-routed (or otherwise unacknowledged) `CHAT_ENCRYPTED` frame receives
+         *   no delivery ACK within [initialAckTimeoutMs], proactively triggers
+         *   [refreshPeerChannelForRetry] (pruning stale server subscribers, scanning for rotated
+         *   RPA MACs, opening an ATT-acknowledged `CLIENT_WRITE` link, and confirming E2EE),
+         *   re-encrypts with the current E2EE session key, and retries with the same [msgId]
+         *   (idempotently deduplicated on the receiver) up to [maxAttempts] times.
+         */
+        internal suspend fun deliverOutgoingChatMessageWithFallback(
+            msgId: String,
+            peerId: String,
+            text: String,
+            localPeerIdProvider: () -> String,
+            isPeerBlocked: () -> Boolean,
+            isAcknowledged: () -> Boolean,
+            awaitAckOrTimeout: suspend (timeoutMs: Long) -> Boolean,
+            inspectRouteState: () -> Triple<GattOutboundRoutePlan, Boolean, Boolean>,
+            proactivelyEnsureClientLink: () -> Unit,
+            refreshPeerChannelForRetry: suspend (preferFreshClientReconnect: Boolean) -> Boolean,
+            encryptTextForPeer: (String) -> EncryptedPayload?,
+            sendFrameWithRoute: (rawWireFrame: String, routePreference: GattRoutePreference) -> Boolean,
+            maxAttempts: Int = MAX_CHAT_DELIVERY_ATTEMPTS,
+            initialAckTimeoutMs: Long = CHAT_DELIVERY_ACK_TIMEOUT_MS,
+            retryAckTimeoutMs: Long = CHAT_DELIVERY_RETRY_ACK_TIMEOUT_MS,
+            nowMillisProvider: () -> Long = { System.currentTimeMillis() },
+            logInfo: (String) -> Unit = { LayoverFileLogger.log(it) },
+            logError: (String, Throwable?) -> Unit = { msg, err -> LayoverFileLogger.logError(msg, err) }
+        ): Boolean {
+            val totalAttempts = maxAttempts.coerceAtLeast(1)
+            var lastAttemptPrimaryRoute = GattOutboundRoute.NONE
+
+            for (attempt in 1..totalAttempts) {
+                if (!currentCoroutineContext().isActive || isAcknowledged()) {
+                    return isAcknowledged()
+                }
+                if (isPeerBlocked()) {
+                    logInfo("Aborted chat delivery retry for msgId=$msgId: peerId=$peerId is blocked.")
+                    return false
+                }
+
+                if (attempt >= 2) {
+                    val preferFreshClient = lastAttemptPrimaryRoute == GattOutboundRoute.CLIENT_WRITE
+                    logInfo(
+                        "Outgoing CHAT_ENCRYPTED(msgId=$msgId) not acknowledged after attempt ${attempt - 1} " +
+                            "(lastPrimary=$lastAttemptPrimaryRoute); refreshing GATT channel for CLIENT_WRITE fallback " +
+                            "(attempt $attempt/$totalAttempts, preferFreshClient=$preferFreshClient)."
+                    )
+                    refreshPeerChannelForRetry(preferFreshClient)
+                    if (!currentCoroutineContext().isActive || isAcknowledged()) {
+                        return isAcknowledged()
+                    }
+                    if (isPeerBlocked()) {
+                        return false
+                    }
+                }
+
+                val (routePlan, hasReadyClientForPeer, readyForPeer) = inspectRouteState()
+                val routePref = GattSessionManager.selectChatRoutePreference(
+                    attempt = attempt,
+                    hasReadyClientRoute = hasReadyClientForPeer || routePlan.primary == GattOutboundRoute.CLIENT_WRITE,
+                    readyForPeer = readyForPeer
+                )
+                lastAttemptPrimaryRoute = routePlan.primary
+
+                val encryptedPayload = encryptTextForPeer(text)
+                if (encryptedPayload == null) {
+                    logError(
+                        "Failed to encrypt CHAT_ENCRYPTED(msgId=$msgId) for peerId=$peerId on attempt $attempt/$totalAttempts.",
+                        null
+                    )
+                    if (attempt == 1 && !readyForPeer && !hasReadyClientForPeer) {
+                        proactivelyEnsureClientLink()
+                    }
+                    if (attempt == totalAttempts) {
+                        return false
+                    }
+                    if (awaitAckOrTimeout(initialAckTimeoutMs.coerceAtMost(1_000L))) {
+                        return true
+                    }
+                    continue
+                }
+
+                val localId = localPeerIdProvider().ifBlank { "user" }
+                val wirePayload = WireFrameCodec.encodeChatEncrypted(
+                    msgId = msgId,
+                    senderId = localId,
+                    timestamp = nowMillisProvider(),
+                    payload = encryptedPayload
+                )
+                val sent = sendFrameWithRoute(wirePayload, routePref)
+                logInfo(
+                    "Sent CHAT_ENCRYPTED(msgId=$msgId) attempt $attempt/$totalAttempts -> peerId=$peerId, " +
+                        "pref=$routePref, primary=${routePlan.primary}, fallback=${routePlan.fallback}, " +
+                        "readyForPeer=$readyForPeer, hasReadyClient=$hasReadyClientForPeer, sent=$sent"
+                )
+
+                // If attempt 1 has no live/subscribed route explicitly matching the peer's aliases/MACs
+                // and no ready client route, proactively initiate a GATT Client connection right away
+                // so CLIENT_WRITE is already coming up while awaiting any SERVER_NOTIFY ACK.
+                if (attempt == 1 && !readyForPeer && !hasReadyClientForPeer) {
+                    logInfo(
+                        "sendMessage(msgId=$msgId) has no live peer-matched GATT session (primary=${routePlan.primary}, " +
+                            "fallback=${routePlan.fallback}); proactively starting CLIENT_WRITE connect."
+                    )
+                    proactivelyEnsureClientLink()
+                }
+
+                val waitMs = if (attempt == 1) initialAckTimeoutMs else retryAckTimeoutMs
+                if (awaitAckOrTimeout(waitMs) || isAcknowledged()) {
+                    return true
+                }
+            }
+
+            if (!isAcknowledged()) {
+                logInfo(
+                    "Outgoing CHAT_ENCRYPTED(msgId=$msgId) remained unacknowledged after $totalAttempts attempts for peerId=$peerId."
+                )
+            }
+            return isAcknowledged()
+        }
+
+        /**
+         * Pure-coroutine coordinator for reliable outbound `CONNECTION_ACCEPT` delivery:
+         * - Attempt 1 prunes stale GATT server subscribers, inspects route state, and sends
+         *   `CONNECTION_ACCEPT` immediately (typically `BOTH_IF_AVAILABLE`).
+         * - If Attempt 1 succeeded over a live, peer-matched `CLIENT_WRITE` route, returns
+         *   immediately without redundant retries.
+         * - If Attempt 1 fell back to a potentially stale/unacknowledged `SERVER_NOTIFY`-only route
+         *   (e.g., after a `LocalOnlyHotspot` photo transfer and BLE RPA MAC rotations) or failed,
+         *   refreshes/connects a fresh ATT-acknowledged `CLIENT_WRITE` channel (scanning for rotated
+         *   RPA MACs when needed) and resends `CONNECTION_ACCEPT` over `PREFER_CLIENT` unless the
+         *   peer has already shown post-accept inbound activity.
+         */
+        internal suspend fun deliverConnectionAcceptWithFallback(
+            peerId: String,
+            acceptFrame: String,
+            isPeerBlocked: () -> Boolean,
+            hasPeerRespondedSinceAccept: () -> Boolean,
+            pruneStaleSubscribers: () -> Unit,
+            inspectRouteState: () -> Triple<GattOutboundRoutePlan, Boolean, Boolean>,
+            refreshClientChannelForAccept: suspend (preferFreshClientReconnect: Boolean) -> Boolean,
+            sendAcceptFrameWithRoute: (rawWireFrame: String, routePreference: GattRoutePreference) -> Boolean,
+            onAcceptFrameDispatched: () -> Unit = {},
+            maxAttempts: Int = MAX_ACCEPT_DELIVERY_ATTEMPTS,
+            fallbackDelayMs: Long = ACCEPT_FALLBACK_DELAY_MS,
+            logInfo: (String) -> Unit = { LayoverFileLogger.log(it) }
+        ): Boolean {
+            val totalAttempts = maxAttempts.coerceAtLeast(1)
+            var anySendSucceeded = false
+            var lastAttemptPrimaryRoute = GattOutboundRoute.NONE
+
+            for (attempt in 1..totalAttempts) {
+                if (!currentCoroutineContext().isActive) return anySendSucceeded
+                if (isPeerBlocked()) {
+                    logInfo("Aborted CONNECTION_ACCEPT delivery for peerId=$peerId: peer is blocked.")
+                    return false
+                }
+                if (attempt >= 2) {
+                    if (hasPeerRespondedSinceAccept()) {
+                        logInfo(
+                            "CONNECTION_ACCEPT for peerId=$peerId confirmed by post-accept inbound traffic; " +
+                                "skipping fallback attempt $attempt."
+                        )
+                        return true
+                    }
+                    if (fallbackDelayMs > 0L && anySendSucceeded) {
+                        delay(fallbackDelayMs)
+                        if (!currentCoroutineContext().isActive || hasPeerRespondedSinceAccept()) {
+                            return true
+                        }
+                    }
+                    val preferFreshClient = lastAttemptPrimaryRoute == GattOutboundRoute.CLIENT_WRITE
+                    logInfo(
+                        "CONNECTION_ACCEPT for peerId=$peerId needs reliable CLIENT_WRITE fallback " +
+                            "(attempt $attempt/$totalAttempts, lastPrimary=$lastAttemptPrimaryRoute, " +
+                            "preferFreshClient=$preferFreshClient); refreshing GATT client channel."
+                    )
+                    refreshClientChannelForAccept(preferFreshClient)
+                    if (!currentCoroutineContext().isActive || isPeerBlocked()) {
+                        return anySendSucceeded && !isPeerBlocked()
+                    }
+                    if (hasPeerRespondedSinceAccept()) {
+                        return true
+                    }
+                } else {
+                    pruneStaleSubscribers()
+                }
+
+                val (routePlan, hasReadyClientForPeer, readyForPeer) = inspectRouteState()
+                lastAttemptPrimaryRoute = routePlan.primary
+                val routePref = if (attempt == 1) {
+                    GattRoutePreference.BOTH_IF_AVAILABLE
+                } else {
+                    GattRoutePreference.PREFER_CLIENT
+                }
+                val sent = sendAcceptFrameWithRoute(acceptFrame, routePref)
+                if (sent) {
+                    anySendSucceeded = true
+                    onAcceptFrameDispatched()
+                }
+                val needsFallback = ConnectionRequestPolicy.needsClientFallbackForAccept(
+                    primaryRoute = routePlan.primary,
+                    fallbackRoute = routePlan.fallback,
+                    hasReadyClientForPeer = hasReadyClientForPeer,
+                    isReadyForPeer = readyForPeer,
+                    initialSendSucceeded = sent
+                )
+                logInfo(
+                    "CONNECTION_ACCEPT attempt $attempt/$totalAttempts -> peerId=$peerId, " +
+                        "routePref=$routePref, primary=${routePlan.primary}, fallback=${routePlan.fallback}, " +
+                        "hasReadyClientForPeer=$hasReadyClientForPeer, readyForPeer=$readyForPeer, " +
+                        "sent=$sent, needsClientFallback=$needsFallback"
+                )
+                if (!needsFallback) {
+                    return true
+                }
+            }
+
+            if (anySendSucceeded) {
+                logInfo(
+                    "CONNECTION_ACCEPT for peerId=$peerId completed fallback attempts without confirmed CLIENT_WRITE " +
+                        "(server/notify attempt succeeded)."
+                )
+            }
+            return anySendSucceeded
+        }
+
+        /**
+         * Pure-coroutine coordinator for reliable outbound `CONNECTION_DECLINE` delivery:
+         * - Attempt 1 prunes stale GATT server subscribers, inspects route state, and sends
+         *   `CONNECTION_DECLINE` with `BOTH_IF_AVAILABLE`.
+         * - If Attempt 1 succeeded over a live, peer-matched `CLIENT_WRITE` route, returns
+         *   immediately without redundant retries.
+         * - If Attempt 1 only had `SERVER_NOTIFY` (`fallback=NONE` / `clientMac=null`) or failed
+         *   (e.g., after a `LocalOnlyHotspot` DP transfer and BLE RPA MAC rotation), proactively
+         *   establishes/refreshes an ATT-acknowledged `CLIENT_WRITE` connection to the peer's
+         *   latest discovered MAC and resends `CONNECTION_DECLINE` over `BOTH_IF_AVAILABLE`
+         *   (`CLIENT_WRITE` + `SERVER_NOTIFY`).
+         */
+        internal suspend fun deliverConnectionDeclineWithFallback(
+            peerId: String,
+            declineFrame: String,
+            isPeerBlocked: () -> Boolean,
+            pruneStaleSubscribers: () -> Unit,
+            inspectRouteState: () -> Triple<GattOutboundRoutePlan, Boolean, Boolean>,
+            refreshClientChannelForDecline: suspend (preferFreshClientReconnect: Boolean) -> Boolean,
+            sendDeclineFrameWithRoute: (rawWireFrame: String, routePreference: GattRoutePreference) -> Boolean,
+            onDeclineFrameDispatched: () -> Unit = {},
+            maxAttempts: Int = MAX_DECLINE_DELIVERY_ATTEMPTS,
+            fallbackDelayMs: Long = DECLINE_FALLBACK_DELAY_MS,
+            logInfo: (String) -> Unit = { LayoverFileLogger.log(it) }
+        ): Boolean {
+            val totalAttempts = maxAttempts.coerceAtLeast(1)
+            var anySendSucceeded = false
+            var lastAttemptPrimaryRoute = GattOutboundRoute.NONE
+
+            for (attempt in 1..totalAttempts) {
+                if (!currentCoroutineContext().isActive) return anySendSucceeded
+                if (isPeerBlocked()) {
+                    logInfo("Aborted CONNECTION_DECLINE delivery for peerId=$peerId: peer is blocked.")
+                    return false
+                }
+                if (attempt >= 2) {
+                    if (fallbackDelayMs > 0L && anySendSucceeded) {
+                        delay(fallbackDelayMs)
+                        if (!currentCoroutineContext().isActive || isPeerBlocked()) {
+                            return !isPeerBlocked()
+                        }
+                    }
+                    val preferFreshClient = lastAttemptPrimaryRoute == GattOutboundRoute.CLIENT_WRITE
+                    logInfo(
+                        "CONNECTION_DECLINE for peerId=$peerId needs reliable CLIENT_WRITE fallback " +
+                            "(attempt $attempt/$totalAttempts, lastPrimary=$lastAttemptPrimaryRoute, " +
+                            "preferFreshClient=$preferFreshClient); refreshing GATT client channel."
+                    )
+                    refreshClientChannelForDecline(preferFreshClient)
+                    if (!currentCoroutineContext().isActive || isPeerBlocked()) {
+                        return anySendSucceeded && !isPeerBlocked()
+                    }
+                } else {
+                    pruneStaleSubscribers()
+                }
+
+                val (routePlan, hasReadyClientForPeer, readyForPeer) = inspectRouteState()
+                lastAttemptPrimaryRoute = routePlan.primary
+                val routePref = GattRoutePreference.BOTH_IF_AVAILABLE
+                val sent = sendDeclineFrameWithRoute(declineFrame, routePref)
+                if (sent) {
+                    anySendSucceeded = true
+                    onDeclineFrameDispatched()
+                }
+                val needsFallback = ConnectionRequestPolicy.needsClientFallbackForDecline(
+                    primaryRoute = routePlan.primary,
+                    fallbackRoute = routePlan.fallback,
+                    hasReadyClientForPeer = hasReadyClientForPeer,
+                    isReadyForPeer = readyForPeer,
+                    initialSendSucceeded = sent
+                )
+                logInfo(
+                    "CONNECTION_DECLINE attempt $attempt/$totalAttempts -> peerId=$peerId, " +
+                        "routePref=$routePref, primary=${routePlan.primary}, fallback=${routePlan.fallback}, " +
+                        "hasReadyClientForPeer=$hasReadyClientForPeer, readyForPeer=$readyForPeer, " +
+                        "sent=$sent, needsClientFallback=$needsFallback"
+                )
+                if (!needsFallback) {
+                    return true
+                }
+            }
+
+            if (anySendSucceeded) {
+                logInfo(
+                    "CONNECTION_DECLINE for peerId=$peerId completed fallback attempts without confirmed CLIENT_WRITE " +
+                        "(server/notify attempt succeeded)."
+                )
+            }
+            return anySendSucceeded
+        }
 
         /**
          * Ensures raw avatar bytes fit safely within BLE GATT avatar & PROFILE_SYNC wire limits,
@@ -285,6 +619,25 @@ class BleProximityTransport(
     val diagnosticsTracker = SessionDiagnosticsTracker()
 
     var onMissingPermissions: (() -> Unit)? = null
+
+    private val activeAcceptDeliveryJobs = ConcurrentHashMap<String, Job>()
+    private val activeDeclineDeliveryJobs = ConcurrentHashMap<String, Job>()
+    private val lastInboundPeerActivityMs = ConcurrentHashMap<String, Long>()
+
+    private fun recordInboundPeerActivity(vararg identifiers: String?) {
+        val now = System.currentTimeMillis()
+        val aliases = collectPeerAliases(*identifiers)
+        aliases.forEach { alias ->
+            lastInboundPeerActivityMs[alias.lowercase()] = now
+        }
+    }
+
+    private fun hasInboundPeerActivitySince(peerAliases: Set<String>, sinceMs: Long): Boolean {
+        return peerAliases.any { alias ->
+            val lastTs = lastInboundPeerActivityMs[alias.lowercase()] ?: 0L
+            lastTs > sinceMs
+        }
+    }
 
     private var blockedPeerIds: Set<String> = emptySet()
     private var mutedPeerIds: Set<String> = emptySet()
@@ -443,17 +796,22 @@ class BleProximityTransport(
     }
 
     /**
-     * Proactively refreshes the GATT client link to [peerId] when a critical photo frame
-     * (such as `PHOTO_PREVIEW` or `PHOTO_DOWNLOAD_REQUEST`) received no acknowledgement/response
-     * across existing routes.
+     * Proactively refreshes the GATT client link to [peerId] when a critical frame (such as
+     * `CHAT_ENCRYPTED`, `PHOTO_PREVIEW`, or `PHOTO_DOWNLOAD_REQUEST`) received no
+     * acknowledgement/response across existing routes.
      *
-     * Crucially, when the sender only has a GATT Server route (`CLIENT_WRITE` unavailable), this
-     * initiates an ATT-acknowledged GATT Client connection and waits up to [timeoutMs] for
-     * `CLIENT_WRITE` to actually come up instead of returning immediately on the existing server link.
+     * Crucially:
+     * - Prunes any stale post-hotspot GATT Server subscribers before inspecting routes.
+     * - When the sender only has a GATT Server route (`CLIENT_WRITE` unavailable) or no live
+     *   client matching the peer's aliases/MACs, scans briefly if needed for rotated RPA MACs,
+     *   initiates an ATT-acknowledged GATT Client connection, and waits up to [timeoutMs] for
+     *   `CLIENT_WRITE` + E2EE to actually come up instead of returning immediately on a stale
+     *   `SERVER_NOTIFY` link.
      */
     suspend fun refreshPeerGattChannelForRetry(
         peerId: String,
-        timeoutMs: Long = 5_000L
+        timeoutMs: Long = 5_000L,
+        preferFreshClientReconnect: Boolean = false
     ): Boolean {
         if (isPeerIdentifierBlocked(peerId, activePeerId, lastGattMac)) {
             diagnosticsTracker.incrementBlockedDrops()
@@ -463,27 +821,35 @@ class BleProximityTransport(
             activePeerId = peerId
             linkOutboundPeerAliases(peerId)
         }
+        gattSessionManager.pruneStaleServerSubscribers("refreshPeerGattChannelForRetry")
         val peerAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
-        val plan = gattSessionManager.inspectOutboundRoutePlan(peerAliases)
-        val hasClientRoute = plan.primary == GattOutboundRoute.CLIENT_WRITE ||
+        val plan = gattSessionManager.inspectOutboundRoutePlan(peerAliases, GattRoutePreference.PREFER_CLIENT)
+        val hasReadyClientForPeer = gattSessionManager.hasReadyClientForPeer(peerAliases)
+        val hasAnyClientRoute = plan.primary == GattOutboundRoute.CLIENT_WRITE ||
             plan.fallback == GattOutboundRoute.CLIENT_WRITE
+        val clientRecentlyReady = (System.currentTimeMillis() - gattSessionManager.lastClientReadyTimestampMs()) < CHAT_CLIENT_FRESH_GRACE_MS
         LayoverFileLogger.log(
             "refreshPeerGattChannelForRetry: peerId=$peerId, currentPrimary=${plan.primary}, " +
-                "currentFallback=${plan.fallback}, hasClientRoute=$hasClientRoute"
+                "currentFallback=${plan.fallback}, hasAnyClientRoute=$hasAnyClientRoute, " +
+                "hasReadyClientForPeer=$hasReadyClientForPeer, clientRecentlyReady=$clientRecentlyReady, " +
+                "preferFreshClientReconnect=$preferFreshClientReconnect"
         )
 
         var waitingForClientUpgrade = false
-        if (peerId.isNotBlank() && !hasClientRoute) {
+        if (peerId.isNotBlank() && (!hasAnyClientRoute || !hasReadyClientForPeer)) {
             if (!gattSessionManager.isClientConnecting()) {
-                // Open a fresh GATT Client connection so retries can deliver via ATT-acknowledged CLIENT_WRITE.
-                connectGattDevice(peerId)
+                // Open a fresh GATT Client connection (scanning briefly if cached MAC is stale/failed)
+                // so retries can deliver via ATT-acknowledged CLIENT_WRITE.
+                connectGattDeviceWithFreshScanIfNeeded(peerId, failedMac = lastFailedClientMac)
             }
             waitingForClientUpgrade = true
         } else if (peerId.isNotBlank() &&
-            plan.primary == GattOutboundRoute.CLIENT_WRITE &&
-            plan.fallback == GattOutboundRoute.NONE
+            !clientRecentlyReady &&
+            (preferFreshClientReconnect ||
+                (plan.primary == GattOutboundRoute.CLIENT_WRITE && plan.fallback == GattOutboundRoute.NONE))
         ) {
-            handleGattReconnectRequest(lastGattMac, "photo_frame_retry")
+            val currentClientMac = gattSessionManager.activeClientMacAddress() ?: lastGattMac
+            connectGattDeviceWithFreshScanIfNeeded(peerId, failedMac = currentClientMac)
             waitingForClientUpgrade = true
         }
 
@@ -515,6 +881,109 @@ class BleProximityTransport(
 
         val remainingForE2ee = (deadline - System.currentTimeMillis()).coerceAtLeast(1_500L)
         return ensureEncryptedChannelReady(peerId, timeoutMs = remainingForE2ee)
+    }
+
+    /**
+     * Refreshes or establishes an ATT-acknowledged `CLIENT_WRITE` channel for plaintext control
+     * frames such as `CONNECTION_ACCEPT` (which do not need to wait on E2EE session completion).
+     */
+    private suspend fun refreshClientLinkForControlFrame(
+        peerId: String,
+        timeoutMs: Long = 4_000L,
+        preferFreshClientReconnect: Boolean = false
+    ): Boolean {
+        if (isPeerIdentifierBlocked(peerId, activePeerId, lastGattMac)) {
+            diagnosticsTracker.incrementBlockedDrops()
+            return false
+        }
+        if (peerId.isNotBlank()) {
+            activePeerId = peerId
+            linkOutboundPeerAliases(peerId)
+        }
+        gattSessionManager.pruneStaleServerSubscribers("refreshClientLinkForControlFrame")
+        val peerAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+        val plan = gattSessionManager.inspectOutboundRoutePlan(peerAliases, GattRoutePreference.PREFER_CLIENT)
+        val hasReadyClientForPeer = gattSessionManager.hasReadyClientForPeer(peerAliases)
+        val hasAnyClientRoute = plan.primary == GattOutboundRoute.CLIENT_WRITE ||
+            plan.fallback == GattOutboundRoute.CLIENT_WRITE
+
+        if (peerId.isNotBlank() && (!hasAnyClientRoute || !hasReadyClientForPeer || preferFreshClientReconnect)) {
+            val failedOrCurrentMac = if (preferFreshClientReconnect) {
+                gattSessionManager.activeClientMacAddress() ?: lastFailedClientMac ?: lastGattMac
+            } else {
+                lastFailedClientMac
+            }
+            if (!gattSessionManager.isClientConnecting()) {
+                connectGattDeviceWithFreshScanIfNeeded(peerId, failedMac = failedOrCurrentMac)
+            }
+        }
+
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            val updatedAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+            val updatedPlan = gattSessionManager.inspectOutboundRoutePlan(
+                updatedAliases,
+                GattRoutePreference.PREFER_CLIENT
+            )
+            if (updatedPlan.primary == GattOutboundRoute.CLIENT_WRITE &&
+                gattSessionManager.hasReadyClientForPeer(updatedAliases)
+            ) {
+                if (!sessionCryptoManager.hasSessionForPeer(updatedAliases)) {
+                    initiateE2eeHandshake(isReset = false)
+                }
+                LayoverFileLogger.log(
+                    "refreshClientLinkForControlFrame: ready ATT-acknowledged CLIENT_WRITE for peerId=$peerId"
+                )
+                return true
+            }
+            if (!gattSessionManager.isClientConnecting() &&
+                updatedPlan.primary != GattOutboundRoute.CLIENT_WRITE
+            ) {
+                break
+            }
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+            delay(minOf(150L, remaining))
+        }
+        val finalAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+        val finalPlan = gattSessionManager.inspectOutboundRoutePlan(finalAliases, GattRoutePreference.PREFER_CLIENT)
+        return finalPlan.primary == GattOutboundRoute.CLIENT_WRITE
+    }
+
+    /**
+     * Invoked right after a `LocalOnlyHotspot` photo/DP transfer finishes or tears down.
+     * Clears stale GATT Server notification subscribers that may have dropped silently during
+     * Wi-Fi/BLE coexistence and ensures BLE scan/advertise + GATT Server are active so rotated
+     * RPA MACs are rediscovered promptly without blocking outbound `CHAT_ENCRYPTED` writes.
+     */
+    @SuppressLint("MissingPermission")
+    fun onPostHotspotCleanup(peerId: String? = null) {
+        val now = System.currentTimeMillis()
+        if (now - lastPostHotspotCleanupMs < POST_HOTSPOT_CLEANUP_DEBOUNCE_MS) {
+            return
+        }
+        lastPostHotspotCleanupMs = now
+
+        val prunedCount = gattSessionManager.pruneStaleServerSubscribers("post_hotspot_cleanup")
+        if (BlePermissionHelper.hasAllRequiredPermissions(context) && bluetoothAdapter?.isEnabled == true) {
+            gattSessionManager.startServer()
+            if (!gattSessionManager.isClientConnecting()) {
+                resumeScanningIfEligible(forceRestart = true)
+            }
+            if (currentUserProfile.isVisibleToNearby) {
+                discoveryManager.startAdvertising(currentUserProfile)
+            }
+        }
+
+        val targetId = peerId?.takeIf { it.isNotBlank() } ?: activePeerId
+        val aliases = collectPeerAliases(targetId, activePeerId, lastGattMac)
+        val plan = gattSessionManager.inspectOutboundRoutePlan(aliases, GattRoutePreference.PREFER_CLIENT)
+        LayoverFileLogger.log(
+            "Post-hotspot BLE/GATT recovery completed: peerId=$targetId, prunedStaleServerSubscribers=$prunedCount, " +
+                "primary=${plan.primary}, fallback=${plan.fallback}, readyForPeer=${gattSessionManager.isReadyForPeer(aliases)}"
+        )
+        if (gattSessionManager.hasReadyChannel()) {
+            flushPendingRetries()
+        }
     }
 
     fun sendPhotoWireFrame(
@@ -618,6 +1087,10 @@ class BleProximityTransport(
     private var activePeerId: String? = null
     @Volatile
     private var lastGattMac: String? = null
+    @Volatile
+    private var lastFailedClientMac: String? = null
+    @Volatile
+    private var lastPostHotspotCleanupMs: Long = 0L
 
     private var lastDiscoveryStartMs = 0L
     private var lastDiscoveryVisible = !currentUserProfile.isVisibleToNearby
@@ -635,6 +1108,9 @@ class BleProximityTransport(
     private val pendingEncryptedDeleteRetries = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, String>>()
     private val pendingDeliveredAckRetries = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, List<String>>>()
     private val pendingSeenAckRetries = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, List<String>>>()
+    private val activeChatDeliveryJobs = ConcurrentHashMap<String, Job>()
+    private val acknowledgedOutgoingMsgIds = LinkedHashSet<String>()
+    private val _outgoingMessageAckedFlow = MutableSharedFlow<String>(extraBufferCapacity = 64)
 
     val isE2eeEstablished: Boolean
         get() = sessionCryptoManager.isSessionKeyEstablished
@@ -718,6 +1194,16 @@ class BleProximityTransport(
 
         gattSessionManager.onReconnectRequested = { failedMac, reason ->
             handleGattReconnectRequest(failedMac, reason)
+        }
+
+        gattSessionManager.onClientLinkClosed = { closedMac, status ->
+            if (status != 0 && !closedMac.isNullOrBlank()) {
+                lastFailedClientMac = closedMac
+            }
+            // Always resume BLE scanning when a GATT Client link disconnects/fails, even if
+            // GATT Server still has a subscribed client (where connectionState stays CONNECTED),
+            // so rotated RPA MACs are discovered promptly for CLIENT_WRITE recovery.
+            resumeScanningIfEligible()
         }
 
         scope.launch {
@@ -851,6 +1337,9 @@ class BleProximityTransport(
                 }
 
                 diagnosticsTracker.incrementMessagesReceived()
+                if (frame !is WireFrame.ConnectionRequest) {
+                    recordInboundPeerActivity(effectivePeerId, frameSenderId, rawSenderMac)
+                }
                 if (frame !is WireFrame.KeyExchange) {
                     LayoverFileLogger.log("FRAME INGESTION [3/3]: PASSED frame from sender=$frameSenderId. Messages Received=${diagnosticsTracker.diagnosticsState.value.messagesReceived}")
                 }
@@ -1041,6 +1530,7 @@ class BleProximityTransport(
                             ?.filter { it.isNotEmpty() }
                             .orEmpty()
                         if (msgIds.isNotEmpty()) {
+                            markOutgoingMessagesAcknowledged(msgIds)
                             LayoverFileLogger.log("DISPATCH MESSAGE_DELIVERED -> runtime: peerId=$effectivePeerId, msgIds=$msgIds")
                             _incomingMessageDeliveredFlow.emit(Pair(effectivePeerId, msgIds))
                         }
@@ -1063,6 +1553,7 @@ class BleProximityTransport(
                             ?.filter { it.isNotEmpty() }
                             .orEmpty()
                         if (msgIds.isNotEmpty()) {
+                            markOutgoingMessagesAcknowledged(msgIds)
                             LayoverFileLogger.log("DISPATCH MESSAGE_SEEN -> runtime: peerId=$effectivePeerId, msgIds=$msgIds")
                             _incomingMessageSeenFlow.emit(Pair(effectivePeerId, msgIds))
                         }
@@ -1521,6 +2012,9 @@ class BleProximityTransport(
 
     override fun sendConnectionRequest(peerId: String) {
         linkOutboundPeerAliases(peerId)
+        val requestJobKey = PeerAliasRegistry.resolveStableIdentifiers(peerId).firstOrNull()?.lowercase()
+            ?: peerId.trim().lowercase()
+        activeDeclineDeliveryJobs.remove(requestJobKey)?.cancel()
         val now = System.currentTimeMillis()
         val peerAliases = collectPeerAliases(peerId, lastGattMac)
         val recentRequestExists = peerAliases.any { alias ->
@@ -1543,6 +2037,7 @@ class BleProximityTransport(
         val previousActivePeer = activePeerId
         activePeerId = peerId
 
+        gattSessionManager.pruneStaleServerSubscribers("sendConnectionRequest")
         val canReuseChannel = ConnectionRequestPolicy.shouldReuseExistingGattChannel(
             isReadyForPeer = gattSessionManager.isReadyForPeer(peerAliases),
             hasReadyChannel = gattSessionManager.hasReadyChannel(),
@@ -1592,16 +2087,16 @@ class BleProximityTransport(
         val previousActivePeer = activePeerId
         activePeerId = peerId
 
-        val peerAliases = collectPeerAliases(peerId, lastGattMac)
+        gattSessionManager.pruneStaleServerSubscribers("acceptConnectionRequest")
+        val initialAliases = collectPeerAliases(peerId, lastGattMac)
         val canReuseChannel = ConnectionRequestPolicy.shouldReuseExistingGattChannel(
-            isReadyForPeer = gattSessionManager.isReadyForPeer(peerAliases),
+            isReadyForPeer = gattSessionManager.isReadyForPeer(initialAliases),
             hasReadyChannel = gattSessionManager.hasReadyChannel(),
             isDistinctPeer = isDistinctPeerDevId(previousActivePeer, peerId)
         )
         if (canReuseChannel) {
-            // Reuse the existing GATT server/client channel instead of opening a competing reverse GATT client.
             LayoverFileLogger.log("Reusing active ready GATT channel for acceptConnectionRequest to peerId=$peerId")
-            if (!sessionCryptoManager.hasSessionForPeer(peerAliases)) {
+            if (!sessionCryptoManager.hasSessionForPeer(initialAliases)) {
                 initiateE2eeHandshake(isReset = false)
             }
         } else if (ConnectionRequestPolicy.shouldInitiateNewGattClientConnect(
@@ -1617,39 +2112,173 @@ class BleProximityTransport(
         val acceptFrame = WireFrameCodec.encodeConnectionAccept(
             senderId = currentUserProfile.handle.ifEmpty { "user" }
         )
-        val sent = gattSessionManager.sendFrame(
-            text = acceptFrame,
-            targetAliases = peerAliases,
-            routePreference = GattRoutePreference.BOTH_IF_AVAILABLE
-        )
-        if (sent) {
-            diagnosticsTracker.incrementMessagesSent()
-            diagnosticsTracker.updateLastErrorMessage(null)
+        val acceptStartedAtMs = System.currentTimeMillis()
+        val jobKey = PeerAliasRegistry.resolveStableIdentifiers(peerId).firstOrNull()?.lowercase()
+            ?: peerId.trim().lowercase()
+        activeDeclineDeliveryJobs.remove(jobKey)?.cancel()
+        activeAcceptDeliveryJobs.remove(jobKey)?.cancel()
+        val deliveryJob = scope.launch {
+            try {
+                deliverConnectionAcceptWithFallback(
+                    peerId = peerId,
+                    acceptFrame = acceptFrame,
+                    isPeerBlocked = { isPeerIdentifierBlocked(peerId, activePeerId, lastGattMac) },
+                    hasPeerRespondedSinceAccept = {
+                        val currentAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+                        hasInboundPeerActivitySince(currentAliases, acceptStartedAtMs)
+                    },
+                    pruneStaleSubscribers = {
+                        gattSessionManager.pruneStaleServerSubscribers("acceptConnectionRequest_attempt")
+                    },
+                    inspectRouteState = {
+                        val currentAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+                        val plan = gattSessionManager.inspectOutboundRoutePlan(
+                            currentAliases,
+                            GattRoutePreference.PREFER_CLIENT
+                        )
+                        val hasReadyClient = gattSessionManager.hasReadyClientForPeer(currentAliases)
+                        val readyForPeer = gattSessionManager.isReadyForPeer(currentAliases)
+                        Triple(plan, hasReadyClient, readyForPeer)
+                    },
+                    refreshClientChannelForAccept = { preferFreshClient ->
+                        refreshClientLinkForControlFrame(
+                            peerId = peerId,
+                            timeoutMs = 4_000L,
+                            preferFreshClientReconnect = preferFreshClient
+                        )
+                    },
+                    sendAcceptFrameWithRoute = { rawFrame, routePref ->
+                        val currentAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+                        gattSessionManager.sendFrame(
+                            text = rawFrame,
+                            targetAliases = currentAliases,
+                            routePreference = routePref
+                        )
+                    },
+                    onAcceptFrameDispatched = {
+                        diagnosticsTracker.incrementMessagesSent()
+                        diagnosticsTracker.updateLastErrorMessage(null)
+                        sendProfileSync(peerId)
+                    }
+                )
+            } finally {
+                activeAcceptDeliveryJobs.remove(jobKey)
+            }
         }
-        sendProfileSync(peerId)
+        activeAcceptDeliveryJobs[jobKey] = deliveryJob
     }
 
     override fun declineConnectionRequest(peerId: String) {
         linkOutboundPeerAliases(peerId)
+        val jobKey = PeerAliasRegistry.resolveStableIdentifiers(peerId).firstOrNull()?.lowercase()
+            ?: peerId.trim().lowercase()
+        activeAcceptDeliveryJobs.remove(jobKey)?.cancel()
+        activeDeclineDeliveryJobs.remove(jobKey)?.cancel()
         LayoverFileLogger.log("declineConnectionRequest for peerId=$peerId")
         val declineFrame = WireFrameCodec.encodeConnectionDecline(
             senderId = currentUserProfile.handle.ifEmpty { "user" }
         )
-        gattSessionManager.sendFrame(
-            text = declineFrame,
-            targetAliases = collectPeerAliases(peerId, activePeerId, lastGattMac),
-            routePreference = GattRoutePreference.BOTH_IF_AVAILABLE
-        )
+        val deliveryJob = scope.launch {
+            try {
+                deliverConnectionDeclineWithFallback(
+                    peerId = peerId,
+                    declineFrame = declineFrame,
+                    isPeerBlocked = { isPeerIdentifierBlocked(peerId, activePeerId, lastGattMac) },
+                    pruneStaleSubscribers = {
+                        gattSessionManager.pruneStaleServerSubscribers("declineConnectionRequest_attempt")
+                    },
+                    inspectRouteState = {
+                        val currentAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+                        val plan = gattSessionManager.inspectOutboundRoutePlan(
+                            currentAliases,
+                            GattRoutePreference.PREFER_CLIENT
+                        )
+                        val hasReadyClient = gattSessionManager.hasReadyClientForPeer(currentAliases)
+                        val readyForPeer = gattSessionManager.isReadyForPeer(currentAliases)
+                        Triple(plan, hasReadyClient, readyForPeer)
+                    },
+                    refreshClientChannelForDecline = { preferFreshClient ->
+                        refreshClientLinkForControlFrame(
+                            peerId = peerId,
+                            timeoutMs = 4_000L,
+                            preferFreshClientReconnect = preferFreshClient
+                        )
+                    },
+                    sendDeclineFrameWithRoute = { rawFrame, routePref ->
+                        val currentAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+                        gattSessionManager.sendFrame(
+                            text = rawFrame,
+                            targetAliases = currentAliases,
+                            routePreference = routePref
+                        )
+                    },
+                    onDeclineFrameDispatched = {
+                        diagnosticsTracker.incrementMessagesSent()
+                        diagnosticsTracker.updateLastErrorMessage(null)
+                    }
+                )
+            } finally {
+                activeDeclineDeliveryJobs.remove(jobKey)
+            }
+        }
+        activeDeclineDeliveryJobs[jobKey] = deliveryJob
     }
 
     @SuppressLint("MissingPermission")
-    private fun resumeScanningIfEligible() {
+    private fun resumeScanningIfEligible(forceRestart: Boolean = false) {
         if (!BlePermissionHelper.hasAllRequiredPermissions(context)) return
         if (bluetoothAdapter?.isEnabled != true) return
-        if (!bleStateController.statusState.value.isScanning) {
-            LayoverFileLogger.log("Resuming BLE scanning to track peer RPA MAC rotations.")
+        if (forceRestart || !bleStateController.statusState.value.isScanning) {
+            LayoverFileLogger.log("Resuming BLE scanning to track peer RPA MAC rotations (forceRestart=$forceRestart).")
             discoveryManager.startScanning()
         }
+    }
+
+    /**
+     * Opens a GATT Client connection for [peerId], briefly restarting BLE scanning first if the
+     * cached device MAC is missing, stale (older than [DISCOVERED_MAC_STALE_MS]), or matches a
+     * recently failed/rotated [failedMac] so post-hotspot rotated RPA MACs are picked up cleanly.
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun connectGattDeviceWithFreshScanIfNeeded(
+        peerId: String,
+        failedMac: String? = null
+    ) {
+        if (!BlePermissionHelper.hasAllRequiredPermissions(context) || bluetoothAdapter?.isEnabled != true) {
+            return
+        }
+        val now = System.currentTimeMillis()
+        val cachedRecord = discoveryManager.getDiscoveredDeviceRecord(peerId)
+        val cachedMac = cachedRecord?.device?.address
+        val isCachedStale = cachedRecord == null || (now - cachedRecord.lastSeenTimestamp) > DISCOVERED_MAC_STALE_MS
+        val matchesFailed = failedMac != null && cachedMac != null && cachedMac.equals(failedMac, ignoreCase = true)
+
+        if (isCachedStale || matchesFailed) {
+            val scanStartMs = System.currentTimeMillis()
+            LayoverFileLogger.log(
+                "Scanning briefly for fresh/rotated BLE RPA MAC before CLIENT_WRITE connect: " +
+                    "peerId=$peerId, cachedMac=$cachedMac, failedMac=$failedMac, isCachedStale=$isCachedStale"
+            )
+            resumeScanningIfEligible(forceRestart = true)
+            val scanDeadline = scanStartMs + 1_800L
+            while (System.currentTimeMillis() < scanDeadline) {
+                delay(150L)
+                val freshRecord = discoveryManager.getDiscoveredDeviceRecord(peerId)
+                if (freshRecord != null) {
+                    val freshMac = freshRecord.device.address
+                    val rotated = failedMac != null && !freshMac.equals(failedMac, ignoreCase = true)
+                    val refreshed = freshRecord.lastSeenTimestamp >= scanStartMs
+                    if (rotated || refreshed) {
+                        LayoverFileLogger.log(
+                            "Fresh BLE scan result observed for CLIENT_WRITE recovery: peerId=$peerId, " +
+                                "mac=$freshMac, rotated=$rotated, refreshed=$refreshed"
+                        )
+                        break
+                    }
+                }
+            }
+        }
+        connectGattDevice(peerId)
     }
 
     @SuppressLint("MissingPermission")
@@ -1658,6 +2287,9 @@ class BleProximityTransport(
         LayoverFileLogger.log(
             "GATT reconnect/fallback requested: targetPeerId=$targetPeerId, failedMac=$failedMac, reason=$reason"
         )
+        if (!failedMac.isNullOrBlank()) {
+            lastFailedClientMac = failedMac
+        }
         if (targetPeerId.isNullOrBlank()) {
             resumeScanningIfEligible()
             return false
@@ -1681,7 +2313,7 @@ class BleProximityTransport(
         }
 
         LayoverFileLogger.log("GATT reconnect: no cached BluetoothDevice for $targetPeerId; resuming BLE scan for fresh RPA MAC.")
-        resumeScanningIfEligible()
+        resumeScanningIfEligible(forceRestart = true)
         return false
     }
 
@@ -1762,9 +2394,12 @@ class BleProximityTransport(
         }
         remainingDeletes.forEach { pendingEncryptedDeleteRetries.add(it) }
 
-        val remainingDeliveredAcks = mutableListOf<Pair<String, List<String>>>()
+        val deliveredSnapshot = mutableListOf<Pair<String, List<String>>>()
         while (pendingDeliveredAckRetries.isNotEmpty()) {
-            val item = pendingDeliveredAckRetries.poll() ?: break
+            pendingDeliveredAckRetries.poll()?.let { deliveredSnapshot.add(it) }
+        }
+        val remainingDeliveredAcks = mutableListOf<Pair<String, List<String>>>()
+        for (item in deliveredSnapshot) {
             val itemAliases = collectPeerAliases(item.first, activePeerId, lastGattMac)
             if (sessionCryptoManager.hasSessionForPeer(itemAliases) &&
                 !sessionCryptoManager.needsReconnectConfirmation(itemAliases)
@@ -1776,9 +2411,12 @@ class BleProximityTransport(
         }
         remainingDeliveredAcks.forEach { pendingDeliveredAckRetries.add(it) }
 
-        val remainingSeenAcks = mutableListOf<Pair<String, List<String>>>()
+        val seenSnapshot = mutableListOf<Pair<String, List<String>>>()
         while (pendingSeenAckRetries.isNotEmpty()) {
-            val item = pendingSeenAckRetries.poll() ?: break
+            pendingSeenAckRetries.poll()?.let { seenSnapshot.add(it) }
+        }
+        val remainingSeenAcks = mutableListOf<Pair<String, List<String>>>()
+        for (item in seenSnapshot) {
             val itemAliases = collectPeerAliases(item.first, activePeerId, lastGattMac)
             if (sessionCryptoManager.hasSessionForPeer(itemAliases) &&
                 !sessionCryptoManager.needsReconnectConfirmation(itemAliases)
@@ -1799,6 +2437,13 @@ class BleProximityTransport(
         return sendEncryptedMessageAck(peerId = peerId, msgIds = msgIds, isSeen = true)
     }
 
+    private fun enqueuePendingAckRetry(peerId: String, cleanIds: List<String>, isSeen: Boolean) {
+        val queue = if (isSeen) pendingSeenAckRetries else pendingDeliveredAckRetries
+        if (queue.none { it.first.equals(peerId, ignoreCase = true) && it.second == cleanIds }) {
+            queue.add(peerId to cleanIds)
+        }
+    }
+
     private fun sendEncryptedMessageAck(
         peerId: String,
         msgIds: List<String>,
@@ -1809,43 +2454,77 @@ class BleProximityTransport(
         if (isPeerIdentifierBlocked(peerId, activePeerId, lastGattMac)) {
             return false
         }
+        gattSessionManager.pruneStaleServerSubscribers(if (isSeen) "sendMessageSeenAck" else "sendMessageDeliveredAck")
         linkOutboundPeerAliases(peerId)
         val peerAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
-        val channelReady = gattSessionManager.isReadyForPeer(peerAliases) || gattSessionManager.hasReadyChannel()
+        val readyForPeer = gattSessionManager.isReadyForPeer(peerAliases)
+        val channelReady = readyForPeer || gattSessionManager.hasReadyChannel()
         val hasSession = sessionCryptoManager.hasSessionForPeer(peerAliases) &&
             !sessionCryptoManager.needsReconnectConfirmation(peerAliases)
 
         if (!channelReady || !hasSession) {
-            if (isSeen) {
-                pendingSeenAckRetries.add(peerId to cleanIds)
-            } else {
-                pendingDeliveredAckRetries.add(peerId to cleanIds)
+            enqueuePendingAckRetry(peerId, cleanIds, isSeen)
+            if (!channelReady && !gattSessionManager.isClientConnecting()) {
+                connectGattDevice(peerId)
+            } else if (channelReady) {
+                initiateE2eeHandshake(isReset = false)
             }
             return false
         }
 
         val localId = currentUserProfile.handle.ifEmpty { "user" }
         val payloadText = cleanIds.joinToString(",")
-        val encrypted = sessionCryptoManager.encryptText(payloadText, peerAliases) ?: return false
+        val encrypted = sessionCryptoManager.encryptText(payloadText, peerAliases)
+        if (encrypted == null) {
+            enqueuePendingAckRetry(peerId, cleanIds, isSeen)
+            initiateE2eeHandshake(isReset = false)
+            return false
+        }
         val wireFrame = if (isSeen) {
             WireFrameCodec.encodeMessageSeen(senderId = localId, encryptedMsgIdsPayload = encrypted)
         } else {
             WireFrameCodec.encodeMessageDelivered(senderId = localId, encryptedMsgIdsPayload = encrypted)
         }
-        val ackRoutePreference = if (cleanIds.any { it.startsWith("photo_", ignoreCase = true) }) {
-            GattRoutePreference.BOTH_IF_AVAILABLE
-        } else {
-            GattRoutePreference.AUTO
-        }
+        val ackRoutePreference = GattRoutePreference.BOTH_IF_AVAILABLE
         val sent = gattSessionManager.sendFrame(
             text = wireFrame,
             targetAliases = peerAliases,
             routePreference = ackRoutePreference
         )
+        if (!sent) {
+            enqueuePendingAckRetry(peerId, cleanIds, isSeen)
+            if (!gattSessionManager.isClientConnecting()) {
+                connectGattDevice(peerId)
+            }
+        } else if (isSeen && !readyForPeer && !gattSessionManager.hasReadyClientForPeer(peerAliases) && !gattSessionManager.isClientConnecting()) {
+            connectGattDevice(peerId)
+        }
         LayoverFileLogger.log(
             "Sent encrypted ${if (isSeen) "MESSAGE_SEEN" else "MESSAGE_DELIVERED"} ACK -> peerId=$peerId, msgIds=$cleanIds, route=$ackRoutePreference, sent=$sent"
         )
         return sent
+    }
+
+    private fun markOutgoingMessagesAcknowledged(msgIds: Collection<String>) {
+        val cleanIds = msgIds.map { it.trim() }.filter { it.isNotEmpty() }
+        if (cleanIds.isEmpty()) return
+        synchronized(acknowledgedOutgoingMsgIds) {
+            acknowledgedOutgoingMsgIds.addAll(cleanIds)
+            while (acknowledgedOutgoingMsgIds.size > 1_000) {
+                val oldest = acknowledgedOutgoingMsgIds.firstOrNull() ?: break
+                acknowledgedOutgoingMsgIds.remove(oldest)
+            }
+        }
+        cleanIds.forEach { id ->
+            _outgoingMessageAckedFlow.tryEmit(id)
+            activeChatDeliveryJobs.remove(id)?.cancel()
+        }
+    }
+
+    private fun isOutgoingMessageAcknowledged(msgId: String): Boolean {
+        return synchronized(acknowledgedOutgoingMsgIds) {
+            acknowledgedOutgoingMsgIds.contains(msgId)
+        }
     }
 
     fun sendDeleteMessage(peerId: String, msgId: String): Boolean {
@@ -1915,16 +2594,21 @@ class BleProximityTransport(
         if (peerId.isNotEmpty()) {
             activePeerId = peerId
         }
+        gattSessionManager.pruneStaleServerSubscribers("sendMessage")
         linkOutboundPeerAliases(peerId)
         val peerAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
         val readyForPeer = gattSessionManager.isReadyForPeer(peerAliases)
+        val hasReadyClientForPeer = gattSessionManager.hasReadyClientForPeer(peerAliases)
+        val hasLiveServerForPeer = gattSessionManager.hasLiveServerSubscriberForPeer(peerAliases)
         val channelReady = readyForPeer || gattSessionManager.hasReadyChannel()
         val needsConfirm = sessionCryptoManager.needsReconnectConfirmation(peerAliases)
-        val routePlan = gattSessionManager.inspectOutboundRoutePlan(peerAliases)
+        val routePlan = gattSessionManager.inspectOutboundRoutePlan(peerAliases, GattRoutePreference.PREFER_CLIENT)
+        val resolvedMsgId = msgId.ifBlank { "msg_${System.currentTimeMillis()}" }
 
         LayoverFileLogger.log(
-            "sendMessage routing for peerId=$peerId: msgId=$msgId, primary=${routePlan.primary}, fallback=${routePlan.fallback}, " +
-                "channelReady=$channelReady, readyForPeer=$readyForPeer, needsConfirm=$needsConfirm, " +
+            "sendMessage routing for peerId=$peerId: msgId=$resolvedMsgId, primary=${routePlan.primary}, fallback=${routePlan.fallback}, " +
+                "channelReady=$channelReady, readyForPeer=$readyForPeer, hasReadyClient=$hasReadyClientForPeer, " +
+                "hasLiveServer=$hasLiveServerForPeer, needsConfirm=$needsConfirm, " +
                 "clientConnecting=${gattSessionManager.isClientConnecting()}, aliases=$peerAliases"
         )
 
@@ -1933,7 +2617,7 @@ class BleProximityTransport(
                 "Deferring encrypted chat message for peerId=$peerId until GATT & E2EE session confirmed " +
                     "(channelReady=$channelReady, needsConfirm=$needsConfirm)."
             )
-            pendingEncryptedRetries.add(Triple(peerId, text, msgId))
+            pendingEncryptedRetries.add(Triple(peerId, text, resolvedMsgId))
             if (!channelReady && !gattSessionManager.isClientConnecting()) {
                 connectGattDevice(peerId)
             } else if (channelReady) {
@@ -1942,26 +2626,8 @@ class BleProximityTransport(
             return
         }
 
-        val localId = currentUserProfile.handle.ifEmpty { "user" }
-        val resolvedMsgId = msgId.ifBlank { "msg_${System.currentTimeMillis()}" }
-
-        val encryptedPayload = sessionCryptoManager.encryptText(text, peerAliases)
-        if (encryptedPayload != null) {
-            val wirePayload = WireFrameCodec.encodeChatEncrypted(
-                msgId = resolvedMsgId,
-                senderId = localId,
-                timestamp = System.currentTimeMillis(),
-                payload = encryptedPayload
-            )
-            val sent = gattSessionManager.sendFrame(wirePayload, targetAliases = peerAliases)
-            if (sent) {
-                diagnosticsTracker.incrementMessagesSent()
-                diagnosticsTracker.updateLastErrorMessage(null)
-            } else {
-                diagnosticsTracker.updateLastErrorMessage("Failed to send message frame")
-            }
-        } else {
-            LayoverFileLogger.logError("Failed to encrypt text for peerId=$peerId. Queueing message & initiating E2EE key exchange...")
+        if (!sessionCryptoManager.hasSessionForPeer(peerAliases)) {
+            LayoverFileLogger.logError("E2EE key session missing for peerId=$peerId. Queueing message & initiating E2EE key exchange...")
             pendingEncryptedRetries.add(Triple(peerId, text, resolvedMsgId))
             if (gattSessionManager.hasReadyChannel()) {
                 synchronized(handshakeLock) { hasSentKeyExchange = false }
@@ -1970,7 +2636,81 @@ class BleProximityTransport(
                 connectGattDevice(peerId)
             }
             diagnosticsTracker.updateLastErrorMessage("E2EE key session missing - re-initiating handshake")
+            return
         }
+
+        // Launch ACK-monitored delivery with automatic CLIENT_WRITE fallback/channel refresh if a
+        // SERVER_NOTIFY-routed message receives no MESSAGE_DELIVERED ACK (e.g. after LocalOnlyHotspot
+        // teardown or BLE RPA MAC rotation).
+        activeChatDeliveryJobs.remove(resolvedMsgId)?.cancel()
+        val deliveryJob = scope.launch {
+            val thisJob = coroutineContext[Job]
+            try {
+                deliverOutgoingChatMessageWithFallback(
+                    msgId = resolvedMsgId,
+                    peerId = peerId,
+                    text = text,
+                    localPeerIdProvider = { currentUserProfile.handle.ifEmpty { "user" } },
+                    isPeerBlocked = { isPeerIdentifierBlocked(peerId, activePeerId, lastGattMac) },
+                    isAcknowledged = { isOutgoingMessageAcknowledged(resolvedMsgId) },
+                    awaitAckOrTimeout = { timeoutMs ->
+                        if (isOutgoingMessageAcknowledged(resolvedMsgId)) {
+                            true
+                        } else {
+                            val acked = withTimeoutOrNull(timeoutMs) {
+                                _outgoingMessageAckedFlow.first { it == resolvedMsgId }
+                            } != null
+                            acked || isOutgoingMessageAcknowledged(resolvedMsgId)
+                        }
+                    },
+                    inspectRouteState = {
+                        gattSessionManager.pruneStaleServerSubscribers("chat_delivery_inspect")
+                        linkOutboundPeerAliases(peerId)
+                        val aliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+                        val plan = gattSessionManager.inspectOutboundRoutePlan(aliases, GattRoutePreference.PREFER_CLIENT)
+                        val readyClient = gattSessionManager.hasReadyClientForPeer(aliases)
+                        val readyPeer = gattSessionManager.isReadyForPeer(aliases)
+                        Triple(plan, readyClient, readyPeer)
+                    },
+                    proactivelyEnsureClientLink = {
+                        if (!gattSessionManager.isClientConnecting() && peerId.isNotBlank()) {
+                            connectGattDevice(peerId)
+                        }
+                    },
+                    refreshPeerChannelForRetry = { preferFreshClient ->
+                        refreshPeerGattChannelForRetry(
+                            peerId = peerId,
+                            timeoutMs = 4_500L,
+                            preferFreshClientReconnect = preferFreshClient
+                        )
+                    },
+                    encryptTextForPeer = { plainText ->
+                        val aliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+                        sessionCryptoManager.encryptText(plainText, aliases)
+                    },
+                    sendFrameWithRoute = { wirePayload, routePref ->
+                        val aliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+                        val sent = gattSessionManager.sendFrame(
+                            text = wirePayload,
+                            targetAliases = aliases,
+                            routePreference = routePref
+                        )
+                        if (sent) {
+                            diagnosticsTracker.incrementMessagesSent()
+                            diagnosticsTracker.updateLastErrorMessage(null)
+                        } else {
+                            diagnosticsTracker.updateLastErrorMessage("Failed to send message frame")
+                        }
+                        sent
+                    }
+                )
+            } finally {
+                if (thisJob != null) {
+                    activeChatDeliveryJobs.remove(resolvedMsgId, thisJob)
+                }
+            }
+        }
+        activeChatDeliveryJobs[resolvedMsgId] = deliveryJob
     }
 
     fun cleanup() {
@@ -1986,6 +2726,15 @@ class BleProximityTransport(
         }
         lastDecryptRecoveryTimeMs.clear()
         consecutiveDecryptRecoveries.clear()
+        activeChatDeliveryJobs.values.forEach { it.cancel() }
+        activeChatDeliveryJobs.clear()
+        activeAcceptDeliveryJobs.values.forEach { it.cancel() }
+        activeAcceptDeliveryJobs.clear()
+        activeDeclineDeliveryJobs.values.forEach { it.cancel() }
+        activeDeclineDeliveryJobs.clear()
+        synchronized(acknowledgedOutgoingMsgIds) {
+            acknowledgedOutgoingMsgIds.clear()
+        }
         pendingEncryptedRetries.clear()
         pendingEncryptedDeleteRetries.clear()
         pendingDeliveredAckRetries.clear()

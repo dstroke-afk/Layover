@@ -88,7 +88,6 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
-import com.intj.layover.ble.BlePermissionHelper
 import com.intj.layover.calling.OnlineIdVisibilityPolicy
 import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.diagnostics.LayoverFileLogger
@@ -413,10 +412,6 @@ fun ProfileScreen(
         }
     }
 
-    val wifiPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { }
-
     val pickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -478,10 +473,6 @@ fun ProfileScreen(
                             "compact=${processed.compactTransferBytes.size}B, " +
                             "dim=${processed.croppedWidth}x${processed.croppedHeight}"
                     )
-                    val missingWifi = BlePermissionHelper.getMissingWifiHotspotPermissions(context)
-                    if (missingWifi.isNotEmpty()) {
-                        wifiPermissionLauncher.launch(missingWifi.toTypedArray())
-                    }
                 }
             }
         )

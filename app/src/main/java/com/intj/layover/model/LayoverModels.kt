@@ -98,6 +98,7 @@ data class NearbyPeer(
     val gender: GenderOption? = null,
     val age: Int? = null,
     val status: ConnectionStatus = ConnectionStatus.NONE,
+    val declineCount: Int = 0,
     val onlineKey: String? = null,
     val onlinePublicKey: String? = null,
     val avatar: PeerAvatar = PeerAvatar(
@@ -287,6 +288,7 @@ data class LayoverUiState(
     val nearbyPeers: List<NearbyPeer> = emptyList(),
     val chatMessages: Map<String, List<ChatMessage>> = emptyMap(),
     val unreadCountsByPeerId: Map<String, Int> = emptyMap(),
+    val outgoingDeclineCountsByPeerKey: Map<String, Int> = emptyMap(),
     val photoErrorsByPeerId: Map<String, String> = emptyMap(),
     val peerDpDownloadsByKey: Map<String, PeerDpDownloadState> = emptyMap(),
     val blockedPeerIds: Set<String> = emptySet(),

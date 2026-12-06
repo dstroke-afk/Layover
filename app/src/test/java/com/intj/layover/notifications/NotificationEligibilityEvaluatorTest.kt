@@ -322,4 +322,153 @@ class NotificationEligibilityEvaluatorTest {
         )
         assertEquals(NotificationDecisionReason.BLUETOOTH_OFF, btOff.reason)
     }
+
+    @Test
+    fun connectionRequest_whenBackgrounded_respectsPermissionAndBlockMuteRules_acrossAliases() {
+        val devId = "dev_req_bg_09"
+        val rotatedMac = "55:66:77:88:99:09"
+        PeerAliasRegistry.linkAliases(listOf(devId, rotatedMac))
+
+        val noPermission = evaluator.evaluateConnectionRequest(
+            isSetupComplete = true,
+            localDisplayName = "Balaji",
+            isBluetoothEnabled = true,
+            hasNotificationPermission = false,
+            senderCandidates = listOf(rotatedMac),
+            blockedPeerIds = emptySet(),
+            blockedByPeerIds = emptySet(),
+            mutedPeerIds = emptySet(),
+            isAppInForeground = false,
+            nowMs = 1_000L
+        )
+        assertFalse(noPermission.shouldNotify)
+        assertEquals(NotificationDecisionReason.PERMISSION_MISSING, noPermission.reason)
+
+        val blocked = evaluator.evaluateConnectionRequest(
+            isSetupComplete = true,
+            localDisplayName = "Balaji",
+            isBluetoothEnabled = true,
+            hasNotificationPermission = true,
+            senderCandidates = listOf(rotatedMac),
+            blockedPeerIds = setOf(devId),
+            blockedByPeerIds = emptySet(),
+            mutedPeerIds = emptySet(),
+            isAppInForeground = false,
+            nowMs = 1_000L
+        )
+        assertFalse(blocked.shouldNotify)
+        assertEquals(NotificationDecisionReason.PEER_BLOCKED, blocked.reason)
+
+        val muted = evaluator.evaluateConnectionRequest(
+            isSetupComplete = true,
+            localDisplayName = "Balaji",
+            isBluetoothEnabled = true,
+            hasNotificationPermission = true,
+            senderCandidates = listOf(rotatedMac),
+            blockedPeerIds = emptySet(),
+            blockedByPeerIds = emptySet(),
+            mutedPeerIds = setOf(devId),
+            isAppInForeground = false,
+            nowMs = 1_000L
+        )
+        assertFalse(muted.shouldNotify)
+        assertEquals(NotificationDecisionReason.PEER_MUTED, muted.reason)
+
+        // Non-blocked, non-muted, permission granted, backgrounded -> notify once and dedupe across rotated MAC
+        val allowed = evaluator.evaluateConnectionRequest(
+            isSetupComplete = true,
+            localDisplayName = "Balaji",
+            isBluetoothEnabled = true,
+            hasNotificationPermission = true,
+            senderCandidates = listOf(rotatedMac),
+            blockedPeerIds = emptySet(),
+            blockedByPeerIds = emptySet(),
+            mutedPeerIds = emptySet(),
+            isAppInForeground = false,
+            nowMs = 1_000L
+        )
+        assertTrue(allowed.shouldNotify)
+
+        val rotatedBurst = evaluator.evaluateConnectionRequest(
+            isSetupComplete = true,
+            localDisplayName = "Balaji",
+            isBluetoothEnabled = true,
+            hasNotificationPermission = true,
+            senderCandidates = listOf(devId),
+            blockedPeerIds = emptySet(),
+            blockedByPeerIds = emptySet(),
+            mutedPeerIds = emptySet(),
+            isAppInForeground = false,
+            nowMs = 4_000L
+        )
+        assertFalse(rotatedBurst.shouldNotify)
+        assertEquals(NotificationDecisionReason.DUPLICATE_REQUEST_BURST, rotatedBurst.reason)
+    }
+
+    @Test
+    fun incomingMessage_suppressedInActiveChatAcrossDiscoveryKeyRotatedMacAndOnlineAlias() {
+        val devId = "dev_active_suppress_11"
+        val discoveryKey = com.intj.layover.ble.LayoverBlePayloadEncoder.getInstanceIdHex(devId)
+        val rotatedMac = "AA:CC:EE:11:22:11"
+        val onlineAlias = "peer_online_998877665544"
+
+        // Even before PeerAliasRegistry links devId <-> discoveryKey, expandIdentifiers resolves the derived 8-hex key
+        val viaDiscoveryKey = evaluator.evaluateIncomingMessage(
+            isSetupComplete = true,
+            localDisplayName = "Balaji",
+            isBluetoothEnabled = true,
+            hasNotificationPermission = true,
+            senderCandidates = listOf(discoveryKey),
+            messageId = "msg_active_key_1",
+            peerStatus = ConnectionStatus.ACCEPTED,
+            acceptedPeerIds = setOf(devId),
+            blockedPeerIds = emptySet(),
+            blockedByPeerIds = emptySet(),
+            mutedPeerIds = emptySet(),
+            isAppInForeground = true,
+            activeChatPeerId = devId
+        )
+        assertFalse(viaDiscoveryKey.shouldNotify)
+        assertEquals(NotificationDecisionReason.ACTIVE_CHAT_FOREGROUND, viaDiscoveryKey.reason)
+
+        // Via extra online-key aliases when MAC rotated
+        val viaOnlineAlias = evaluator.evaluateIncomingMessage(
+            isSetupComplete = true,
+            localDisplayName = "Balaji",
+            isBluetoothEnabled = true,
+            hasNotificationPermission = true,
+            senderCandidates = listOf(rotatedMac, onlineAlias),
+            messageId = "msg_active_online_2",
+            peerStatus = ConnectionStatus.ACCEPTED,
+            acceptedPeerIds = setOf(devId),
+            blockedPeerIds = emptySet(),
+            blockedByPeerIds = emptySet(),
+            mutedPeerIds = emptySet(),
+            isAppInForeground = true,
+            activeChatPeerId = devId,
+            activeChatExtraAliases = listOf(onlineAlias)
+        )
+        assertFalse(viaOnlineAlias.shouldNotify)
+        assertEquals(NotificationDecisionReason.ACTIVE_CHAT_FOREGROUND, viaOnlineAlias.reason)
+
+        // When backgrounded, the same message MUST notify
+        val whenBackgrounded = evaluator.evaluateIncomingMessage(
+            isSetupComplete = true,
+            localDisplayName = "Balaji",
+            isBluetoothEnabled = true,
+            hasNotificationPermission = true,
+            senderCandidates = listOf(rotatedMac, onlineAlias),
+            messageId = "msg_bg_notify_3",
+            peerStatus = ConnectionStatus.ACCEPTED,
+            acceptedPeerIds = setOf(devId, onlineAlias),
+            blockedPeerIds = emptySet(),
+            blockedByPeerIds = emptySet(),
+            mutedPeerIds = emptySet(),
+            isAppInForeground = false,
+            activeChatPeerId = devId,
+            activeChatExtraAliases = listOf(onlineAlias)
+        )
+        assertTrue(whenBackgrounded.shouldNotify)
+        assertEquals(NotificationDecisionReason.ALLOW, whenBackgrounded.reason)
+    }
 }

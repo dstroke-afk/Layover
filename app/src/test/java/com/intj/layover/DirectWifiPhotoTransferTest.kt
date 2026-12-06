@@ -8,6 +8,7 @@ import com.intj.layover.model.PhotoTransferState
 import com.intj.layover.p2p.WireFrame
 import com.intj.layover.p2p.WireFrameCodec
 import com.intj.layover.wifi.DirectPhotoSocketServer
+import com.intj.layover.wifi.DirectWifiTransferRolePolicy
 import com.intj.layover.wifi.EncryptedPhotoStreamProtocol
 import com.intj.layover.wifi.PeerDpCacheStore
 import com.intj.layover.wifi.PhotoDownloadQueueStateMachine
@@ -15,6 +16,8 @@ import com.intj.layover.wifi.PhotoPreviewGenerator
 import com.intj.layover.wifi.PhotoSizeValidationResult
 import com.intj.layover.wifi.PhotoSizeValidator
 import com.intj.layover.wifi.PhotoTransferConfig
+import com.intj.layover.wifi.ReverseWifiClientPushDecision
+import com.intj.layover.wifi.SenderHotspotStartFailureAction
 import com.intj.layover.wifi.WifiPhotoTransferManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -802,5 +805,76 @@ class DirectWifiPhotoTransferTest {
         assertEquals(PhotoTransferState.FAILED, statusEvents.last().first)
         assertEquals("Send failed", statusEvents.last().second)
         assertEquals("Photo not delivered — tap photo to retry", errors.last())
+    }
+
+    @Test
+    fun passiveDpSender_neverSendsWifiApFallbackOrInitiatesWifiNetworkSpecifierClientConnection() {
+        val dpTransferId = "dp_a1b2c3d4e5_998877"
+        val chatPhotoTransferId = "ph_9876543210"
+
+        // 1. Passive DP sender failing to start LocalOnlyHotspot (e.g., NEARBY_WIFI_DEVICES missing
+        //    or hotspot busy) must FAIL CLEANLY without sending WIFI_AP_FALLBACK.
+        assertEquals(
+            SenderHotspotStartFailureAction.FAIL_CLEANLY_WITHOUT_FALLBACK,
+            DirectWifiTransferRolePolicy.resolveSenderHotspotStartFailureAction(dpTransferId)
+        )
+        assertEquals(
+            SenderHotspotStartFailureAction.FAIL_CLEANLY_WITHOUT_FALLBACK,
+            DirectWifiTransferRolePolicy.resolveSenderHotspotStartFailureAction("DP_UPPER_123456")
+        )
+
+        // 2. Passive DP sender must NEVER accept a reverse WIFI_AP_READY(isReceiverFallbackHost=true)
+        //    asking it to connect via WifiNetworkSpecifier (which would show an unsolicited popup).
+        assertEquals(
+            ReverseWifiClientPushDecision.REJECT_PASSIVE_DP_NO_POPUP,
+            DirectWifiTransferRolePolicy.resolveReverseWifiClientPushDecision(dpTransferId)
+        )
+        assertFalse(DirectWifiTransferRolePolicy.allowReceiverRoleInversionFallback(dpTransferId))
+
+        // 3. Regular interactive chat photo transfers retain 1-on-1 role-inversion fallback.
+        assertEquals(
+            SenderHotspotStartFailureAction.SEND_WIFI_AP_FALLBACK,
+            DirectWifiTransferRolePolicy.resolveSenderHotspotStartFailureAction(chatPhotoTransferId)
+        )
+        assertEquals(
+            ReverseWifiClientPushDecision.ALLOW_CLIENT_PUSH,
+            DirectWifiTransferRolePolicy.resolveReverseWifiClientPushDecision(chatPhotoTransferId)
+        )
+        assertTrue(DirectWifiTransferRolePolicy.allowReceiverRoleInversionFallback(chatPhotoTransferId))
+
+        // 4. Receiver state machine must NEVER start Receiver-as-AP fallback host for dp_* transfers
+        //    even if allowRoleInversionFallback=true is passed (e.g., on timeout or legacy WIFI_AP_FALLBACK);
+        //    instead it fails cleanly and immediately promotes the next queued chat photo.
+        val sm = PhotoDownloadQueueStateMachine()
+        sm.registerAvailable(dpTransferId, "dev_dp_owner")
+        sm.registerAvailable(chatPhotoTransferId, "dev_dp_owner")
+
+        assertTrue(sm.requestDownload(dpTransferId) is PhotoDownloadQueueStateMachine.DownloadRequestOutcome.StartNow)
+        assertTrue(sm.requestDownload(chatPhotoTransferId) is PhotoDownloadQueueStateMachine.DownloadRequestOutcome.Queued)
+
+        val dpFailureOutcome = sm.handleSenderApFailureOrTimeout(
+            transferId = dpTransferId,
+            allowRoleInversionFallback = true,
+            reason = "Sender hotspot unavailable"
+        )
+        assertTrue(
+            "Passive DP transfer must fail cleanly instead of triggering StartReceiverFallbackHost",
+            dpFailureOutcome is PhotoDownloadQueueStateMachine.SenderApFailureOutcome.Failed
+        )
+        val dpFailed = dpFailureOutcome as PhotoDownloadQueueStateMachine.SenderApFailureOutcome.Failed
+        assertEquals(PhotoTransferState.FAILED, sm.getSnapshot(dpTransferId)?.state)
+        assertEquals(chatPhotoTransferId, dpFailed.nextDownload?.transferId)
+        assertEquals(chatPhotoTransferId, sm.activeTransferId())
+
+        // Regular chat photo still allows 1-on-1 role-inversion fallback
+        val chatFallbackOutcome = sm.handleSenderApFailureOrTimeout(
+            transferId = chatPhotoTransferId,
+            allowRoleInversionFallback = true,
+            reason = "Sender hotspot unavailable"
+        )
+        assertTrue(
+            "Interactive chat photo should still support 1-on-1 Receiver-as-AP fallback",
+            chatFallbackOutcome is PhotoDownloadQueueStateMachine.SenderApFailureOutcome.StartReceiverFallbackHost
+        )
     }
 }

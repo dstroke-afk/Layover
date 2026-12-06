@@ -359,8 +359,127 @@ class GattSessionManager(
         }
 
         /**
+         * Identifies stale subscribed GATT Server client addresses that are no longer reported as
+         * connected by the Bluetooth stack, while honoring a brief recent-inbound grace window so
+         * transient Android `getConnectedDevices(GATT_SERVER)` lag never drops an actively writing peer.
+         */
+        fun identifyStaleSubscribedAddresses(
+            subscribedAddresses: List<String>,
+            liveConnectedAddresses: Set<String>,
+            lastServerInboundMac: String?,
+            lastServerInboundMs: Long,
+            nowMs: Long,
+            recentInboundGraceMs: Long = 5_000L
+        ): Set<String> {
+            if (subscribedAddresses.isEmpty()) return emptySet()
+            val normalizedLive = liveConnectedAddresses
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            val inboundAgeMs = if (lastServerInboundMs > 0L && nowMs >= lastServerInboundMs) {
+                nowMs - lastServerInboundMs
+            } else {
+                Long.MAX_VALUE
+            }
+            val stale = LinkedHashSet<String>()
+            for (raw in subscribedAddresses) {
+                val addr = raw.trim()
+                if (addr.isEmpty()) continue
+                val addrLower = addr.lowercase()
+                val matchesRecentInbound = lastServerInboundMac?.equals(addr, ignoreCase = true) == true
+                val isLive = if (normalizedLive.isNotEmpty()) {
+                    addrLower in normalizedLive || (matchesRecentInbound && inboundAgeMs < 2_000L)
+                } else {
+                    matchesRecentInbound && inboundAgeMs < recentInboundGraceMs
+                }
+                if (!isLive) {
+                    stale.add(addr)
+                }
+            }
+            return stale
+        }
+
+        /**
+         * Evaluates whether a live, outbound-ready GATT channel exists specifically for one of
+         * [candidateAliasesOrMacs]:
+         * - Ready outbound GATT Client (`CLIENT_WRITE`) whose remote MAC matches an alias, OR
+         * - Live subscribed GATT Server client (`SERVER_NOTIFY`, verified against
+         *   [liveServerConnectedAddresses] when [hasAuthoritativeServerConnectedList] is true)
+         *   whose MAC matches an alias.
+         */
+        fun hasLiveRouteForPeer(
+            snapshot: GattReadinessSnapshot,
+            activeClientMac: String?,
+            subscribedServerAddresses: List<String>,
+            candidateAliasesOrMacs: Set<String>,
+            liveServerConnectedAddresses: Set<String> = emptySet(),
+            hasAuthoritativeServerConnectedList: Boolean = false,
+            lastServerInboundMac: String? = null,
+            lastServerInboundMs: Long = 0L,
+            nowMs: Long = 0L
+        ): Boolean {
+            if (!canFlushOutboundQueue(snapshot)) return false
+            val normalizedTargets = candidateAliasesOrMacs
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+
+            if (isClientReadyForOutbound(snapshot)) {
+                val clientMac = activeClientMac?.trim()?.lowercase()
+                if (normalizedTargets.isEmpty() || (clientMac != null && clientMac in normalizedTargets)) {
+                    return true
+                }
+            }
+
+            if (isServerReadyForOutbound(snapshot)) {
+                val stale = if (hasAuthoritativeServerConnectedList) {
+                    identifyStaleSubscribedAddresses(
+                        subscribedAddresses = subscribedServerAddresses,
+                        liveConnectedAddresses = liveServerConnectedAddresses,
+                        lastServerInboundMac = lastServerInboundMac,
+                        lastServerInboundMs = lastServerInboundMs,
+                        nowMs = nowMs
+                    ).map { it.lowercase() }.toSet()
+                } else {
+                    emptySet()
+                }
+                val liveSubscribed = subscribedServerAddresses
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotEmpty() && it !in stale }
+                if (normalizedTargets.isEmpty()) {
+                    return liveSubscribed.isNotEmpty()
+                }
+                if (liveSubscribed.any { it in normalizedTargets }) {
+                    return true
+                }
+            }
+
+            return false
+        }
+
+        /**
+         * Selects the outbound [GattRoutePreference] for a `CHAT_ENCRYPTED` delivery attempt:
+         * - Attempt 1: Prefers ATT-acknowledged `CLIENT_WRITE` when a live peer route exists (still
+         *   falling back seamlessly to `SERVER_NOTIFY` when server-only); uses `BOTH_IF_AVAILABLE`
+         *   if no live session explicitly matches the peer's known aliases/MACs yet.
+         * - Attempt 2: Uses `PREFER_CLIENT` when a ready `CLIENT_WRITE` route is now available,
+         *   otherwise `BOTH_IF_AVAILABLE` to reach all live subscribed clients.
+         * - Attempt 3+: Uses `BOTH_IF_AVAILABLE` to maximize delivery across every live route.
+         */
+        fun selectChatRoutePreference(
+            attempt: Int,
+            hasReadyClientRoute: Boolean,
+            readyForPeer: Boolean
+        ): GattRoutePreference = when {
+            attempt <= 1 -> if (readyForPeer) GattRoutePreference.PREFER_CLIENT else GattRoutePreference.BOTH_IF_AVAILABLE
+            attempt == 2 -> if (hasReadyClientRoute) GattRoutePreference.PREFER_CLIENT else GattRoutePreference.BOTH_IF_AVAILABLE
+            else -> GattRoutePreference.BOTH_IF_AVAILABLE
+        }
+
+        /**
          * Enqueues an outbound frame while deduplicating stale queued KEY_EXCHANGE, connection
-         * control frames, PROFILE_SYNC, and retried per-transfer photo frames:
+         * control frames, PROFILE_SYNC, retried per-transfer photo frames, and retried per-message
+         * `CHAT_ENCRYPTED` frames:
          * - Latest KEY_EXCHANGE is prioritized at the very front.
          * - CONNECTION_REQUEST / CONNECTION_ACCEPT / CONNECTION_DECLINE are placed immediately
          *   after any leading KEY_EXCHANGE and ALWAYS ahead of large multi-chunk PROFILE_SYNC
@@ -388,11 +507,11 @@ class GattSessionManager(
             } else if (frameType == "PHOTO_DOWNLOAD_REQUEST") {
                 queue.removeIf { it == frame }
                 queue.addLast(frame)
-            } else if (frameType == "PHOTO_PREVIEW" || frameType == "WIFI_AP_READY") {
+            } else if (frameType == "PHOTO_PREVIEW" || frameType == "WIFI_AP_READY" || frameType == "CHAT_ENCRYPTED") {
                 val parts = frame.split("|", limit = 3)
                 if (parts.size >= 2 && parts[1].isNotBlank()) {
-                    val transferPrefix = "${parts[0]}|${parts[1]}|"
-                    queue.removeIf { it.startsWith(transferPrefix) }
+                    val itemPrefix = "${parts[0]}|${parts[1]}|"
+                    queue.removeIf { it.startsWith(itemPrefix) }
                 }
                 queue.addLast(frame)
             } else {
@@ -418,6 +537,7 @@ class GattSessionManager(
 
     var onGattReady: (() -> Unit)? = null
     var onReconnectRequested: ((failedMac: String?, reason: String) -> Boolean)? = null
+    var onClientLinkClosed: ((closedMac: String?, status: Int) -> Unit)? = null
     var onOutboundFrameTransmitted: ((rawFrame: String) -> Unit)? = null
     var compactAvatarBytesProvider: (() -> ByteArray?)? = null
 
@@ -454,6 +574,9 @@ class GattSessionManager(
 
     @Volatile
     private var clientConnectStartedMs: Long = 0L
+
+    @Volatile
+    private var lastClientReadyMs: Long = 0L
 
     @Volatile
     private var lastServerInboundMs: Long = 0L
@@ -534,6 +657,102 @@ class GattSessionManager(
 
     fun hasReadyChannel(): Boolean = canFlushOutboundQueue(currentReadinessSnapshot())
 
+    fun lastClientReadyTimestampMs(): Long = lastClientReadyMs
+
+    fun activeClientMacAddress(): String? = activeGattClient?.device?.address
+
+    @SuppressLint("MissingPermission")
+    private fun queryLiveServerConnectedAddresses(): Pair<Set<String>, Boolean> {
+        if (!BlePermissionHelper.hasAllRequiredPermissions(context)) return emptySet<String>() to false
+        val bm = bluetoothManager ?: return emptySet<String>() to false
+        if (bluetoothAdapter?.isEnabled != true) return emptySet<String>() to false
+        return runCatching {
+            val connected = bm.getConnectedDevices(BluetoothProfile.GATT_SERVER)
+                ?.mapNotNull { it.address?.trim()?.takeIf { addr -> addr.isNotEmpty() } }
+                ?.toSet()
+                .orEmpty()
+            connected to true
+        }.getOrDefault(emptySet<String>() to false)
+    }
+
+    /**
+     * Removes stale GATT Server subscribers that are no longer reported connected by Android's
+     * Bluetooth stack (for example after `LocalOnlyHotspot` Wi-Fi/BLE coexistence or RPA MAC
+     * rotation where `onConnectionStateChange(STATE_DISCONNECTED)` was delayed or dropped).
+     */
+    fun pruneStaleServerSubscribers(reason: String = "manual"): Int {
+        val currentSubscribed = synchronized(subscribedClients) { subscribedClients.map { it.address } }
+        if (currentSubscribed.isEmpty()) {
+            serverHasSubscribedClient = false
+            return 0
+        }
+        val (liveConnected, authoritative) = queryLiveServerConnectedAddresses()
+        if (!authoritative) return 0
+
+        val nowMs = System.currentTimeMillis()
+        val staleAddresses = identifyStaleSubscribedAddresses(
+            subscribedAddresses = currentSubscribed,
+            liveConnectedAddresses = liveConnected,
+            lastServerInboundMac = lastServerInboundMac,
+            lastServerInboundMs = lastServerInboundMs,
+            nowMs = nowMs
+        )
+        if (staleAddresses.isEmpty()) return 0
+
+        val staleLower = staleAddresses.map { it.lowercase() }.toSet()
+        val remaining = synchronized(subscribedClients) {
+            subscribedClients.removeAll { it.address.lowercase() in staleLower }
+            subscribedClients.toList()
+        }
+        staleAddresses.forEach { addr ->
+            serverClientMtuByAddress.remove(addr.uppercase())
+            avatarReadOffsets.remove(addr)
+        }
+        serverHasSubscribedClient = remaining.isNotEmpty()
+        if (connectedDevice?.address?.lowercase() in staleLower) {
+            connectedDevice = remaining.lastOrNull() ?: activeGattClient?.device
+        }
+        LayoverFileLogger.log(
+            "Pruned ${staleAddresses.size} stale GATT Server subscriber(s) (reason=$reason): " +
+                "removed=$staleAddresses, liveConnected=$liveConnected, remainingSubscribed=${remaining.size}"
+        )
+        if (!serverHasSubscribedClient && !isClientReadyForOutbound(currentReadinessSnapshot()) && activeGattClient == null) {
+            _isGattReady.value = false
+            setConnectionState(RfcommConnectionState.DISCONNECTED, "Pruned stale GATT server subscribers ($reason)")
+        }
+        return staleAddresses.size
+    }
+
+    fun hasReadyClientForPeer(candidateAliasesOrMacs: Set<String> = emptySet()): Boolean {
+        if (!isClientReadyForOutbound(currentReadinessSnapshot())) return false
+        if (candidateAliasesOrMacs.isEmpty()) return true
+        val clientMac = activeGattClient?.device?.address ?: return false
+        return candidateAliasesOrMacs.any { cand -> clientMac.equals(cand.trim(), ignoreCase = true) }
+    }
+
+    fun hasLiveServerSubscriberForPeer(candidateAliasesOrMacs: Set<String> = emptySet()): Boolean {
+        val snapshot = currentReadinessSnapshot()
+        if (!isServerReadyForOutbound(snapshot)) return false
+        val subscribedAddresses = synchronized(subscribedClients) { subscribedClients.map { it.address } }
+        val (liveConnected, authoritative) = queryLiveServerConnectedAddresses()
+        val stale = if (authoritative) {
+            identifyStaleSubscribedAddresses(
+                subscribedAddresses = subscribedAddresses,
+                liveConnectedAddresses = liveConnected,
+                lastServerInboundMac = lastServerInboundMac,
+                lastServerInboundMs = lastServerInboundMs,
+                nowMs = System.currentTimeMillis()
+            ).map { it.lowercase() }.toSet()
+        } else {
+            emptySet()
+        }
+        val liveSubscribed = subscribedAddresses.filter { it.lowercase() !in stale }
+        if (candidateAliasesOrMacs.isEmpty()) return liveSubscribed.isNotEmpty()
+        return liveSubscribed.any { addr ->
+            candidateAliasesOrMacs.any { cand -> addr.equals(cand.trim(), ignoreCase = true) }
+        }
+    }
+
     fun isClientConnecting(): Boolean {
         val client = activeGattClient ?: return false
         if (isClientNotificationsReady && isClientRxAvailable) return false
@@ -562,18 +781,20 @@ class GattSessionManager(
     }
 
     fun isReadyForPeer(candidateAliasesOrMacs: Set<String> = emptySet()): Boolean {
-        if (!hasReadyChannel()) return false
-        if (candidateAliasesOrMacs.isEmpty()) return true
-        val activeMacs = buildSet {
-            activeGattClient?.device?.address?.let { add(it) }
-            connectedDevice?.address?.let { add(it) }
-            synchronized(subscribedClients) {
-                subscribedClients.forEach { add(it.address) }
-            }
-        }
-        return activeMacs.any { active ->
-            candidateAliasesOrMacs.any { cand -> active.equals(cand, ignoreCase = true) }
-        }
+        val snapshot = currentReadinessSnapshot()
+        val subscribedAddresses = synchronized(subscribedClients) { subscribedClients.map { it.address } }
+        val (liveConnected, authoritative) = queryLiveServerConnectedAddresses()
+        return hasLiveRouteForPeer(
+            snapshot = snapshot,
+            activeClientMac = activeGattClient?.device?.address,
+            subscribedServerAddresses = subscribedAddresses,
+            candidateAliasesOrMacs = candidateAliasesOrMacs,
+            liveServerConnectedAddresses = liveConnected,
+            hasAuthoritativeServerConnectedList = authoritative,
+            lastServerInboundMac = lastServerInboundMac,
+            lastServerInboundMs = lastServerInboundMs,
+            nowMs = System.currentTimeMillis()
+        )
     }
 
     private fun resetClientReadinessFlags() {
@@ -1151,6 +1372,7 @@ class GattSessionManager(
                         gatt.close()
                     } catch (_: Exception) {
                     }
+                    onClientLinkClosed?.invoke(device.address, status)
                     if (serverHasSubscribedClient && gattServer != null) {
                         LayoverFileLogger.log("GATT Client disconnected; falling back to active GATT Server with subscribed client(s).")
                         connectedDevice = synchronized(subscribedClients) { subscribedClients.lastOrNull() }
@@ -1172,6 +1394,7 @@ class GattSessionManager(
                         gatt.close()
                     } catch (_: Exception) {
                     }
+                    onClientLinkClosed?.invoke(device.address, status)
                     if (serverHasSubscribedClient && gattServer != null) {
                         LayoverFileLogger.log("GATT Client failed (status=$status); falling back to active GATT Server with subscribed client(s).")
                         connectedDevice = synchronized(subscribedClients) { subscribedClients.lastOrNull() }
@@ -1225,6 +1448,7 @@ class GattSessionManager(
                                 gatt.close()
                             } catch (_: Exception) {
                             }
+                            onClientLinkClosed?.invoke(device.address, BluetoothGatt.GATT_FAILURE)
                             if (serverHasSubscribedClient && gattServer != null) {
                                 LayoverFileLogger.log("GATT Client service discovery missing; falling back to active GATT Server with subscribed client(s).")
                                 connectedDevice = synchronized(subscribedClients) { subscribedClients.lastOrNull() }
@@ -1265,6 +1489,7 @@ class GattSessionManager(
                         gatt.close()
                     } catch (_: Exception) {
                     }
+                    onClientLinkClosed?.invoke(device.address, status)
                     if (serverHasSubscribedClient && gattServer != null) {
                         LayoverFileLogger.log("GATT Client service discovery status=$status; falling back to active GATT Server with subscribed client(s).")
                         connectedDevice = synchronized(subscribedClients) { subscribedClients.lastOrNull() }
@@ -1402,6 +1627,7 @@ class GattSessionManager(
     private fun markClientReadyAndFlush(gatt: BluetoothGatt) {
         if (activeGattClient !== gatt) return
         if (!isClientConnected || !isClientServicesDiscovered || !isClientRxAvailable) return
+        lastClientReadyMs = System.currentTimeMillis()
         setConnectionState(RfcommConnectionState.CONNECTED)
         _isGattReady.value = true
         val shouldTriggerReady = !hasTriggeredClientGattReady
@@ -1803,22 +2029,18 @@ class GattSessionManager(
         notifyAllSubscribed: Boolean = false
     ): Boolean {
         val server = gattServer ?: return false.also { LayoverFileLogger.logError("GATT Server is null when sending frame.") }
+        pruneStaleServerSubscribers("sendViaGattServer_$frameType")
         val subscribedSnapshot = synchronized(subscribedClients) { subscribedClients.toList() }
         if (subscribedSnapshot.isEmpty()) {
             serverHasSubscribedClient = false
-            LayoverFileLogger.logError("GATT Server has no subscribed client when sending frame; keeping frame queued.")
+            LayoverFileLogger.logError("GATT Server has no live subscribed client when sending frame; keeping frame queued.")
             return false
         }
         val service = server.getService(LAYOVER_GATT_SERVICE_UUID) ?: server.services?.find { it.uuid.equals(LAYOVER_GATT_SERVICE_UUID) }
         val rxChar = service?.getCharacteristic(LAYOVER_RX_CHAR_UUID) ?: service?.characteristics?.find { it.uuid.equals(LAYOVER_RX_CHAR_UUID) }
             ?: return false.also { LayoverFileLogger.logError("GATT RX characteristic null on server.") }
 
-        val liveConnectedAddresses = runCatching {
-            bluetoothManager?.getConnectedDevices(BluetoothProfile.GATT_SERVER)
-                ?.mapNotNull { it.address }
-                ?.toSet()
-                .orEmpty()
-        }.getOrDefault(emptySet())
+        val (liveConnectedAddresses, _) = queryLiveServerConnectedAddresses()
 
         val prioritizedAddresses = selectServerNotificationTargets(
             subscribedAddresses = subscribedSnapshot.map { it.address },
@@ -1957,12 +2179,12 @@ class GattSessionManager(
             val prefix = "$frameType|"
             frameTargetAliases.keys.removeIf { it.startsWith(prefix) }
             frameRoutePreferences.keys.removeIf { it.startsWith(prefix) }
-        } else if (frameType == "PHOTO_PREVIEW" || frameType == "WIFI_AP_READY") {
+        } else if (frameType == "PHOTO_PREVIEW" || frameType == "WIFI_AP_READY" || frameType == "CHAT_ENCRYPTED") {
             val parts = text.split("|", limit = 3)
             if (parts.size >= 2 && parts[1].isNotBlank()) {
-                val transferPrefix = "${parts[0]}|${parts[1]}|"
-                frameTargetAliases.keys.removeIf { it.startsWith(transferPrefix) }
-                frameRoutePreferences.keys.removeIf { it.startsWith(transferPrefix) }
+                val itemPrefix = "${parts[0]}|${parts[1]}|"
+                frameTargetAliases.keys.removeIf { it.startsWith(itemPrefix) }
+                frameRoutePreferences.keys.removeIf { it.startsWith(itemPrefix) }
             }
         }
         if (targetAliases.isNotEmpty()) {

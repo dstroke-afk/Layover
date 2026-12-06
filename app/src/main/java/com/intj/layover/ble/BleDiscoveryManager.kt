@@ -122,7 +122,7 @@ class BleDiscoveryManager(
         }
     }
 
-    fun getDiscoveredDevice(peerId: String): BluetoothDevice? {
+    fun getDiscoveredDeviceRecord(peerId: String): DiscoveredPeerRecord? {
         val aliases = PeerAliasRegistry.resolveAliases(peerId) + peerId
         val matchingRecords = peerMap.entries.filter { (mapKey, record) ->
             aliases.any { key ->
@@ -135,7 +135,11 @@ class BleDiscoveryManager(
                         record.peer.displayName.equals(key, ignoreCase = true))
             }
         }.map { it.value }
-        return matchingRecords.maxByOrNull { it.lastSeenTimestamp }?.device
+        return matchingRecords.maxByOrNull { it.lastSeenTimestamp }
+    }
+
+    fun getDiscoveredDevice(peerId: String): BluetoothDevice? {
+        return getDiscoveredDeviceRecord(peerId)?.device
     }
 
     fun findDiscoveredPeer(peerId: String): NearbyPeer? {

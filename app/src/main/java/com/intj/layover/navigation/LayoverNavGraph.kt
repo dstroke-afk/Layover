@@ -165,7 +165,17 @@ fun LayoverNavGraph(
     onConnectPeerRequest: ((String) -> Unit)? = null,
     onReconnectByOnlineId: (String) -> String? = { null },
     peerOnlineKeyResolver: (Collection<String>) -> String? = { null },
-    onOpenChatPeer: (String) -> Unit = {}
+    onOpenChatPeer: (String) -> Unit = {},
+    onPlayOutgoingChatChime: (String) -> Unit = {},
+    hasBlePermissionsState: Boolean? = null,
+    hasNotificationsEnabledState: Boolean? = null,
+    isBlePermissionPromptOpen: Boolean = false,
+    isNotificationPermissionPromptOpen: Boolean = false,
+    initialBleFlowDone: Boolean? = null,
+    initialNotificationFlowDone: Boolean? = null,
+    hasSetUsername: Boolean? = null,
+    onRequestBlePermissions: (() -> Unit)? = null,
+    onRequestNotificationsPermission: (() -> Unit)? = null
 ) {
     val toggleBlockPeer = { rawPeerId: String ->
         val queryAliases = PeerAliasRegistry.resolveStableIdentifiers(rawPeerId).ifEmpty { setOf(rawPeerId.trim()) }
@@ -315,6 +325,15 @@ fun LayoverNavGraph(
             PeopleAroundScreen(
                 uiState = uiState,
                 initialSearchActive = uiState.isSearchActive,
+                hasBlePermissionsState = hasBlePermissionsState,
+                hasNotificationsEnabledState = hasNotificationsEnabledState,
+                isBlePermissionPromptOpen = isBlePermissionPromptOpen,
+                isNotificationPermissionPromptOpen = isNotificationPermissionPromptOpen,
+                initialBleFlowDone = initialBleFlowDone,
+                initialNotificationFlowDone = initialNotificationFlowDone,
+                hasSetUsername = hasSetUsername,
+                onRequestBlePermissions = onRequestBlePermissions,
+                onRequestNotificationsPermission = onRequestNotificationsPermission,
                 onConnectPeer = { peerId ->
                     if (onConnectPeerRequest != null) {
                         onConnectPeerRequest(peerId)
@@ -469,7 +488,6 @@ fun LayoverNavGraph(
                     if (isBlocked || isBlockedByPeer) return@ChatScreen
                     val sentAtMillis = System.currentTimeMillis()
                     val msgId = "msg_$sentAtMillis"
-                    uiState.transport.sendMessage(peerId, text, msgId)
                     val newMsg = ChatMessage(
                         id = msgId,
                         senderId = "user",
@@ -500,6 +518,8 @@ fun LayoverNavGraph(
                         }
                     }
                     onUpdateUiState(uiState.copy(chatMessages = updatedMap))
+                    uiState.transport.sendMessage(peerId, text, msgId)
+                    onPlayOutgoingChatChime(peerId)
                 },
                 fallbackAvatarBytes = resolvedAvatarBytes,
                 onToggleBlockPeer = toggleBlockPeer,

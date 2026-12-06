@@ -131,6 +131,9 @@ class BleProximityService : Service() {
         if (!runtime.isAppInForeground.value || !runtime.isBluetoothEnabled()) {
             runtime.bleTransport.stopDiscovery()
         }
+        if (!runtime.isAppInForeground.value) {
+            runtime.releaseChatSoundPlayer()
+        }
         if (runtime.onlineVoiceCallController.uiState.value.callPhase == com.intj.layover.calling.VoiceCallPhase.IDLE) {
             runtime.onlineVoiceCallController.stopAllCallTones()
         }

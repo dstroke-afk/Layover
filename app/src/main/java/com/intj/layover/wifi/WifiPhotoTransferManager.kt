@@ -3,6 +3,7 @@ package com.intj.layover.wifi
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
+import com.intj.layover.ble.BlePermissionHelper
 import com.intj.layover.ble.GattRoutePreference
 import com.intj.layover.ble.PeerAliasRegistry
 import com.intj.layover.crypto.EncryptedPayload
@@ -87,7 +88,8 @@ class WifiPhotoTransferManager(
     private val maxDownloadRequestAttempts: Int = PhotoTransferConfig.MAX_DOWNLOAD_REQUEST_ATTEMPTS,
     private val previewAckRetryIntervalMs: Long = PhotoTransferConfig.PHOTO_PREVIEW_ACK_RETRY_INTERVAL_MS,
     private val previewFinalAckWaitMs: Long = PhotoTransferConfig.PHOTO_PREVIEW_FINAL_ACK_WAIT_MS,
-    private val maxPreviewSendAttempts: Int = PhotoTransferConfig.MAX_PHOTO_PREVIEW_SEND_ATTEMPTS
+    private val maxPreviewSendAttempts: Int = PhotoTransferConfig.MAX_PHOTO_PREVIEW_SEND_ATTEMPTS,
+    private val onHotspotTransferEnded: (peerId: String?) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val hotspotController = LocalOnlyHotspotController(context)
@@ -132,7 +134,8 @@ class WifiPhotoTransferManager(
     private val senderRespondedTransfers = ConcurrentHashMap.newKeySet<String>()
     private val acknowledgedOutgoingPreviews = ConcurrentHashMap.newKeySet<String>()
 
-    private fun isDpTransferId(transferId: String): Boolean = transferId.startsWith("dp_")
+    private fun isDpTransferId(transferId: String): Boolean =
+        DirectWifiTransferRolePolicy.isDpTransferId(transferId)
 
     private fun extractDigestFromDpTransferId(transferId: String): String? {
         if (!isDpTransferId(transferId)) return null
@@ -855,6 +858,15 @@ class WifiPhotoTransferManager(
         val job = scope.launch {
             val thisJob = coroutineContext[Job]
             try {
+                if (!BlePermissionHelper.hasWifiHotspotPermissions(context)) {
+                    LayoverFileLogger.log(
+                        "Cannot serve full-res DP for $transferId to $requesterPeerId: " +
+                            "Wi-Fi hotspot permission missing; failing cleanly without WIFI_AP_FALLBACK or sender Wi-Fi popup."
+                    )
+                    notifyPeerFailureOnce(transferId, requesterPeerId)
+                    return@launch
+                }
+
                 val ownDp = ownFullResAvatarProvider()
                 if (ownDp == null || ownDp.bytes.isEmpty() ||
                     PhotoSizeValidator.validateSize(ownDp.bytes.size.toLong()) !is PhotoSizeValidationResult.Valid
@@ -1013,19 +1025,30 @@ class WifiPhotoTransferManager(
             if (cancelledByTeardown) {
                 LayoverFileLogger.log("Sender-as-AP stopped cleanly after transfer teardown for $transferId.")
             } else if (hotspotSession == null) {
-                LayoverFileLogger.log(
-                    "Sender-as-AP failed before hotspot started for $transferId (${e.message}); notifying receiver for 1-on-1 fallback."
-                )
-                val localId = localPeerIdProvider().ifBlank { "user" }
-                sendBleFrameWithRoute(
-                    targetPeerId,
-                    WireFrameCodec.encodeWifiApFallback(
-                        transferId = transferId,
-                        senderId = localId,
-                        reason = e.message ?: "sender_hotspot_failed"
-                    ),
-                    GattRoutePreference.BOTH_IF_AVAILABLE
-                )
+                when (DirectWifiTransferRolePolicy.resolveSenderHotspotStartFailureAction(transferId)) {
+                    SenderHotspotStartFailureAction.SEND_WIFI_AP_FALLBACK -> {
+                        LayoverFileLogger.log(
+                            "Sender-as-AP failed before hotspot started for $transferId (${e.message}); notifying receiver for 1-on-1 fallback."
+                        )
+                        val localId = localPeerIdProvider().ifBlank { "user" }
+                        sendBleFrameWithRoute(
+                            targetPeerId,
+                            WireFrameCodec.encodeWifiApFallback(
+                                transferId = transferId,
+                                senderId = localId,
+                                reason = e.message ?: "sender_hotspot_failed"
+                            ),
+                            GattRoutePreference.BOTH_IF_AVAILABLE
+                        )
+                    }
+                    SenderHotspotStartFailureAction.FAIL_CLEANLY_WITHOUT_FALLBACK -> {
+                        LayoverFileLogger.log(
+                            "Passive DP sender hotspot unavailable for $transferId (${e.message}); " +
+                                "skipping WIFI_AP_FALLBACK to prevent WifiNetworkSpecifier popup on sender and failing cleanly."
+                        )
+                        notifyPeerFailureOnce(transferId, targetPeerId)
+                    }
+                }
             } else {
                 LayoverFileLogger.logError(
                     "Sender-as-AP transfer failed for $transferId after hotspot started (${e.message}); terminating cleanly.",
@@ -1037,9 +1060,13 @@ class WifiPhotoTransferManager(
             val thisJob = currentCoroutineContext()[Job]
             runCatching { server?.close() }
             if (server != null) activeServers.remove(transferId, server)
+            val hadHotspot = hotspotSession != null
             runCatching { hotspotSession?.close() }
             if (hotspotSession != null) activeHotspotSessions.remove(transferId, hotspotSession)
             if (thisJob != null) activeTransferJobs.remove(transferId, thisJob)
+            if (hadHotspot) {
+                runCatching { onHotspotTransferEnded(targetPeerId) }
+            }
         }
     }
 
@@ -1058,6 +1085,17 @@ class WifiPhotoTransferManager(
         )
 
         if (frame.isReceiverFallbackHost) {
+            if (DirectWifiTransferRolePolicy.resolveReverseWifiClientPushDecision(frame.transferId) ==
+                ReverseWifiClientPushDecision.REJECT_PASSIVE_DP_NO_POPUP
+            ) {
+                LayoverFileLogger.log(
+                    "Ignoring reverse WIFI_AP_READY (isReceiverFallbackHost=true) for passive DP transfer " +
+                        "${frame.transferId} from $fromPeerId to prevent unsolicited WifiNetworkSpecifier popup on sender."
+                )
+                notifyPeerFailureOnce(frame.transferId, fromPeerId)
+                teardownTransferResources(frame.transferId, notifyPeer = false)
+                return
+            }
             val outgoing = outgoingPhotos[frame.transferId] ?: return
             runSenderFallbackClientPush(outgoing, frame)
         } else {
@@ -1311,9 +1349,11 @@ class WifiPhotoTransferManager(
         allowRoleInversionFallback: Boolean = true,
         skipCurrentJobCancel: Boolean = false
     ) {
+        val effectiveAllowRoleInversion = allowRoleInversionFallback &&
+            DirectWifiTransferRolePolicy.allowReceiverRoleInversionFallback(transferId)
         when (val outcome = downloadQueueStateMachine.handleSenderApFailureOrTimeout(
             transferId = transferId,
-            allowRoleInversionFallback = allowRoleInversionFallback,
+            allowRoleInversionFallback = effectiveAllowRoleInversion,
             reason = reason
         )) {
             is PhotoDownloadQueueStateMachine.SenderApFailureOutcome.StartReceiverFallbackHost -> {
@@ -1331,7 +1371,7 @@ class WifiPhotoTransferManager(
             is PhotoDownloadQueueStateMachine.SenderApFailureOutcome.Failed -> {
                 teardownTransferResources(
                     transferId = transferId,
-                    notifyPeer = allowRoleInversionFallback,
+                    notifyPeer = effectiveAllowRoleInversion,
                     cancelActiveJob = !skipCurrentJobCancel
                 )
                 emitTransferStateUpdate(transferId, PhotoTransferState.FAILED, 0f, null, outcome.reason)
@@ -1437,6 +1477,7 @@ class WifiPhotoTransferManager(
                 runCatching { wifiConn.close() }
                 activeClientConnections.remove(transferId, wifiConn)
                 wifiConn = null
+                runCatching { onHotspotTransferEnded(incoming.senderPeerId) }
 
                 completeReceiverDownload(incoming, decryptedBytes)
             } catch (e: CancellationException) {
@@ -1444,8 +1485,13 @@ class WifiPhotoTransferManager(
             } catch (e: Exception) {
                 LayoverFileLogger.logError("Receiver Wi-Fi download failed for $transferId", e)
                 runCatching { socket?.close() }
+                val hadConn = wifiConn != null
                 runCatching { wifiConn?.close() }
                 if (wifiConn != null) activeClientConnections.remove(transferId, wifiConn)
+                wifiConn = null
+                if (hadConn) {
+                    runCatching { onHotspotTransferEnded(incoming.senderPeerId) }
+                }
                 if (!terminalFailureNotified.contains(transferId)) {
                     completeFailureAndAdvanceQueue(
                         transferId = transferId,
@@ -1455,9 +1501,13 @@ class WifiPhotoTransferManager(
                 }
             } finally {
                 runCatching { socket?.close() }
+                val hadConn = wifiConn != null
                 runCatching { wifiConn?.close() }
                 if (wifiConn != null) activeClientConnections.remove(transferId, wifiConn)
                 if (thisJob != null) activeTransferJobs.remove(transferId, thisJob)
+                if (hadConn) {
+                    runCatching { onHotspotTransferEnded(incoming.senderPeerId) }
+                }
                 ensureActiveSlotReleasedIfOrphaned(transferId, "Download failed")
             }
         }
@@ -1536,6 +1586,7 @@ class WifiPhotoTransferManager(
                 runCatching { hotspotSession.close() }
                 activeHotspotSessions.remove(transferId, hotspotSession)
                 hotspotSession = null
+                runCatching { onHotspotTransferEnded(incoming.senderPeerId) }
 
                 completeReceiverDownload(incoming, decryptedBytes)
             } catch (e: CancellationException) {
@@ -1549,8 +1600,13 @@ class WifiPhotoTransferManager(
                 }
                 runCatching { server?.close() }
                 if (server != null) activeServers.remove(transferId, server)
+                val hadHotspot = hotspotSession != null
                 runCatching { hotspotSession?.close() }
                 if (hotspotSession != null) activeHotspotSessions.remove(transferId, hotspotSession)
+                hotspotSession = null
+                if (hadHotspot) {
+                    runCatching { onHotspotTransferEnded(incoming.senderPeerId) }
+                }
                 if (!alreadyTerminatedByPeer) {
                     val failReason = when (e) {
                         is SecurityException -> "Wi-Fi permission required"
@@ -1566,9 +1622,13 @@ class WifiPhotoTransferManager(
             } finally {
                 runCatching { server?.close() }
                 if (server != null) activeServers.remove(transferId, server)
+                val hadHotspot = hotspotSession != null
                 runCatching { hotspotSession?.close() }
                 if (hotspotSession != null) activeHotspotSessions.remove(transferId, hotspotSession)
                 if (thisJob != null) activeTransferJobs.remove(transferId, thisJob)
+                if (hadHotspot) {
+                    runCatching { onHotspotTransferEnded(incoming.senderPeerId) }
+                }
                 ensureActiveSlotReleasedIfOrphaned(transferId, "Wi-Fi transfer timed out")
             }
         }
@@ -1581,6 +1641,15 @@ class WifiPhotoTransferManager(
         readyFrame: WireFrame.WifiApReady
     ) {
         val transferId = outgoing.transferId
+        if (DirectWifiTransferRolePolicy.resolveReverseWifiClientPushDecision(transferId) ==
+            ReverseWifiClientPushDecision.REJECT_PASSIVE_DP_NO_POPUP
+        ) {
+            LayoverFileLogger.log(
+                "Blocked sender WifiNetworkSpecifier fallback client push for passive DP transfer $transferId."
+            )
+            notifyPeerFailureOnce(transferId, outgoing.recipientPeerId)
+            return
+        }
         terminalFailureNotified.remove(transferId)
         teardownTransferResources(transferId, notifyPeer = false)
         val job = scope.launch {
@@ -1620,9 +1689,13 @@ class WifiPhotoTransferManager(
             } finally {
                 val thisJob = coroutineContext[Job]
                 runCatching { socket?.close() }
+                val hadConn = wifiConn != null
                 runCatching { wifiConn?.close() }
                 if (wifiConn != null) activeClientConnections.remove(transferId, wifiConn)
                 if (thisJob != null) activeTransferJobs.remove(transferId, thisJob)
+                if (hadConn) {
+                    runCatching { onHotspotTransferEnded(outgoing.recipientPeerId) }
+                }
             }
         }
         activeTransferJobs[transferId] = job
@@ -1721,8 +1794,14 @@ class WifiPhotoTransferManager(
             activeTransferJobs.remove(transferId)?.cancel()
         }
         activeServers.remove(transferId)?.let { runCatching { it.close() } }
-        activeHotspotSessions.remove(transferId)?.let { runCatching { it.close() } }
-        activeClientConnections.remove(transferId)?.let { runCatching { it.close() } }
+        val closedHotspot = activeHotspotSessions.remove(transferId)?.also { runCatching { it.close() } }
+        val closedClient = activeClientConnections.remove(transferId)?.also { runCatching { it.close() } }
+        if (closedHotspot != null || closedClient != null) {
+            val peerId = incomingPhotos[transferId]?.senderPeerId
+                ?: pendingDpMetaByTransferId[transferId]?.peerId
+                ?: outgoingPhotos[transferId]?.recipientPeerId
+            runCatching { onHotspotTransferEnded(peerId) }
+        }
 
         if (notifyPeer) {
             notifyPeerFailureOnce(transferId)

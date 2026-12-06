@@ -3,9 +3,13 @@ package com.intj.layover
 import android.Manifest
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
+import androidx.core.app.ActivityCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -62,7 +66,10 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.intj.layover.ble.BlePermissionHelper
 import com.intj.layover.ble.BleProximityService
+import com.intj.layover.ble.BleRecoveryAction
 import com.intj.layover.ble.LayoverAppRuntime
+import com.intj.layover.ble.NotificationRecoveryAction
+import com.intj.layover.ble.OnboardingPermissionPolicy
 import com.intj.layover.ble.PeerAliasRegistry
 import com.intj.layover.calling.VoiceCallPhase
 import com.intj.layover.diagnostics.LayoverFileLogger
@@ -86,6 +93,9 @@ class MainActivity : ComponentActivity() {
     companion object {
         private const val TAG = "LayoverBLE"
         private const val KEY_NOTIFICATION_PERMISSION_REQUESTED = "notification_permission_requested"
+        private const val KEY_NOTIFICATION_PERMISSION_FLOW_DONE = "initial_notification_permission_flow_done"
+        private const val KEY_NOTIFICATION_PERMISSION_PROMPT_OPEN = "notification_permission_prompt_open"
+        private const val KEY_NOTIFICATION_PERMISSION_DENIED_OR_DISMISSED = "notification_permission_denied_or_dismissed"
         private const val KEY_WIFI_PERMISSION_REQUESTED = "wifi_hotspot_permission_requested_v1"
     }
 
@@ -158,6 +168,10 @@ class MainActivity : ComponentActivity() {
 
         val prefs = runtime.prefs
         val initialPermissionFlowDone = prefs.getBoolean("initial_permission_flow_done", false)
+        val initialNotificationFlowDone = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            prefs.getBoolean(KEY_NOTIFICATION_PERMISSION_FLOW_DONE, false) ||
+            prefs.getBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, false) ||
+            BlePermissionHelper.hasPostNotificationsRuntimePermission(this)
 
         setContent {
             val context = LocalContext.current
@@ -174,13 +188,16 @@ class MainActivity : ComponentActivity() {
             val deepLink by pendingDeepLink.collectAsState()
 
             var hasBlePermissions by remember {
-                mutableStateOf(BlePermissionHelper.hasAllRequiredPermissions(context))
+                mutableStateOf(BlePermissionHelper.hasAllNearbyRecoveryPermissions(context))
+            }
+            var hasNotificationsEnabled by remember {
+                mutableStateOf(BlePermissionHelper.hasNotificationPermission(context))
             }
             var hasCompletedInitialPermissionFlow by remember {
                 mutableStateOf(initialPermissionFlowDone)
             }
-            var showUsernameAfterPermissions by remember {
-                mutableStateOf(false)
+            var hasCompletedInitialNotificationFlow by remember {
+                mutableStateOf(initialNotificationFlowDone)
             }
             var blePromptLaunchedInSession by remember {
                 mutableStateOf(false)
@@ -191,6 +208,9 @@ class MainActivity : ComponentActivity() {
             var notificationPromptLaunchedInSession by remember {
                 mutableStateOf(false)
             }
+            var isNotificationPermissionPromptVisible by remember {
+                mutableStateOf(false)
+            }
             var wifiPromptLaunchedInSession by remember {
                 mutableStateOf(false)
             }
@@ -198,15 +218,86 @@ class MainActivity : ComponentActivity() {
             val notificationPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestPermission()
             ) { granted ->
-                LayoverFileLogger.log("POST_NOTIFICATIONS permission result: granted=$granted")
-                Log.d(TAG, "POST_NOTIFICATIONS permission result: granted=$granted")
+                isNotificationPermissionPromptVisible = false
+                val enabledNow = BlePermissionHelper.hasNotificationPermission(context)
+                hasNotificationsEnabled = enabledNow
+                hasCompletedInitialNotificationFlow = true
+                prefs.edit()
+                    .putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true)
+                    .putBoolean(KEY_NOTIFICATION_PERMISSION_FLOW_DONE, true)
+                    .putBoolean(KEY_NOTIFICATION_PERMISSION_PROMPT_OPEN, false)
+                    .putBoolean(KEY_NOTIFICATION_PERMISSION_DENIED_OR_DISMISSED, !enabledNow)
+                    .apply()
+                LayoverFileLogger.log(
+                    "POST_NOTIFICATIONS permission result: granted=$granted, enabledNow=$enabledNow"
+                )
+                Log.d(TAG, "POST_NOTIFICATIONS permission result: granted=$granted, enabledNow=$enabledNow")
+            }
+
+            val openNotificationSettingsAction: () -> Unit = {
+                val notifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                    putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                val fallbackIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", context.packageName, null)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                runCatching { context.startActivity(notifIntent) }
+                    .onFailure { context.startActivity(fallbackIntent) }
+            }
+
+            val handleNotificationsCardTap: () -> Unit = {
+                val postGranted = BlePermissionHelper.hasPostNotificationsRuntimePermission(context)
+                val enabledNow = BlePermissionHelper.areNotificationsEnabled(context)
+                val alreadyRequested = prefs.getBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, false)
+                val notifPerm = BlePermissionHelper.getNotificationPermissionOrNull()
+                val shouldShowRationale = notifPerm != null &&
+                    ActivityCompat.shouldShowRequestPermissionRationale(this@MainActivity, notifPerm)
+                when (
+                    OnboardingPermissionPolicy.resolveNotificationRecoveryTapAction(
+                        sdkInt = Build.VERSION.SDK_INT,
+                        hasPostNotificationsPermission = postGranted,
+                        areNotificationsEnabled = enabledNow,
+                        alreadyRequestedRuntimePermission = alreadyRequested,
+                        shouldShowRationale = shouldShowRationale
+                    )
+                ) {
+                    NotificationRecoveryAction.NONE -> {
+                        hasNotificationsEnabled = true
+                    }
+                    NotificationRecoveryAction.REQUEST_RUNTIME_PERMISSION -> {
+                        if (notifPerm != null) {
+                            isNotificationPermissionPromptVisible = true
+                            prefs.edit()
+                                .putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true)
+                                .putBoolean(KEY_NOTIFICATION_PERMISSION_PROMPT_OPEN, true)
+                                .apply()
+                            LayoverFileLogger.log("Pinned Notifications card tapped -> requesting POST_NOTIFICATIONS.")
+                            notificationPermissionLauncher.launch(notifPerm)
+                        } else {
+                            openNotificationSettingsAction()
+                        }
+                    }
+                    NotificationRecoveryAction.OPEN_NOTIFICATION_SETTINGS -> {
+                        LayoverFileLogger.log("Pinned Notifications card tapped -> opening Notification Settings.")
+                        openNotificationSettingsAction()
+                    }
+                }
             }
 
             val wifiHotspotPermissionLauncher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.RequestMultiplePermissions()
             ) { permsMap ->
                 val grantedNow = BlePermissionHelper.hasWifiHotspotPermissions(context)
-                LayoverFileLogger.log("Wi-Fi hotspot permission result: grantedNow=$grantedNow, details=$permsMap")
+                val nearbyGrantedNow = BlePermissionHelper.hasAllNearbyRecoveryPermissions(context)
+                hasBlePermissions = nearbyGrantedNow
+                if (nearbyGrantedNow) {
+                    prefs.edit().putBoolean("ble_permission_denied_or_dismissed", false).apply()
+                }
+                LayoverFileLogger.log(
+                    "Wi-Fi hotspot permission result: grantedNow=$grantedNow, nearbyGrantedNow=$nearbyGrantedNow, details=$permsMap"
+                )
             }
 
             var pendingAnswerCallId by remember { mutableStateOf<String?>(null) }
@@ -284,18 +375,18 @@ class MainActivity : ComponentActivity() {
             ) { permsMap ->
                 isBlePermissionPromptVisible = false
                 val actualBleGranted = BlePermissionHelper.hasAllRequiredPermissions(context)
-                val allBleGranted = if (permsMap.isEmpty()) actualBleGranted else (permsMap.values.all { it } || actualBleGranted)
+                val actualNearbyGranted = BlePermissionHelper.hasAllNearbyRecoveryPermissions(context)
                 runtime.bleStateController.refreshPermissionAndAdapterState()
-                hasBlePermissions = allBleGranted
+                hasBlePermissions = actualNearbyGranted
 
                 LayoverFileLogger.log(
-                    "BLE permission result: mapEmpty=${permsMap.isEmpty()}, actualBleGranted=$actualBleGranted, " +
-                        "allBleGranted=$allBleGranted, hasBlePermissions=$hasBlePermissions, details=$permsMap"
+                    "Nearby/BLE permission result: mapEmpty=${permsMap.isEmpty()}, actualBleGranted=$actualBleGranted, " +
+                        "actualNearbyGranted=$actualNearbyGranted, hasBlePermissions=$hasBlePermissions, details=$permsMap"
                 )
-                Log.d(TAG, "BLE permission result: allBleGranted=$allBleGranted, details=$permsMap")
+                Log.d(TAG, "Nearby/BLE permission result: actualNearbyGranted=$actualNearbyGranted, details=$permsMap")
 
                 if (permsMap.isEmpty() && !actualBleGranted) {
-                    LayoverFileLogger.log("Ignoring empty BLE permission map while actualBleGranted=false (activity recreate during prompt).")
+                    LayoverFileLogger.log("Ignoring empty Nearby/BLE permission map while actualBleGranted=false (activity recreate during prompt).")
                     return@rememberLauncherForActivityResult
                 }
 
@@ -303,57 +394,115 @@ class MainActivity : ComponentActivity() {
                 prefs.edit()
                     .putBoolean("initial_permission_flow_done", true)
                     .putBoolean("ble_permission_prompt_open", false)
+                    .putBoolean("ble_permission_denied_or_dismissed", !actualNearbyGranted)
                     .apply()
 
-                if (allBleGranted) {
-                    prefs.edit().putBoolean("ble_permission_denied_or_dismissed", false).apply()
-                    Log.d(TAG, "BLE permissions granted via system dialog.")
+                if (actualBleGranted) {
+                    Log.d(TAG, "BLE permissions granted via system dialog (allNearbyGranted=$actualNearbyGranted).")
                     BleProximityService.syncServiceState(context)
                     runtime.startDiscoveryIfEligible()
                 } else {
-                    prefs.edit().putBoolean("ble_permission_denied_or_dismissed", true).apply()
                     Log.w(TAG, "BLE permissions denied or dismissed by user; showing persistent card on People Around.")
-                }
-
-                if (!hasSetUsername) {
-                    showUsernameAfterPermissions = true
                 }
             }
 
-            // Keep missing-permission transport callback non-looping: rely on first-launch flow + persistent card in PeopleAroundScreen
+            val handleBleCardTap: () -> Unit = {
+                val missingNearbyPerms = BlePermissionHelper.getMissingNearbyRecoveryPermissions(context)
+                val hasAllNearby = missingNearbyPerms.isEmpty()
+                val missingIncludesNeverRequestedWifi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                    missingNearbyPerms.contains(Manifest.permission.NEARBY_WIFI_DEVICES) &&
+                    !prefs.getBoolean(KEY_WIFI_PERMISSION_REQUESTED, false)
+                val alreadyRequestedNearby = !missingIncludesNeverRequestedWifi && (
+                    prefs.getBoolean("initial_permission_flow_done", false) ||
+                        prefs.getBoolean("ble_permission_denied_or_dismissed", false) ||
+                        blePromptLaunchedInSession
+                    )
+                val shouldShowAnyRationale = missingNearbyPerms.any { perm ->
+                    ActivityCompat.shouldShowRequestPermissionRationale(this@MainActivity, perm)
+                }
+                when (
+                    OnboardingPermissionPolicy.resolveBleRecoveryTapAction(
+                        hasAllBlePermissions = hasAllNearby,
+                        alreadyRequestedRuntimePermissions = alreadyRequestedNearby,
+                        shouldShowAnyRationale = shouldShowAnyRationale
+                    )
+                ) {
+                    BleRecoveryAction.NONE -> {
+                        hasBlePermissions = true
+                        prefs.edit().putBoolean("ble_permission_denied_or_dismissed", false).apply()
+                        BleProximityService.syncServiceState(context)
+                        runtime.startDiscoveryIfEligible()
+                    }
+                    BleRecoveryAction.REQUEST_RUNTIME_PERMISSIONS -> {
+                        isBlePermissionPromptVisible = true
+                        prefs.edit()
+                            .putBoolean("ble_permission_prompt_open", true)
+                            .putBoolean(KEY_WIFI_PERMISSION_REQUESTED, true)
+                            .apply()
+                        val permsToRequest = if (missingNearbyPerms.isNotEmpty()) {
+                            missingNearbyPerms
+                        } else {
+                            BlePermissionHelper.getNearbyRecoveryPermissions()
+                        }
+                        LayoverFileLogger.log(
+                            "BlePermissionRecoveryCard: requesting missing Nearby/BLE runtime permissions: ${permsToRequest.joinToString()}"
+                        )
+                        Log.d(
+                            TAG,
+                            "BlePermissionRecoveryCard: requesting missing Nearby/BLE runtime permissions: ${permsToRequest.joinToString()}"
+                        )
+                        permissionLauncher.launch(permsToRequest)
+                    }
+                    BleRecoveryAction.OPEN_APP_SETTINGS -> {
+                        LayoverFileLogger.log(
+                            "BlePermissionRecoveryCard: Nearby/BLE permissions permanently denied; opening App Settings for: ${missingNearbyPerms.joinToString()}"
+                        )
+                        Log.d(
+                            TAG,
+                            "BlePermissionRecoveryCard: Nearby/BLE permissions permanently denied; opening App Settings for: ${missingNearbyPerms.joinToString()}"
+                        )
+                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", context.packageName, null)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    }
+                }
+            }
+
+            // Keep missing-permission transport callback non-looping: rely on post-registration flow + persistent card in PeopleAroundScreen
             runtime.bleTransport.onMissingPermissions = {
-                val bleGrantedNow = BlePermissionHelper.hasAllRequiredPermissions(context)
-                hasBlePermissions = bleGrantedNow
-                LayoverFileLogger.log("Transport reported missing BLE permissions (bleGrantedNow=$bleGrantedNow); avoiding automatic popup loop.")
+                val nearbyGrantedNow = BlePermissionHelper.hasAllNearbyRecoveryPermissions(context)
+                hasBlePermissions = nearbyGrantedNow
+                LayoverFileLogger.log("Transport reported missing BLE permissions (nearbyGrantedNow=$nearbyGrantedNow); avoiding automatic popup loop.")
                 Log.d(TAG, "Transport reported missing BLE permissions; avoiding automatic popup loop.")
             }
 
-            // Request POST_NOTIFICATIONS and NEARBY_WIFI_DEVICES (for existing installs upgraded to Wi-Fi photo transfer)
-            // once initial BLE permission flow and username setup are complete.
-            LaunchedEffect(hasCompletedInitialPermissionFlow, hasSetUsername, isBlePermissionPromptVisible, hasBlePermissions) {
-                if (hasCompletedInitialPermissionFlow && hasSetUsername && !isBlePermissionPromptVisible) {
-                    val notifPerm = BlePermissionHelper.getNotificationPermissionOrNull()
-                    val alreadyRequestedNotif = prefs.getBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, false)
-                    if (notifPerm != null &&
-                        !BlePermissionHelper.hasNotificationPermission(context) &&
-                        !alreadyRequestedNotif &&
-                        !notificationPromptLaunchedInSession
-                    ) {
-                        notificationPromptLaunchedInSession = true
-                        prefs.edit().putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true).apply()
-                        LayoverFileLogger.log("Requesting POST_NOTIFICATIONS runtime permission on Android 13+.")
-                        notificationPermissionLauncher.launch(notifPerm)
-                    } else if (hasBlePermissions &&
-                        !BlePermissionHelper.hasWifiHotspotPermissions(context) &&
-                        !prefs.getBoolean(KEY_WIFI_PERMISSION_REQUESTED, false) &&
-                        !wifiPromptLaunchedInSession
-                    ) {
-                        wifiPromptLaunchedInSession = true
-                        prefs.edit().putBoolean(KEY_WIFI_PERMISSION_REQUESTED, true).apply()
-                        val wifiPerms = BlePermissionHelper.getWifiHotspotPermissions()
-                        LayoverFileLogger.log("Requesting Wi-Fi hotspot permission once for photo transfers (${wifiPerms.joinToString()}).")
-                        wifiHotspotPermissionLauncher.launch(wifiPerms)
-                    }
+            // For existing upgraded installs that already granted BLE and completed onboarding before
+            // Wi-Fi photo transfer existed, request NEARBY_WIFI_DEVICES once without looping.
+            LaunchedEffect(
+                hasCompletedInitialPermissionFlow,
+                hasCompletedInitialNotificationFlow,
+                hasSetUsername,
+                isBlePermissionPromptVisible,
+                isNotificationPermissionPromptVisible,
+                hasBlePermissions
+            ) {
+                if (hasCompletedInitialPermissionFlow &&
+                    hasCompletedInitialNotificationFlow &&
+                    hasSetUsername &&
+                    !isBlePermissionPromptVisible &&
+                    !isNotificationPermissionPromptVisible &&
+                    BlePermissionHelper.hasAllRequiredPermissions(context) &&
+                    !BlePermissionHelper.hasWifiHotspotPermissions(context) &&
+                    !prefs.getBoolean(KEY_WIFI_PERMISSION_REQUESTED, false) &&
+                    !wifiPromptLaunchedInSession
+                ) {
+                    wifiPromptLaunchedInSession = true
+                    prefs.edit().putBoolean(KEY_WIFI_PERMISSION_REQUESTED, true).apply()
+                    val wifiPerms = BlePermissionHelper.getWifiHotspotPermissions()
+                    LayoverFileLogger.log("Requesting Wi-Fi hotspot permission once for photo transfers (${wifiPerms.joinToString()}).")
+                    wifiHotspotPermissionLauncher.launch(wifiPerms)
                 }
             }
 
@@ -366,7 +515,7 @@ class MainActivity : ComponentActivity() {
                 }
                 if (uiState.isScanning) {
                     val bleGrantedNow = BlePermissionHelper.hasAllRequiredPermissions(context)
-                    hasBlePermissions = bleGrantedNow
+                    hasBlePermissions = BlePermissionHelper.hasAllNearbyRecoveryPermissions(context)
                     if (!bleGrantedNow) {
                         LayoverFileLogger.log("BLE permissions missing after initial flow; keeping discovery idle without looping popups.")
                         Log.d(TAG, "BLE permissions missing; skipping automatic popup loop.")
@@ -419,26 +568,26 @@ class MainActivity : ComponentActivity() {
                             }
                             runtime.bleStateController.refreshPermissionAndAdapterState()
                             val bleGrantedNow = BlePermissionHelper.hasAllRequiredPermissions(context)
-                            hasBlePermissions = bleGrantedNow
+                            val nearbyGrantedNow = BlePermissionHelper.hasAllNearbyRecoveryPermissions(context)
+                            val notifEnabledNow = BlePermissionHelper.hasNotificationPermission(context)
+                            hasBlePermissions = nearbyGrantedNow
+                            hasNotificationsEnabled = notifEnabledNow
+                            if (nearbyGrantedNow) {
+                                prefs.edit().putBoolean("ble_permission_denied_or_dismissed", false).apply()
+                            }
+                            if (notifEnabledNow) {
+                                prefs.edit().putBoolean(KEY_NOTIFICATION_PERMISSION_DENIED_OR_DISMISSED, false).apply()
+                            }
 
                             LayoverFileLogger.log(
-                                "Lifecycle $event: bleGranted=$bleGrantedNow, " +
-                                    "initialFlowDone=$hasCompletedInitialPermissionFlow, usernameSet=$hasSetUsername, " +
-                                    "blePromptLaunched=$blePromptLaunchedInSession"
+                                "Lifecycle $event: bleGranted=$bleGrantedNow, nearbyGranted=$nearbyGrantedNow, " +
+                                    "notifEnabled=$notifEnabledNow, " +
+                                    "initialFlowDone=$hasCompletedInitialPermissionFlow, " +
+                                    "initialNotifDone=$hasCompletedInitialNotificationFlow, " +
+                                    "usernameSet=$hasSetUsername, blePromptLaunched=$blePromptLaunchedInSession"
                             )
 
-                            if (!hasCompletedInitialPermissionFlow && !blePromptLaunchedInSession) {
-                                blePromptLaunchedInSession = true
-                                isBlePermissionPromptVisible = true
-                                val launchPerms = BlePermissionHelper.getAllLaunchPermissions()
-                                prefs.edit()
-                                    .putBoolean("ble_permission_prompt_open", true)
-                                    .putBoolean(KEY_WIFI_PERMISSION_REQUESTED, true)
-                                    .apply()
-                                LayoverFileLogger.log("Starting first-launch Nearby Devices permission prompt (${launchPerms.joinToString()})")
-                                Log.d(TAG, "Lifecycle $event: Launching first-launch Nearby Devices permission prompt once.")
-                                permissionLauncher.launch(launchPerms)
-                            } else if (bleGrantedNow) {
+                            if (bleGrantedNow && hasSetUsername) {
                                 BleProximityService.syncServiceState(context)
                                 runtime.startDiscoveryIfEligible()
                             }
@@ -455,6 +604,7 @@ class MainActivity : ComponentActivity() {
             LayoverTheme {
                 val navController = rememberNavController()
                 val navBackStackEntry by navController.currentBackStackEntryAsState()
+                val isAppInForeground by runtime.isAppInForeground.collectAsState()
                 val currentRoute = navBackStackEntry?.destination?.route
                 val initialSkipSplash = remember {
                     deepLink != null ||
@@ -463,7 +613,7 @@ class MainActivity : ComponentActivity() {
                 val isOnSplash = (!initialSkipSplash && currentRoute == null) ||
                     currentRoute == LayoverRoute.Splash.route
 
-                LaunchedEffect(navBackStackEntry) {
+                LaunchedEffect(navBackStackEntry, isAppInForeground) {
                     val route = navBackStackEntry?.destination?.route
                     if (route == LayoverRoute.Chat.ROUTE_PATTERN) {
                         val activePeer = navBackStackEntry?.arguments?.getString("peerId")
@@ -535,19 +685,107 @@ class MainActivity : ComponentActivity() {
                     pendingDeepLink.value = null
                 }
 
-                val shouldShowUsernameDialog = !isOnSplash &&
-                    !hasSetUsername &&
-                    voiceCallState.callPhase == VoiceCallPhase.IDLE &&
-                    (hasCompletedInitialPermissionFlow || showUsernameAfterPermissions)
+                val shouldShowUsernameDialog = OnboardingPermissionPolicy.shouldShowOneTimeUsernameDialog(
+                    isOnSplash = isOnSplash,
+                    hasSetUsername = hasSetUsername,
+                    isCallIdle = voiceCallState.callPhase == VoiceCallPhase.IDLE
+                )
+
+                // Step 1 after user registration: launch initial Nearby/BLE (+ NEARBY_WIFI_DEVICES
+                // on API 33+) permission prompt once after usernameSet == true.
+                LaunchedEffect(
+                    isOnSplash,
+                    hasSetUsername,
+                    hasCompletedInitialPermissionFlow,
+                    isBlePermissionPromptVisible,
+                    hasBlePermissions
+                ) {
+                    if (OnboardingPermissionPolicy.shouldLaunchInitialNearbyPermissionPrompt(
+                            isOnSplash = isOnSplash,
+                            hasSetUsername = hasSetUsername,
+                            initialBleFlowDone = hasCompletedInitialPermissionFlow,
+                            blePromptLaunchedInSession = blePromptLaunchedInSession,
+                            isBlePromptVisible = isBlePermissionPromptVisible,
+                            hasAllNearbyPermissions = hasBlePermissions
+                        )
+                    ) {
+                        blePromptLaunchedInSession = true
+                        isBlePermissionPromptVisible = true
+                        val launchPerms = BlePermissionHelper.getAllLaunchPermissions()
+                        prefs.edit()
+                            .putBoolean("ble_permission_prompt_open", true)
+                            .putBoolean(KEY_WIFI_PERMISSION_REQUESTED, true)
+                            .apply()
+                        LayoverFileLogger.log("Post-registration: starting initial Nearby Devices permission prompt (${launchPerms.joinToString()})")
+                        Log.d(TAG, "Post-registration: launching initial Nearby Devices permission prompt once.")
+                        permissionLauncher.launch(launchPerms)
+                    } else if (!isOnSplash &&
+                        hasSetUsername &&
+                        !hasCompletedInitialPermissionFlow &&
+                        !isBlePermissionPromptVisible &&
+                        hasBlePermissions
+                    ) {
+                        hasCompletedInitialPermissionFlow = true
+                        prefs.edit()
+                            .putBoolean("initial_permission_flow_done", true)
+                            .putBoolean("ble_permission_prompt_open", false)
+                            .putBoolean("ble_permission_denied_or_dismissed", false)
+                            .apply()
+                    }
+                }
+
+                // Step 2 after user registration: launch POST_NOTIFICATIONS once on Android 13+
+                // immediately after the initial Nearby/BLE prompt settles.
+                LaunchedEffect(
+                    isOnSplash,
+                    hasSetUsername,
+                    hasCompletedInitialPermissionFlow,
+                    isBlePermissionPromptVisible,
+                    hasCompletedInitialNotificationFlow,
+                    hasNotificationsEnabled
+                ) {
+                    val notifPerm = BlePermissionHelper.getNotificationPermissionOrNull()
+                    if (OnboardingPermissionPolicy.shouldLaunchInitialNotificationPrompt(
+                            sdkInt = Build.VERSION.SDK_INT,
+                            isOnSplash = isOnSplash,
+                            hasSetUsername = hasSetUsername,
+                            initialBleFlowDone = hasCompletedInitialPermissionFlow,
+                            isBlePromptVisible = isBlePermissionPromptVisible,
+                            initialNotificationFlowDone = hasCompletedInitialNotificationFlow,
+                            notificationPromptLaunchedInSession = notificationPromptLaunchedInSession,
+                            hasNotificationsEnabled = hasNotificationsEnabled
+                        ) && notifPerm != null
+                    ) {
+                        notificationPromptLaunchedInSession = true
+                        isNotificationPermissionPromptVisible = true
+                        prefs.edit()
+                            .putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true)
+                            .putBoolean(KEY_NOTIFICATION_PERMISSION_PROMPT_OPEN, true)
+                            .apply()
+                        LayoverFileLogger.log("Post-registration: requesting initial POST_NOTIFICATIONS runtime permission on Android 13+.")
+                        notificationPermissionLauncher.launch(notifPerm)
+                    } else if (!isOnSplash &&
+                        hasSetUsername &&
+                        hasCompletedInitialPermissionFlow &&
+                        !isBlePermissionPromptVisible &&
+                        !hasCompletedInitialNotificationFlow &&
+                        (notifPerm == null || hasNotificationsEnabled)
+                    ) {
+                        hasCompletedInitialNotificationFlow = true
+                        prefs.edit()
+                            .putBoolean(KEY_NOTIFICATION_PERMISSION_FLOW_DONE, true)
+                            .putBoolean(KEY_NOTIFICATION_PERMISSION_PROMPT_OPEN, false)
+                            .apply()
+                    }
+                }
 
                 if (shouldShowUsernameDialog) {
                     LayoverFileLogger.log(
-                        "Showing OneTimeUsernameDialog (username_set=false, initialFlowDone=$hasCompletedInitialPermissionFlow)"
+                        "Showing OneTimeUsernameDialog before permission prompts (username_set=false)"
                     )
                     OneTimeUsernameDialog(
                         onConfirmUsername = { chosenName, chosenGender, chosenAge ->
                             runtime.confirmInitialProfile(chosenName, chosenGender, chosenAge)
-                            showUsernameAfterPermissions = false
                         }
                     )
                 }
@@ -741,6 +979,7 @@ class MainActivity : ComponentActivity() {
                                     matchedPeer?.id?.takeIf { it.isNotBlank() },
                                     peerId
                                 ).first()
+                                runtime.setActiveChatPeerId(routePeerId)
                                 navController.navigate(LayoverRoute.Chat.createRoute(routePeerId))
                             }) {
                                 Text("Accept")
@@ -796,6 +1035,7 @@ class MainActivity : ComponentActivity() {
                                 LayoverFileLogger.log("Navigating to chat with accepted peerId=$peerId (routeId=${peer?.id ?: peerId})")
                                 runtime.clearAcceptedRequestDialog()
                                 val targetRouteId = peer?.id ?: peerId
+                                runtime.setActiveChatPeerId(targetRouteId)
                                 navController.navigate(LayoverRoute.Chat.createRoute(targetRouteId))
                             }) {
                                 Text("Message")
@@ -891,8 +1131,20 @@ class MainActivity : ComponentActivity() {
                             runtime.resolvePeerOnlineKey(aliases)
                         },
                         onOpenChatPeer = { peerId ->
-                            runtime.clearMissedCallsForPeer(peerId)
-                        }
+                            runtime.setActiveChatPeerId(peerId)
+                        },
+                        onPlayOutgoingChatChime = { peerId ->
+                            runtime.playOutgoingChatChime(peerId)
+                        },
+                        hasBlePermissionsState = hasBlePermissions,
+                        hasNotificationsEnabledState = hasNotificationsEnabled,
+                        isBlePermissionPromptOpen = isBlePermissionPromptVisible,
+                        isNotificationPermissionPromptOpen = isNotificationPermissionPromptVisible,
+                        initialBleFlowDone = hasCompletedInitialPermissionFlow,
+                        initialNotificationFlowDone = hasCompletedInitialNotificationFlow,
+                        hasSetUsername = hasSetUsername,
+                        onRequestBlePermissions = handleBleCardTap,
+                        onRequestNotificationsPermission = handleNotificationsCardTap
                     )
 
                     if (isCallOverlayVisible) {

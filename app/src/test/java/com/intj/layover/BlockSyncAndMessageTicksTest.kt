@@ -315,4 +315,253 @@ class BlockSyncAndMessageTicksTest {
             outgoingDeliveryTickTint(MessageDeliveryStatus.SEEN) == Color.White
         )
     }
+
+    @Test
+    fun activeChatMatching_resolvesRotatedAliasesAndOnlineKeys_onlyWhenInForeground() {
+        val peerDevId = "dev_seen_active_peer_01"
+        val peerKey = LayoverBlePayloadEncoder.getInstanceIdHex(peerDevId)
+        val oldMac = "44:55:66:77:88:01"
+        val rotatedMac = "44:55:66:77:88:02"
+        val onlineAlias = "peer_online_112233445566"
+
+        val otherDevId = "dev_seen_other_peer_02"
+        val otherMac = "99:88:77:66:55:02"
+
+        PeerAliasRegistry.linkAliases(listOf(peerDevId, peerKey, oldMac, rotatedMac))
+        PeerAliasRegistry.linkAliases(listOf(otherDevId, otherMac))
+
+        // Immediate match when foreground ChatScreen is open on devId and message arrives via rotated MAC or 8-hex key
+        assertTrue(
+            LayoverAppRuntime.isPeerViewedInActiveChat(
+                isAppInForeground = true,
+                activeChatPeerId = peerDevId,
+                incomingPeerCandidates = listOf(rotatedMac)
+            )
+        )
+        assertTrue(
+            LayoverAppRuntime.isPeerViewedInActiveChat(
+                isAppInForeground = true,
+                activeChatPeerId = oldMac,
+                incomingPeerCandidates = listOf(peerKey)
+            )
+        )
+        // Match via shared online-key alias when MAC rotated before BLE alias link refreshed
+        assertTrue(
+            LayoverAppRuntime.isPeerViewedInActiveChat(
+                isAppInForeground = true,
+                activeChatPeerId = peerDevId,
+                incomingPeerCandidates = listOf("AA:11:22:33:44:55"),
+                activeChatExtraAliases = listOf(onlineAlias),
+                incomingExtraAliases = listOf(onlineAlias)
+            )
+        )
+        // Backgrounded app or null activeChat must NEVER auto-mark seen
+        assertFalse(
+            LayoverAppRuntime.isPeerViewedInActiveChat(
+                isAppInForeground = false,
+                activeChatPeerId = peerDevId,
+                incomingPeerCandidates = listOf(peerDevId, rotatedMac)
+            )
+        )
+        assertFalse(
+            LayoverAppRuntime.isPeerViewedInActiveChat(
+                isAppInForeground = true,
+                activeChatPeerId = null,
+                incomingPeerCandidates = listOf(peerDevId)
+            )
+        )
+        // Unrelated peer must never match activeChat
+        assertFalse(
+            LayoverAppRuntime.isPeerViewedInActiveChat(
+                isAppInForeground = true,
+                activeChatPeerId = peerDevId,
+                incomingPeerCandidates = listOf(otherDevId, otherMac)
+            )
+        )
+    }
+
+    @Test
+    fun collectUnseenIncomingMessageIds_collectsAllAcrossRotatedAliasBuckets_inChronologicalOrder() {
+        val peerDevId = "dev_batch_seen_peer_03"
+        val oldMac = "12:34:56:78:9A:01"
+        val rotatedMac = "12:34:56:78:9A:02"
+        val otherPeer = "dev_unrelated_peer_04"
+
+        // Create 28 unseen incoming messages spread across rotated alias buckets to verify >25 batching
+        val oldBucketMessages = (1..15).map { idx ->
+            ChatMessage(
+                id = "msg_in_$idx",
+                senderId = oldMac,
+                text = "Incoming $idx",
+                isOutgoing = false,
+                timestampMillis = 1_764_400_000_000L + idx * 1_000L
+            )
+        } + listOf(
+            // Outgoing message (must be excluded)
+            ChatMessage(
+                id = "msg_out_1",
+                senderId = "user",
+                text = "My reply",
+                isOutgoing = true,
+                timestampMillis = 1_764_400_016_000L
+            ),
+            // Missed calls (must be excluded from MESSAGE_SEEN)
+            ChatMessage(
+                id = "missed_call_voice_1",
+                senderId = peerDevId,
+                text = "Missed voice call",
+                isOutgoing = false,
+                timestampMillis = 1_764_400_017_000L,
+                messageType = com.intj.layover.model.ChatMessageType.MISSED_VOICE_CALL
+            ),
+            ChatMessage(
+                id = "missed_call_video_1",
+                senderId = peerDevId,
+                text = "Missed video call",
+                isOutgoing = false,
+                timestampMillis = 1_764_400_018_000L,
+                messageType = com.intj.layover.model.ChatMessageType.MISSED_VIDEO_CALL
+            )
+        )
+
+        val rotatedBucketMessages = (16..28).map { idx ->
+            ChatMessage(
+                id = "msg_in_$idx",
+                senderId = rotatedMac,
+                text = "Incoming $idx",
+                isOutgoing = false,
+                timestampMillis = 1_764_400_000_000L + idx * 1_000L
+            )
+        } + listOf(
+            // Duplicate of msg_in_15 under rotated bucket (must be deduplicated)
+            ChatMessage(
+                id = "msg_in_15",
+                senderId = peerDevId,
+                text = "Incoming 15",
+                isOutgoing = false,
+                timestampMillis = 1_764_400_015_000L
+            ),
+            // Incoming photo message (must be included)
+            ChatMessage(
+                id = "photo_ph_seen_01",
+                senderId = peerDevId,
+                text = "",
+                isOutgoing = false,
+                timestampMillis = 1_764_400_029_000L,
+                photoAttachment = PhotoAttachment(
+                    transferId = "ph_seen_01",
+                    fileSizeBytes = 120_000L,
+                    state = PhotoTransferState.AVAILABLE
+                )
+            )
+        )
+
+        val unrelatedMessages = listOf(
+            ChatMessage(
+                id = "msg_other_peer",
+                senderId = otherPeer,
+                text = "Different chat",
+                isOutgoing = false,
+                timestampMillis = 1_764_400_000_500L
+            )
+        )
+
+        val chatMessages = mapOf(
+            oldMac to oldBucketMessages,
+            rotatedMac to rotatedBucketMessages,
+            otherPeer to unrelatedMessages
+        )
+
+        val alreadySent = setOf("msg_in_1", "msg_in_2")
+        val collected = LayoverAppRuntime.collectUnseenIncomingMessageIds(
+            chatMessages = chatMessages,
+            peerAliases = setOf(peerDevId, oldMac, rotatedMac),
+            alreadySentSeenAckIds = alreadySent
+        )
+
+        val expected = (3..28).map { "msg_in_$it" } + "photo_ph_seen_01"
+        assertEquals(expected, collected)
+        // Verify chunking by 25 preserves all 27 IDs across 2 batches without dropping older ones
+        val batches = collected.chunked(25)
+        assertEquals(2, batches.size)
+        assertEquals(25, batches[0].size)
+        assertEquals(2, batches[1].size)
+    }
+
+    @Test
+    fun preserveHighestDeliveryStatuses_preventsStaleUiDowngrades_appliesCachedSeen_andRespectsDeletions() {
+        val peerDevId = "dev_monotonic_peer_05"
+        val rotatedMac = "AA:BB:CC:DD:EE:05"
+        val onlineKeyBucket = "peer_online_abcdef123456"
+
+        val msg1Seen = ChatMessage(
+            id = "msg_m1",
+            senderId = "user",
+            text = "First",
+            isOutgoing = true,
+            timestampMillis = 1_764_500_001_000L,
+            deliveryStatus = MessageDeliveryStatus.SEEN,
+            deliveredAtMillis = 1_764_500_002_000L,
+            seenAtMillis = 1_764_500_003_000L
+        )
+        val msg2Deleted = ChatMessage(
+            id = "msg_m2_deleted",
+            senderId = "user",
+            text = "To be deleted",
+            isOutgoing = true,
+            timestampMillis = 1_764_500_004_000L,
+            deliveryStatus = MessageDeliveryStatus.SEEN,
+            deliveredAtMillis = 1_764_500_005_000L,
+            seenAtMillis = 1_764_500_006_000L
+        )
+
+        val currentRuntimeMap = mapOf(
+            peerDevId to listOf(msg1Seen, msg2Deleted),
+            rotatedMac to listOf(msg1Seen, msg2Deleted)
+        )
+
+        // Stale Compose snapshot has msg_m1 still at SENT, omits deleted msg_m2_deleted,
+        // and adds newly sent msg_m3 whose SEEN receipt arrived early in highestStatusByMsgId.
+        val staleMsg1 = msg1Seen.copy(
+            deliveryStatus = MessageDeliveryStatus.SENT,
+            deliveredAtMillis = null,
+            seenAtMillis = null
+        )
+        val newMsg3 = ChatMessage(
+            id = "msg_m3_early_seen",
+            senderId = "user",
+            text = "Third",
+            isOutgoing = true,
+            timestampMillis = 1_764_500_007_000L,
+            deliveryStatus = MessageDeliveryStatus.SENDING
+        )
+        val incomingUiMap = mapOf(
+            peerDevId to listOf(staleMsg1, newMsg3),
+            rotatedMac to listOf(staleMsg1, newMsg3),
+            onlineKeyBucket to listOf(staleMsg1, newMsg3)
+        )
+
+        val merged = LayoverAppRuntime.preserveHighestDeliveryStatuses(
+            currentChatMessages = currentRuntimeMap,
+            incomingChatMessages = incomingUiMap,
+            highestStatusByMsgId = mapOf(
+                "msg_m3_early_seen" to (MessageDeliveryStatus.SEEN to 1_764_500_009_000L)
+            )
+        )
+
+        // All rotated alias buckets preserve SEEN on msg_m1 and promote msg_m3 to SEEN
+        listOf(peerDevId, rotatedMac, onlineKeyBucket).forEach { bucket ->
+            val list = merged[bucket]!!
+            assertEquals("Deleted message must not be resurrected in $bucket", 2, list.size)
+            val m1 = list.first { it.id == "msg_m1" }
+            assertEquals(MessageDeliveryStatus.SEEN, m1.deliveryStatus)
+            assertEquals(1_764_500_002_000L, m1.deliveredAtMillis)
+            assertEquals(1_764_500_003_000L, m1.seenAtMillis)
+
+            val m3 = list.first { it.id == "msg_m3_early_seen" }
+            assertEquals(MessageDeliveryStatus.SEEN, m3.deliveryStatus)
+            assertEquals(1_764_500_009_000L, m3.deliveredAtMillis)
+            assertEquals(1_764_500_009_000L, m3.seenAtMillis)
+        }
+    }
 }

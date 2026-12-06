@@ -1,10 +1,16 @@
 package com.intj.layover.ui.screens
 
+import android.Manifest
+import android.app.Activity
+import android.content.ContextWrapper
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.util.Log
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -38,6 +44,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Card
@@ -51,6 +58,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,7 +78,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.app.ActivityCompat
 import com.intj.layover.ble.BlePermissionHelper
+import com.intj.layover.ble.BleRecoveryAction
+import com.intj.layover.ble.ConnectionRequestPolicy
+import com.intj.layover.ble.NotificationRecoveryAction
+import com.intj.layover.ble.OnboardingPermissionPolicy
 import com.intj.layover.ble.PeerAliasRegistry
 import com.intj.layover.calling.MissedCallPolicy
 import com.intj.layover.calling.PeerSearchAndReconnectPolicy
@@ -195,13 +208,27 @@ private fun mergeCanonicalPeers(existing: NearbyPeer, incoming: NearbyPeer): Nea
         }
     ).firstOrNull { PeerDpCacheStore.isCroppedPeerDpPath(it) }
 
+    val bestDeclineCount = if (bestStatus == ConnectionStatus.ACCEPTED) {
+        0
+    } else {
+        maxOf(existing.declineCount, incoming.declineCount)
+    }
+    val effectiveStatus = if (bestStatus != ConnectionStatus.ACCEPTED &&
+        bestDeclineCount >= ConnectionRequestPolicy.MAX_DECLINES_BEFORE_LOCKOUT
+    ) {
+        ConnectionStatus.DECLINED
+    } else {
+        bestStatus
+    }
+
     return existing.copy(
         id = bestId,
         handle = bestHandle,
         displayName = bestName,
         gender = bestGender,
         age = bestAge,
-        status = bestStatus,
+        status = effectiveStatus,
+        declineCount = bestDeclineCount,
         onlineKey = incoming.onlineKey ?: existing.onlineKey,
         onlinePublicKey = incoming.onlinePublicKey ?: existing.onlinePublicKey,
         avatar = existing.avatar.copy(
@@ -284,6 +311,15 @@ fun PeopleAroundScreen(
     uiState: LayoverUiState,
     initialSearchActive: Boolean = false,
     blePermissionDeniedOrDismissed: Boolean = false,
+    hasBlePermissionsState: Boolean? = null,
+    hasNotificationsEnabledState: Boolean? = null,
+    isBlePermissionPromptOpen: Boolean = false,
+    isNotificationPermissionPromptOpen: Boolean = false,
+    initialBleFlowDone: Boolean? = null,
+    initialNotificationFlowDone: Boolean? = null,
+    hasSetUsername: Boolean? = null,
+    onRequestBlePermissions: (() -> Unit)? = null,
+    onRequestNotificationsPermission: (() -> Unit)? = null,
     onConnectPeer: (String) -> Unit,
     onOpenChat: (String) -> Unit,
     onReconnectByOnlineId: (String) -> Unit = {},
@@ -309,17 +345,51 @@ fun PeopleAroundScreen(
 
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var hasBlePermissions by remember {
-        mutableStateOf(BlePermissionHelper.hasAllRequiredPermissions(context))
+        mutableStateOf(hasBlePermissionsState ?: BlePermissionHelper.hasAllNearbyRecoveryPermissions(context))
+    }
+    var hasNotificationsEnabled by remember {
+        mutableStateOf(hasNotificationsEnabledState ?: BlePermissionHelper.hasNotificationPermission(context))
+    }
+    LaunchedEffect(hasBlePermissionsState) {
+        if (hasBlePermissionsState != null) {
+            hasBlePermissions = hasBlePermissionsState
+        }
+    }
+    LaunchedEffect(hasNotificationsEnabledState) {
+        if (hasNotificationsEnabledState != null) {
+            hasNotificationsEnabled = hasNotificationsEnabledState
+        }
     }
     androidx.compose.runtime.DisposableEffect(lifecycleOwner, uiState.nearbyPeers.size, uiState.diagnostics.discoveredPeersCount) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME || event == androidx.lifecycle.Lifecycle.Event.ON_START) {
-                hasBlePermissions = BlePermissionHelper.hasAllRequiredPermissions(context)
+                hasBlePermissions = BlePermissionHelper.hasAllNearbyRecoveryPermissions(context)
+                hasNotificationsEnabled = BlePermissionHelper.hasNotificationPermission(context)
             }
         }
-        hasBlePermissions = BlePermissionHelper.hasAllRequiredPermissions(context)
+        hasBlePermissions = BlePermissionHelper.hasAllNearbyRecoveryPermissions(context)
+        hasNotificationsEnabled = BlePermissionHelper.hasNotificationPermission(context)
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val fallbackBlePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val grantedNow = BlePermissionHelper.hasAllNearbyRecoveryPermissions(context)
+        hasBlePermissions = grantedNow
+        val prefsHandle = context.getSharedPreferences("layover_user_profile", android.content.Context.MODE_PRIVATE)
+        prefsHandle.edit()
+            .putBoolean("initial_permission_flow_done", true)
+            .putBoolean("ble_permission_prompt_open", false)
+            .putBoolean("ble_permission_denied_or_dismissed", !grantedNow)
+            .apply()
+    }
+
+    val fallbackNotificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        hasNotificationsEnabled = BlePermissionHelper.hasNotificationPermission(context)
     }
 
     if (showAboutDialog) {
@@ -354,15 +424,143 @@ fun PeopleAroundScreen(
     }
 
     val openSettingsAction: () -> Unit = onOpenAppSettings ?: {
-        val missingPerms = BlePermissionHelper.getRequiredPermissions().joinToString()
-        LayoverFileLogger.log("PeopleAroundScreen: opening app permission settings for missing BLE perms: $missingPerms")
-        Log.d("LayoverBLE", "PeopleAroundScreen: opening app permission settings for BLE perms: $missingPerms")
+        val missingPerms = BlePermissionHelper.getMissingNearbyRecoveryPermissions(context).joinToString()
+        LayoverFileLogger.log("BlePermissionRecoveryCard: opening App Settings for permanently denied Nearby/BLE perms: $missingPerms")
+        Log.d("LayoverBLE", "BlePermissionRecoveryCard: opening App Settings for permanently denied Nearby/BLE perms: $missingPerms")
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
     }
+
+    val bleRecoveryAction: () -> Unit = onRequestBlePermissions ?: {
+        val prefsHandle = context.getSharedPreferences("layover_user_profile", android.content.Context.MODE_PRIVATE)
+        val missingNearbyPerms = BlePermissionHelper.getMissingNearbyRecoveryPermissions(context)
+        val hasAllNearby = missingNearbyPerms.isEmpty()
+        val missingIncludesNeverRequestedWifi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            missingNearbyPerms.contains(Manifest.permission.NEARBY_WIFI_DEVICES) &&
+            !prefsHandle.getBoolean("wifi_hotspot_permission_requested_v1", false)
+        val alreadyRequested = !missingIncludesNeverRequestedWifi && (
+            prefsHandle.getBoolean("initial_permission_flow_done", false) ||
+                prefsHandle.getBoolean("ble_permission_denied_or_dismissed", false)
+            )
+        val activity = generateSequence(context) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>()
+            .firstOrNull()
+        val shouldShowAnyRationale = activity != null && missingNearbyPerms.any { perm ->
+            ActivityCompat.shouldShowRequestPermissionRationale(activity, perm)
+        }
+        when (
+            OnboardingPermissionPolicy.resolveBleRecoveryTapAction(
+                hasAllBlePermissions = hasAllNearby,
+                alreadyRequestedRuntimePermissions = alreadyRequested,
+                shouldShowAnyRationale = shouldShowAnyRationale
+            )
+        ) {
+            BleRecoveryAction.NONE -> {
+                hasBlePermissions = true
+            }
+            BleRecoveryAction.REQUEST_RUNTIME_PERMISSIONS -> {
+                val permsToRequest = if (missingNearbyPerms.isNotEmpty()) {
+                    missingNearbyPerms
+                } else {
+                    BlePermissionHelper.getNearbyRecoveryPermissions()
+                }
+                LayoverFileLogger.log(
+                    "BlePermissionRecoveryCard: requesting missing Nearby/BLE runtime permissions: ${permsToRequest.joinToString()}"
+                )
+                Log.d(
+                    "LayoverBLE",
+                    "BlePermissionRecoveryCard: requesting missing Nearby/BLE runtime permissions: ${permsToRequest.joinToString()}"
+                )
+                prefsHandle.edit()
+                    .putBoolean("ble_permission_prompt_open", true)
+                    .putBoolean("wifi_hotspot_permission_requested_v1", true)
+                    .apply()
+                fallbackBlePermissionLauncher.launch(permsToRequest)
+            }
+            BleRecoveryAction.OPEN_APP_SETTINGS -> {
+                openSettingsAction()
+            }
+        }
+    }
+
+    val openNotificationSettingsFallback: () -> Unit = {
+        val notifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val detailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(notifIntent) }
+            .onFailure { context.startActivity(detailsIntent) }
+    }
+
+    val notificationsRecoveryAction: () -> Unit = onRequestNotificationsPermission ?: {
+        val prefsHandle = context.getSharedPreferences("layover_user_profile", android.content.Context.MODE_PRIVATE)
+        val postGranted = BlePermissionHelper.hasPostNotificationsRuntimePermission(context)
+        val enabledNow = BlePermissionHelper.areNotificationsEnabled(context)
+        val alreadyRequested = prefsHandle.getBoolean("notification_permission_requested", false)
+        val notifPerm = BlePermissionHelper.getNotificationPermissionOrNull()
+        val activity = generateSequence(context) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>()
+            .firstOrNull()
+        val shouldShowRationale = notifPerm != null && activity != null &&
+            ActivityCompat.shouldShowRequestPermissionRationale(activity, notifPerm)
+        when (
+            OnboardingPermissionPolicy.resolveNotificationRecoveryTapAction(
+                sdkInt = Build.VERSION.SDK_INT,
+                hasPostNotificationsPermission = postGranted,
+                areNotificationsEnabled = enabledNow,
+                alreadyRequestedRuntimePermission = alreadyRequested,
+                shouldShowRationale = shouldShowRationale
+            )
+        ) {
+            NotificationRecoveryAction.NONE -> {
+                hasNotificationsEnabled = true
+            }
+            NotificationRecoveryAction.REQUEST_RUNTIME_PERMISSION -> {
+                if (notifPerm != null) {
+                    prefsHandle.edit().putBoolean("notification_permission_requested", true).apply()
+                    fallbackNotificationLauncher.launch(notifPerm)
+                } else {
+                    openNotificationSettingsFallback()
+                }
+            }
+            NotificationRecoveryAction.OPEN_NOTIFICATION_SETTINGS -> {
+                openNotificationSettingsFallback()
+            }
+        }
+    }
+
+    val prefsHandle = remember(context) {
+        context.getSharedPreferences("layover_user_profile", android.content.Context.MODE_PRIVATE)
+    }
+    val resolvedBleFlowDone = initialBleFlowDone ?: prefsHandle.getBoolean("initial_permission_flow_done", false)
+    val resolvedNotificationFlowDone = initialNotificationFlowDone ?: (
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            prefsHandle.getBoolean("initial_notification_permission_flow_done", false) ||
+            prefsHandle.getBoolean("notification_permission_requested", false)
+        )
+    val resolvedHasSetUsername = hasSetUsername ?: (
+        uiState.userProfile.displayName.isNotBlank() || prefsHandle.getBoolean("username_set", false)
+        )
+    val pinnedCards = OnboardingPermissionPolicy.resolvePinnedPermissionCards(
+        hasBlePermissions = hasBlePermissions,
+        hasNotificationsEnabled = hasNotificationsEnabled,
+        isBlePromptOpen = isBlePermissionPromptOpen || prefsHandle.getBoolean("ble_permission_prompt_open", false),
+        isNotificationPromptOpen = isNotificationPermissionPromptOpen ||
+            prefsHandle.getBoolean("notification_permission_prompt_open", false),
+        initialBleFlowDone = resolvedBleFlowDone,
+        initialNotificationFlowDone = resolvedNotificationFlowDone,
+        bleDeniedOrDismissed = blePermissionDeniedOrDismissed ||
+            prefsHandle.getBoolean("ble_permission_denied_or_dismissed", false),
+        notificationsDeniedOrDismissed = prefsHandle.getBoolean("notification_permission_denied_or_dismissed", false),
+        hasSetUsername = resolvedHasSetUsername
+    )
 
     LayoverBackground {
         Column(
@@ -511,20 +709,23 @@ fun PeopleAroundScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(bottom = 16.dp)
             ) {
-                val currentBleGranted = BlePermissionHelper.hasAllRequiredPermissions(context)
-                hasBlePermissions = currentBleGranted
-                val prefsHandle = context.getSharedPreferences("layover_user_profile", android.content.Context.MODE_PRIVATE)
-                val prefsFlowDone = prefsHandle.getBoolean("initial_permission_flow_done", false)
-                val prefsDenied = prefsHandle.getBoolean("ble_permission_denied_or_dismissed", false)
-                val promptCurrentlyOpen = prefsHandle.getBoolean("ble_permission_prompt_open", false)
-                val shouldShowCard = !currentBleGranted && !promptCurrentlyOpen && (blePermissionDeniedOrDismissed || prefsDenied || prefsFlowDone)
-                if (shouldShowCard) {
+                if (pinnedCards.showBleCard) {
                     item(key = "ble_permission_recovery_card") {
                         LayoverFileLogger.logThrottled(
                             "people_around_ble_card",
-                            "PeopleAroundScreen: rendering pinned BLE permission recovery card in first-peer slot."
+                            "PeopleAroundScreen: rendering pinned BLE permission recovery card."
                         )
-                        BlePermissionRecoveryCard(onClick = openSettingsAction)
+                        BlePermissionRecoveryCard(onClick = bleRecoveryAction)
+                    }
+                }
+
+                if (pinnedCards.showNotificationsCard) {
+                    item(key = "notifications_permission_recovery_card") {
+                        LayoverFileLogger.logThrottled(
+                            "people_around_notifications_card",
+                            "PeopleAroundScreen: rendering pinned Notifications permission recovery card."
+                        )
+                        NotificationsPermissionRecoveryCard(onClick = notificationsRecoveryAction)
                     }
                 }
 
@@ -596,8 +797,22 @@ fun PeopleAroundScreen(
                             }
                         }
                     }
+                    val resolvedDeclineCount = remember(
+                        peer.declineCount,
+                        uiState.outgoingDeclineCountsByPeerKey,
+                        expandedPeerIds,
+                        peerStableAliases
+                    ) {
+                        val aliasCount = (expandedPeerIds + peerStableAliases)
+                            .mapNotNull { alias ->
+                                uiState.outgoingDeclineCountsByPeerKey[alias.trim().lowercase()]
+                            }
+                            .maxOrNull() ?: 0
+                        maxOf(peer.declineCount, aliasCount)
+                    }
                     PeerListItemCard(
                         peer = peer,
+                        declineCount = resolvedDeclineCount,
                         isBlocked = isBlocked,
                         isBlockedByPeer = isBlockedByPeer,
                         isMuted = isMuted,
@@ -633,8 +848,8 @@ fun BlePermissionRecoveryCard(
         modifier = Modifier
             .fillMaxWidth()
             .clickable {
-                LayoverFileLogger.log("BlePermissionRecoveryCard clicked -> opening App Settings.")
-                Log.d("LayoverBLE", "BlePermissionRecoveryCard clicked -> opening App Settings.")
+                LayoverFileLogger.log("BlePermissionRecoveryCard clicked.")
+                Log.d("LayoverBLE", "BlePermissionRecoveryCard clicked.")
                 onClick()
             },
         colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
@@ -666,7 +881,59 @@ fun BlePermissionRecoveryCard(
             Spacer(modifier = Modifier.width(14.dp))
 
             Text(
-                text = "The app needs Nearby Devices permission to discover devices and send and receive media.",
+                text = OnboardingPermissionPolicy.BLE_PERMISSION_CARD_MESSAGE,
+                color = colors.lightText,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 14.sp,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+fun NotificationsPermissionRecoveryCard(
+    onClick: () -> Unit
+) {
+    val colors = LayoverTheme.colors
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable {
+                LayoverFileLogger.log("NotificationsPermissionRecoveryCard clicked.")
+                Log.d("LayoverBLE", "NotificationsPermissionRecoveryCard clicked.")
+                onClick()
+            },
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.5.dp, colors.cyanPrimary.copy(alpha = 0.7f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .background(colors.incomingBubble)
+                    .border(1.5.dp, colors.cyanPrimary, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.NotificationsOff,
+                    contentDescription = null,
+                    tint = colors.cyanPrimary,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(14.dp))
+
+            Text(
+                text = OnboardingPermissionPolicy.NOTIFICATIONS_PERMISSION_CARD_MESSAGE,
                 color = colors.lightText,
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 14.sp,
@@ -756,6 +1023,7 @@ private fun OnlineIdReconnectCard(
 @Composable
 fun PeerListItemCard(
     peer: NearbyPeer,
+    declineCount: Int = peer.declineCount,
     isBlocked: Boolean,
     isBlockedByPeer: Boolean = false,
     isMuted: Boolean,
@@ -771,7 +1039,13 @@ fun PeerListItemCard(
     onToggleMute: () -> Unit
 ) {
     val colors = LayoverTheme.colors
-    val isChatAllowed = peer.status == ConnectionStatus.ACCEPTED || isBlocked || isBlockedByPeer
+    val requesterPillState = remember(peer.status, declineCount) {
+        ConnectionRequestPolicy.resolveRequesterPillState(
+            status = peer.status,
+            declineCount = declineCount
+        )
+    }
+    val isChatAllowed = requesterPillState.effectiveStatus == ConnectionStatus.ACCEPTED || isBlocked || isBlockedByPeer
     var showEnlargedAvatar by remember(peer.id) { mutableStateOf(false) }
     val formattedPeerName = remember(peer.displayName, peer.age, peer.gender) {
         formatPeerNameWithBadge(peer.displayName, peer.age, peer.gender)
@@ -1004,6 +1278,16 @@ fun PeerListItemCard(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
+                        requesterPillState.secondChanceSubtext != null -> {
+                            Text(
+                                text = requesterPillState.secondChanceSubtext,
+                                color = colors.mutedText,
+                                fontSize = 12.sp,
+                                lineHeight = 15.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             }
@@ -1039,16 +1323,16 @@ fun PeerListItemCard(
                         )
                     }
                 } else {
-                    when (peer.status) {
+                    when (requesterPillState.effectiveStatus) {
                         ConnectionStatus.NONE -> {
                             Surface(
                                 modifier = Modifier.clickable { onConnect() },
-                                color = colors.cyanPrimary,
+                                color = Color(0xFF10B981),
                                 shape = RoundedCornerShape(20.dp)
                             ) {
                                 Text(
                                     text = "Request",
-                                    color = colors.darkBackground,
+                                    color = Color.White,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)

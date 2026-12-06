@@ -48,6 +48,7 @@ class NotificationEligibilityEvaluator(
             }
             expanded.add(trimmed)
             expanded.addAll(PeerAliasRegistry.resolveAliases(trimmed))
+            expanded.addAll(PeerAliasRegistry.resolveStableIdentifiers(trimmed))
         }
         return expanded
     }
@@ -80,7 +81,8 @@ class NotificationEligibilityEvaluator(
         blockedByPeerIds: Set<String>,
         mutedPeerIds: Set<String>,
         isAppInForeground: Boolean,
-        activeChatPeerId: String?
+        activeChatPeerId: String?,
+        activeChatExtraAliases: Collection<String?> = emptyList()
     ): NotificationDecision {
         if (!isSetupComplete || localDisplayName.isBlank()) {
             return NotificationDecision(false, NotificationDecisionReason.SETUP_INCOMPLETE)
@@ -114,7 +116,7 @@ class NotificationEligibilityEvaluator(
         }
 
         if (isAppInForeground && !activeChatPeerId.isNullOrBlank()) {
-            val activeAliases = expandIdentifiers(listOf(activeChatPeerId))
+            val activeAliases = expandIdentifiers(listOf(activeChatPeerId) + activeChatExtraAliases)
             val viewingSameChat = expandedSender.any { sender ->
                 activeAliases.any { active -> sender.equals(active, ignoreCase = true) }
             }

@@ -195,6 +195,29 @@ interface ChatMessageDao {
             "AND (deliveryStatus != 'SEEN' OR seenAtMillis IS NULL)"
     )
     suspend fun markMissedCallsSeenForPeerKeys(normalizedPeerKeys: List<String>, seenAtMillis: Long)
+
+    @Query(
+        "UPDATE chat_messages SET " +
+            "deliveryStatus = 'SEEN', " +
+            "deliveredAtMillis = COALESCE(deliveredAtMillis, :eventTimestampMillis), " +
+            "seenAtMillis = COALESCE(seenAtMillis, :eventTimestampMillis) " +
+            "WHERE id IN (:messageIds) AND isOutgoing = 1"
+    )
+    suspend fun markOutgoingMessagesSeen(messageIds: List<String>, eventTimestampMillis: Long)
+
+    @Query(
+        "UPDATE chat_messages SET " +
+            "deliveryStatus = 'DELIVERED', " +
+            "deliveredAtMillis = COALESCE(deliveredAtMillis, :eventTimestampMillis) " +
+            "WHERE id IN (:messageIds) AND isOutgoing = 1 AND deliveryStatus NOT IN ('DELIVERED', 'SEEN')"
+    )
+    suspend fun markOutgoingMessagesDelivered(messageIds: List<String>, eventTimestampMillis: Long)
+
+    @Query(
+        "UPDATE chat_messages SET deliveryStatus = 'SENT' " +
+            "WHERE id IN (:messageIds) AND isOutgoing = 1 AND deliveryStatus = 'SENDING'"
+    )
+    suspend fun markOutgoingMessagesSent(messageIds: List<String>)
 }
 
 @Dao
