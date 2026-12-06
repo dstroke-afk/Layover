@@ -69,6 +69,9 @@ class BleDiscoveryManager(
     private var advertiseCallback: AdvertiseCallback? = null
     private var scanCallback: ScanCallback? = null
 
+    @Volatile
+    var onPeerScanActivity: ((peerId: String, macAddress: String, displayName: String) -> Boolean)? = null
+
     init {
         startPruningTask()
     }
@@ -122,8 +125,30 @@ class BleDiscoveryManager(
         }
     }
 
-    fun getDiscoveredDeviceRecord(peerId: String): DiscoveredPeerRecord? {
-        val aliases = PeerAliasRegistry.resolveAliases(peerId) + peerId
+    fun getDiscoveredDeviceRecord(
+        peerId: String,
+        extraAliases: Collection<String> = emptyList()
+    ): DiscoveredPeerRecord? {
+        val aliases = LinkedHashSet<String>()
+        fun addWithDerived(raw: String) {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return
+            aliases.add(clean)
+            if (clean.startsWith("dev_", ignoreCase = true)) {
+                aliases.add(LayoverBlePayloadEncoder.getInstanceIdHex(clean))
+            }
+            PeerAliasRegistry.resolveAliases(clean).forEach { alias ->
+                val trimmed = alias.trim()
+                if (trimmed.isNotEmpty()) {
+                    aliases.add(trimmed)
+                    if (trimmed.startsWith("dev_", ignoreCase = true)) {
+                        aliases.add(LayoverBlePayloadEncoder.getInstanceIdHex(trimmed))
+                    }
+                }
+            }
+        }
+        addWithDerived(peerId)
+        extraAliases.forEach { addWithDerived(it) }
         val matchingRecords = peerMap.entries.filter { (mapKey, record) ->
             aliases.any { key ->
                 mapKey.equals(key, ignoreCase = true) ||
@@ -138,8 +163,11 @@ class BleDiscoveryManager(
         return matchingRecords.maxByOrNull { it.lastSeenTimestamp }
     }
 
-    fun getDiscoveredDevice(peerId: String): BluetoothDevice? {
-        return getDiscoveredDeviceRecord(peerId)?.device
+    fun getDiscoveredDevice(
+        peerId: String,
+        extraAliases: Collection<String> = emptyList()
+    ): BluetoothDevice? {
+        return getDiscoveredDeviceRecord(peerId, extraAliases)?.device
     }
 
     fun findDiscoveredPeer(peerId: String): NearbyPeer? {
@@ -531,7 +559,15 @@ class BleDiscoveryManager(
                 "DiscoveredTotal=${_discoveredPeers.value.size}"
         )
 
-        maybeFetchAvatar(result.device, mapKey)
+        val skipAvatarForOutboxChat = onPeerScanActivity?.invoke(updatedPeer.id, macAddress, resolvedName) == true
+        if (!skipAvatarForOutboxChat) {
+            maybeFetchAvatar(result.device, mapKey)
+        } else {
+            LayoverFileLogger.logThrottled(
+                "skip_avatar_outbox_$mapKey",
+                "Prioritizing chat GATT connect for pending outbox over avatar probe: Key=$mapKey ($macAddress)"
+            )
+        }
     }
 
     fun invalidateAvatarCache(key: String) {

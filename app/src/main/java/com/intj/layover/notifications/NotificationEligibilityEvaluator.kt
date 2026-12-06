@@ -82,12 +82,13 @@ class NotificationEligibilityEvaluator(
         mutedPeerIds: Set<String>,
         isAppInForeground: Boolean,
         activeChatPeerId: String?,
-        activeChatExtraAliases: Collection<String?> = emptyList()
+        activeChatExtraAliases: Collection<String?> = emptyList(),
+        requireBluetoothEnabled: Boolean = true
     ): NotificationDecision {
         if (!isSetupComplete || localDisplayName.isBlank()) {
             return NotificationDecision(false, NotificationDecisionReason.SETUP_INCOMPLETE)
         }
-        if (!isBluetoothEnabled) {
+        if (requireBluetoothEnabled && !isBluetoothEnabled) {
             return NotificationDecision(false, NotificationDecisionReason.BLUETOOTH_OFF)
         }
         if (!hasNotificationPermission) {

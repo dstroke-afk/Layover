@@ -761,6 +761,10 @@ class GattSessionManager(
             LayoverFileLogger.log("GATT Client connect to ${client.device?.address} appears stalled (${elapsed}ms); allowing reconnect.")
             return false
         }
+        if (elapsed > 12_000L) {
+            LayoverFileLogger.log("GATT Client setup to ${client.device?.address} appears stalled (${elapsed}ms, connected=$isClientConnected); allowing reconnect.")
+            return false
+        }
         return true
     }
 
@@ -768,9 +772,12 @@ class GattSessionManager(
         val expanded = PeerAliasRegistry.resolveAliases(macAddress) +
             PeerAliasRegistry.resolveAliases(peerKey) +
             setOf(macAddress, peerKey)
+        val hasLiveSessionOrConnect = _isGattReady.value || isClientConnecting() || serverHasSubscribedClient
         val activeAddresses = buildSet {
             activeGattClient?.device?.address?.let { add(it) }
-            connectedDevice?.address?.let { add(it) }
+            if (hasLiveSessionOrConnect) {
+                connectedDevice?.address?.let { add(it) }
+            }
             synchronized(subscribedClients) {
                 subscribedClients.forEach { add(it.address) }
             }
@@ -1380,6 +1387,7 @@ class GattSessionManager(
                         _isGattReady.value = true
                         flushQueue()
                     } else {
+                        connectedDevice = null
                         _isGattReady.value = false
                         setConnectionState(RfcommConnectionState.DISCONNECTED)
                     }
@@ -1402,6 +1410,7 @@ class GattSessionManager(
                         _isGattReady.value = true
                         flushQueue()
                     } else {
+                        connectedDevice = null
                         _isGattReady.value = false
                         setConnectionState(RfcommConnectionState.FAILED, "GATT status $status")
                     }
@@ -1595,11 +1604,59 @@ class GattSessionManager(
 
         try {
             bluetoothAdapter?.cancelDiscovery()
-            activeGattClient = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val createdClient = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 device.connectGatt(context, false, clientCallback, BluetoothDevice.TRANSPORT_LE)
             } else {
                 @Suppress("DEPRECATION")
                 device.connectGatt(context, false, clientCallback)
+            }
+            activeGattClient = createdClient
+            if (createdClient != null) {
+                scope.launch {
+                    delay(10_000L)
+                    if (activeGattClient === createdClient && !isClientConnected) {
+                        LayoverFileLogger.logError(
+                            "GATT Client connect watchdog timeout (10s, not connected) for ${device.address}; closing stalled client."
+                        )
+                        resetClientReadinessFlags()
+                        activeGattClient = null
+                        writeCompletion?.complete(false)
+                        writeCompletion = null
+                        try {
+                            createdClient.disconnect()
+                            createdClient.close()
+                        } catch (_: Exception) {
+                        }
+                        if (!serverHasSubscribedClient) {
+                            connectedDevice = null
+                            _isGattReady.value = false
+                            setConnectionState(RfcommConnectionState.FAILED, "GATT client connect timeout")
+                        }
+                        onClientLinkClosed?.invoke(device.address, 133)
+                        return@launch
+                    }
+                    delay(5_000L)
+                    if (activeGattClient === createdClient && !(isClientNotificationsReady && isClientRxAvailable)) {
+                        LayoverFileLogger.logError(
+                            "GATT Client setup watchdog timeout (15s, notificationsReady=$isClientNotificationsReady, rx=$isClientRxAvailable) for ${device.address}; closing stalled client."
+                        )
+                        resetClientReadinessFlags()
+                        activeGattClient = null
+                        writeCompletion?.complete(false)
+                        writeCompletion = null
+                        try {
+                            createdClient.disconnect()
+                            createdClient.close()
+                        } catch (_: Exception) {
+                        }
+                        if (!serverHasSubscribedClient) {
+                            connectedDevice = null
+                            _isGattReady.value = false
+                            setConnectionState(RfcommConnectionState.FAILED, "GATT client setup timeout")
+                        }
+                        onClientLinkClosed?.invoke(device.address, 133)
+                    }
+                }
             }
         } catch (e: Exception) {
             LayoverFileLogger.logError("Exception connecting GATT client", e)
@@ -1611,6 +1668,7 @@ class GattSessionManager(
                 _isGattReady.value = true
                 flushQueue()
             } else {
+                connectedDevice = null
                 setConnectionState(RfcommConnectionState.FAILED, e.message)
                 _isGattReady.value = false
             }

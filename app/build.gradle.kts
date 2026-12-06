@@ -43,7 +43,12 @@ android {
         buildConfigField(
             "String",
             "LAYOVER_SIGNALING_URL",
-            quoteForBuildConfig(localProp("layover.signaling.url", ""))
+            quoteForBuildConfig(
+                localProp(
+                    "layover.signaling.url",
+                    "wss://representatives-viewer-tomato-activities.trycloudflare.com"
+                )
+            )
         )
         buildConfigField(
             "String",

@@ -99,6 +99,7 @@ class BleProximityService : Service() {
         }
 
         runtime.startDiscoveryIfEligible()
+        runtime.onProximityServiceActive()
         LayoverFileLogger.log("BleProximityService active in foreground (START_STICKY).")
         return START_STICKY
     }

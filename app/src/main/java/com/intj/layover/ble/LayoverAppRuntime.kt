@@ -16,15 +16,20 @@ import com.intj.layover.calling.CallMediaType
 import com.intj.layover.calling.DialTargetValidationResult
 import com.intj.layover.calling.MissedCallEvent
 import com.intj.layover.calling.MissedCallPolicy
+import com.intj.layover.calling.OnlineChatCrypto
+import com.intj.layover.calling.OnlineChatEnvelopeKind
+import com.intj.layover.calling.OnlineChatPlaintextPayload
 import com.intj.layover.calling.OnlineIdentity
 import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.calling.OnlineVoiceCallController
 import com.intj.layover.calling.PeerSearchAndReconnectPolicy
+import com.intj.layover.calling.SignalingEvent
 import com.intj.layover.calling.VoiceCallE2eeHandshake
 import com.intj.layover.calling.VoiceCallPhase
 import com.intj.layover.data.ChatMessageEntity
 import com.intj.layover.data.KnownPeerEntity
 import com.intj.layover.data.LayoverDatabase
+import com.intj.layover.data.PendingOutboxEntity
 import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.ChatMessage
 import com.intj.layover.model.ChatMessageType
@@ -48,12 +53,15 @@ import com.intj.layover.wifi.PeerDpCacheStore
 import com.intj.layover.wifi.WifiPhotoTransferManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -534,6 +542,46 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             return sanitizedCurrent
         }
 
+        /**
+         * Resolves whether any of [candidateAliases] matches the local user's [mutedPeerIds],
+         * expanding across all linked stable/rotating peer aliases via [PeerAliasRegistry].
+         */
+        internal fun isPeerMutedByAliases(
+            candidateAliases: Collection<String?>,
+            mutedPeerIds: Set<String>
+        ): Boolean {
+            if (mutedPeerIds.isEmpty()) return false
+            val expandedCandidates = LinkedHashSet<String>()
+            fun addExpanded(raw: String?) {
+                val clean = raw?.trim()?.takeIf {
+                    it.isNotEmpty() && !it.equals("00000000", ignoreCase = true) && !it.equals("user", ignoreCase = true)
+                } ?: return
+                expandedCandidates.add(clean.lowercase())
+                PeerAliasRegistry.resolveAliases(clean).forEach { alias ->
+                    val trimmed = alias.trim()
+                    if (trimmed.isNotEmpty() && !trimmed.equals("00000000", ignoreCase = true) && !trimmed.equals("user", ignoreCase = true)) {
+                        expandedCandidates.add(trimmed.lowercase())
+                    }
+                }
+                PeerAliasRegistry.resolveStableIdentifiers(clean).forEach { stable ->
+                    expandedCandidates.add(stable.lowercase())
+                }
+            }
+            candidateAliases.forEach { addExpanded(it) }
+            if (expandedCandidates.isEmpty()) return false
+
+            for (mutedEntry in mutedPeerIds) {
+                val cleanMuted = mutedEntry.trim()
+                if (cleanMuted.isEmpty() || cleanMuted.equals("00000000", ignoreCase = true) || cleanMuted.equals("user", ignoreCase = true)) {
+                    continue
+                }
+                if (cleanMuted.lowercase() in expandedCandidates) return true
+                val expandedMuted = PeerAliasRegistry.resolveStableIdentifiers(cleanMuted)
+                if (expandedMuted.any { it.lowercase() in expandedCandidates }) return true
+            }
+            return false
+        }
+
         @Volatile
         private var instance: LayoverAppRuntime? = null
 
@@ -558,11 +606,22 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     val database: LayoverDatabase = LayoverDatabase.getInstance(appContext)
     private val chatMessageDao = database.chatMessageDao()
     private val knownPeerDao = database.knownPeerDao()
+    private val pendingOutboxDao = database.pendingOutboxDao()
     val wifiPhotoTransferManager: WifiPhotoTransferManager
     val onlineVoiceCallController: OnlineVoiceCallController
     val notificationEvaluator = NotificationEligibilityEvaluator()
     val unreadTracker = UnreadMessageTracker()
     val outgoingDeclineTracker = OutgoingConnectionDeclineTracker()
+
+    private val outboxInFlightTracker = OutboxInFlightTracker()
+    private val pendingOutboxPeerAliasesCache = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var outboxSweepJob: Job? = null
+    private data class SentOnlineAckRecord(
+        val entity: PendingOutboxEntity,
+        val sentAtMillis: Long
+    )
+    private val recentlySentOnlineAcks = ConcurrentHashMap<String, MutableList<SentOnlineAckRecord>>()
 
     private val peerOnlineKeyByAlias = ConcurrentHashMap<String, String>()
     private val peerDisplayNameByOnlineKey = ConcurrentHashMap<String, String>()
@@ -658,7 +717,12 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 pinPeerIdentityPublicKey(onlineKey, identityPubKeyB64)
             },
             onLocalIdentityReady = { identity -> handleLocalOnlineIdentityReady(identity) },
-            onMissedIncomingCall = { event -> recordMissedIncomingCall(event) }
+            onMissedIncomingCall = { event -> recordMissedIncomingCall(event) },
+            onOnlineChatEnvelope = { envelope -> handleIncomingOnlineChatEnvelope(envelope) },
+            onOnlineSignalFailed = { failed -> handleOnlineSignalFailed(failed) },
+            onSignalingRegistered = { _ ->
+                scheduleOutboxFlush(reason = "signaling_registered", immediate = true)
+            }
         )
 
         val savedDeviceId = prefs.getString("device_id", null) ?: run {
@@ -887,11 +951,48 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 "blocked=${savedBlocked.size}, muted=${savedMuted.size}, accepted=${acceptedPeerIds.size}"
         )
 
+        bleTransport.isPeerAcceptedProvider = { aliases ->
+            isPeerInAcceptedSet(*aliases.toTypedArray())
+        }
+        bleTransport.onBleChatDeliveryFallbackNeeded = { peerId, msgId, text ->
+            triggerOnlineChatFallbackAfterBleMiss(peerId = peerId, msgId = msgId, text = text)
+        }
+        bleTransport.onBleSessionReadyForPeer = { peerId ->
+            if (!peerId.isNullOrBlank()) {
+                outboxInFlightTracker.clearProactiveConnectCooldown(canonicalOutboxPeerKey(peerId))
+            }
+            scheduleOutboxFlush(reason = "ble_session_ready_${peerId ?: "any"}", immediate = true)
+        }
+        bleTransport.onClientConnectFailedForOutbox = { peerId, failedMac, status ->
+            val keySeed = peerId?.takeIf { it.isNotBlank() } ?: failedMac.orEmpty()
+            if (keySeed.isNotBlank()) {
+                val peerKey = canonicalOutboxPeerKey(keySeed)
+                val failures = outboxInFlightTracker.recordProactiveConnectFailure(
+                    canonicalPeerKey = peerKey,
+                    failedMac = failedMac,
+                    nowMillis = System.currentTimeMillis()
+                )
+                val nextCooldownMs = HybridMessagingPolicy.computeProactiveBleConnectCooldownMs(failures)
+                LayoverFileLogger.log(
+                    "Outbox proactive GATT connect failure recorded: peerKey=$peerKey, mac=$failedMac, " +
+                        "status=$status, consecutiveFailures=$failures, nextCooldownMs=$nextCooldownMs"
+                )
+            }
+        }
+        bleDiscoveryManager.onPeerScanActivity = { scannedPeerId, macAddress, displayName ->
+            handlePeerBleScanActivityForOutbox(
+                scannedPeerId = scannedPeerId,
+                macAddress = macAddress,
+                displayName = displayName
+            )
+        }
+
         registerBluetoothReceiver()
         wireTransportCollectors()
         hydrateHistoryAndKnownPeersFromRoom()
         // Phase 2 online WebRTC E2EE voice calling: restore/generate persisted online_key & register
         onlineVoiceCallController.syncUsernameAndConnect(if (usernameAlreadySet) savedName else "")
+        scheduleOutboxFlush(reason = "runtime_startup", immediate = true)
         _isRuntimeReady.value = true
     }
 
@@ -1404,11 +1505,29 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     ): Set<String> {
         val out = LinkedHashSet<String>()
         val candidateOnlineKeys = LinkedHashSet<String>()
+        fun addDerivedInstanceIdIfDev(id: String) {
+            if (id.startsWith("dev_", ignoreCase = true)) {
+                val instanceHex = LayoverBlePayloadEncoder.getInstanceIdHex(id)
+                if (instanceHex.isNotBlank()) {
+                    out.add(instanceHex)
+                    PeerAliasRegistry.resolveAliases(instanceHex).forEach { if (it.isNotBlank()) out.add(it) }
+                }
+            }
+        }
         fun addSeed(raw: String?) {
             val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return
             out.add(clean)
-            PeerAliasRegistry.resolveStableIdentifiers(clean).forEach { out.add(it) }
-            PeerAliasRegistry.resolveAliases(clean).forEach { if (it.isNotBlank()) out.add(it) }
+            addDerivedInstanceIdIfDev(clean)
+            PeerAliasRegistry.resolveStableIdentifiers(clean).forEach {
+                out.add(it)
+                addDerivedInstanceIdIfDev(it)
+            }
+            PeerAliasRegistry.resolveAliases(clean).forEach {
+                if (it.isNotBlank()) {
+                    out.add(it)
+                    addDerivedInstanceIdIfDev(it)
+                }
+            }
             peerOnlineKeyByAlias[clean.lowercase()]?.let { candidateOnlineKeys.add(it.lowercase()) }
         }
         addSeed(peerId)
@@ -1423,7 +1542,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 .filter { it.value.equals(onlineKey, ignoreCase = true) && PeerAliasRegistry.isStablePeerIdentifier(it.key) }
                 .forEach { alias ->
                     out.add(alias.key)
-                    PeerAliasRegistry.resolveStableIdentifiers(alias.key).forEach { out.add(it) }
+                    addDerivedInstanceIdIfDev(alias.key)
+                    PeerAliasRegistry.resolveStableIdentifiers(alias.key).forEach {
+                        out.add(it)
+                        addDerivedInstanceIdIfDev(it)
+                    }
                 }
         }
         return out
@@ -1510,15 +1633,68 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         }
     }
 
+    private fun isPeerMuted(
+        peerId: String,
+        matchedPeers: List<NearbyPeer> = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId),
+        extraAliases: Collection<String?> = emptyList()
+    ): Boolean {
+        val state = _uiState.value
+        if (state.mutedPeerIds.isEmpty()) return false
+        val candidates = LinkedHashSet<String>()
+        expandAllKnownAliasesForPeer(peerId, matchedPeers).forEach { candidates.add(it) }
+        matchedPeers.forEach { p ->
+            if (p.displayName.isNotBlank()) candidates.add(p.displayName)
+            p.onlineKey?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+        }
+        extraAliases.forEach { raw ->
+            raw?.trim()?.takeIf { it.isNotEmpty() }?.let { candidates.add(it) }
+        }
+        return isPeerMutedByAliases(candidates, state.mutedPeerIds)
+    }
+
+    private fun isPeerBlockedOrBlockedBy(
+        peerId: String,
+        matchedPeers: List<NearbyPeer> = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId),
+        extraAliases: Collection<String?> = emptyList()
+    ): Boolean {
+        val state = _uiState.value
+        val expanded = LinkedHashSet<String>().apply {
+            addAll(expandAllKnownAliasesForPeer(peerId, matchedPeers))
+            extraAliases.forEach { raw -> raw?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) } }
+        }
+        val stableIds = PeerAliasRegistry.resolveStableIdentifiers(expanded)
+        return PeerAliasRegistry.matchesBlocklist(stableIds, state.blockedPeerIds) ||
+            PeerAliasRegistry.matchesBlocklist(stableIds, state.blockedByPeerIds)
+    }
+
+    private fun resolvePeerOnlineKeyForPeer(
+        peerId: String,
+        matchedPeers: List<NearbyPeer> = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+    ): String? {
+        matchedPeers.firstNotNullOfOrNull { p ->
+            p.onlineKey?.trim()?.lowercase()?.takeIf { OnlineIdentityRules.isValidOnlineKey(it) }
+        }?.let { return it }
+        val expanded = expandAllKnownAliasesForPeer(peerId, matchedPeers)
+        lookupPeerOnlineKey(expanded)?.let { return it }
+        val clean = peerId.trim().lowercase()
+        if (clean.startsWith("peer_online_")) {
+            val extracted = clean.removePrefix("peer_online_")
+            if (OnlineIdentityRules.isValidOnlineKey(extracted)) return extracted
+        }
+        return null
+    }
+
     private fun sendPendingSeenAcksForChat(peerId: String) {
         val state = _uiState.value
         val matchedPeers = findAllMatchingPeers(state.nearbyPeers, peerId)
         val matchedPeer = matchedPeers.firstOrNull()
         val expandedAliases = expandAllKnownAliasesForPeer(peerId, matchedPeers)
-        val stableIds = PeerAliasRegistry.resolveStableIdentifiers(expandedAliases)
-        if (PeerAliasRegistry.matchesBlocklist(stableIds, state.blockedPeerIds) ||
-            PeerAliasRegistry.matchesBlocklist(stableIds, state.blockedByPeerIds)
-        ) {
+        val isBlocked = isPeerBlockedOrBlockedBy(peerId, matchedPeers)
+        val muted = isPeerMuted(peerId, matchedPeers)
+        if (HybridMessagingPolicy.shouldSuppressSeenAck(isPeerBlocked = isBlocked, isPeerMuted = muted)) {
+            if (muted) {
+                LayoverFileLogger.log("Suppressed MESSAGE_SEEN batch for muted peerId=$peerId")
+            }
             return
         }
         val chatAliases = LinkedHashSet<String>().apply {
@@ -1536,12 +1712,1100 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         if (unseenIncomingIds.isEmpty()) return
 
         val targetPeerId = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
+        val peerOnlineKey = resolvePeerOnlineKeyForPeer(targetPeerId, matchedPeers)
         for (batch in unseenIncomingIds.chunked(25)) {
-            val sent = bleTransport.sendMessageSeenAck(targetPeerId, batch)
-            if (sent) {
-                recordSentSeenAckMsgIds(batch)
+            sendSeenAckHybrid(
+                peerId = targetPeerId,
+                msgIds = batch,
+                preferredOnlineKey = peerOnlineKey
+            )
+        }
+    }
+
+    /**
+     * Hybrid outbound chat message dispatcher:
+     * 1. Persists the outgoing message to the durable Room outbox cache so it survives offline periods.
+     * 2. Uses BLE/GATT first whenever a live peer-matched GATT + E2EE session is ready.
+     * 3. Automatically falls back to E2EE Online delivery via `SignalingWS` when out of BLE range
+     *    or when BLE delivery times out/fails.
+     */
+    fun sendChatMessage(
+        peerId: String,
+        text: String,
+        msgId: String,
+        replyToText: String? = null
+    ) {
+        val cleanPeerId = peerId.trim()
+        val resolvedMsgId = msgId.trim().ifEmpty { "msg_${System.currentTimeMillis()}" }
+        if (cleanPeerId.isEmpty() || text.isBlank()) return
+
+        val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, cleanPeerId)
+        val matchedPeer = matchedPeers.firstOrNull()
+        if (isPeerBlockedOrBlockedBy(cleanPeerId, matchedPeers)) {
+            LayoverFileLogger.log("Hybrid sendChatMessage blocked for peerId=$cleanPeerId")
+            return
+        }
+
+        val routePeerId = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: cleanPeerId
+        val peerOnlineKey = resolvePeerOnlineKeyForPeer(routePeerId, matchedPeers)
+        val now = System.currentTimeMillis()
+
+        val outboxEntry = PendingOutboxEntity(
+            msgId = resolvedMsgId,
+            peerId = routePeerId,
+            peerOnlineKey = peerOnlineKey,
+            payloadType = OutboxPayloadType.CHAT_ENCRYPTED.name,
+            text = text,
+            replyToText = replyToText,
+            createdAtMillis = now,
+            attemptCount = 0,
+            lastAttemptAtMillis = 0L,
+            nextRetryAtMillis = now
+        )
+
+        val bleReady = bleTransport.isBleReadyForPeerChat(routePeerId)
+        val signalingReady = onlineVoiceCallController.isSignalingRegistered()
+        val route = HybridMessagingPolicy.selectInitialOutboundRoute(
+            isBleLiveReadyForPeer = bleReady,
+            hasPeerOnlineKey = !peerOnlineKey.isNullOrBlank(),
+            isSignalingRegistered = signalingReady
+        )
+
+        LayoverFileLogger.log(
+            "Hybrid sendChatMessage: msgId=$resolvedMsgId, peerId=$routePeerId, route=$route, " +
+                "bleReady=$bleReady, hasOnlineKey=${!peerOnlineKey.isNullOrBlank()}, signalingReady=$signalingReady"
+        )
+
+        scope.launch(Dispatchers.IO) {
+            runCatching { pendingOutboxDao.upsert(outboxEntry) }
+                .onFailure { LayoverFileLogger.logError("Outbox: failed to persist $resolvedMsgId", it) }
+            registerPendingOutboxAliases(routePeerId, peerOnlineKey, matchedPeers)
+
+            when (route) {
+                OutboundMessageRoute.BLE_PRIMARY -> {
+                    if (outboxInFlightTracker.tryMarkInFlight(resolvedMsgId, now)) {
+                        bleTransport.sendMessage(routePeerId, text, resolvedMsgId)
+                    }
+                    scheduleOutboxFlush(reason = "ble_primary_safety_net", immediate = false)
+                }
+
+                OutboundMessageRoute.ONLINE_FALLBACK -> {
+                    val sentOnline = if (outboxInFlightTracker.tryMarkInFlight(resolvedMsgId, now)) {
+                        tryDeliverOutboxItemOnline(outboxEntry).also { sent ->
+                            if (!sent) outboxInFlightTracker.clearInFlight(resolvedMsgId)
+                        }
+                    } else {
+                        false
+                    }
+                    if (!sentOnline) {
+                        onlineVoiceCallController.reconnectNow()
+                    }
+                    scheduleOutboxFlush(reason = "online_fallback_queued", immediate = false)
+                }
+
+                OutboundMessageRoute.QUEUE_OUTBOX -> {
+                    onlineVoiceCallController.reconnectNow()
+                    if (isBluetoothEnabled()) {
+                        val expandedAliases = expandAllKnownAliasesForPeer(routePeerId, matchedPeers)
+                        val peerKey = canonicalOutboxPeerKey(routePeerId, matchedPeers)
+                        val hasMac = bleTransport.getLatestDiscoveredMacForPeer(routePeerId, expandedAliases) != null
+                        if (HybridMessagingPolicy.shouldInitiateProactiveBleConnectForOutbox(
+                                hasPendingOutboxForPeer = true,
+                                isBleReadyForPeer = false,
+                                isClientConnecting = bleTransport.isClientConnecting(),
+                                isBluetoothEnabled = true,
+                                hasDiscoveredMacOrAlias = hasMac,
+                                nowMillis = now,
+                                lastConnectAttemptMillis = outboxInFlightTracker.lastProactiveConnectMillis(peerKey),
+                                consecutiveConnectFailures = outboxInFlightTracker.consecutiveProactiveConnectFailures(peerKey)
+                            )
+                        ) {
+                            outboxInFlightTracker.recordProactiveConnectAttempt(peerKey, now)
+                            if (bleTransport.initiateProactiveOutboxGattConnect(routePeerId, expandedAliases)) {
+                                launchProactiveOutboxHandshakeAndFlush(
+                                    routePeerId = routePeerId,
+                                    peerKey = peerKey,
+                                    reason = "queue_outbox_connected"
+                                )
+                            }
+                        }
+                    }
+                    scheduleOutboxFlush(reason = "offline_outbox_queued", immediate = false)
+                }
             }
         }
+    }
+
+    private fun triggerOnlineChatFallbackAfterBleMiss(peerId: String, msgId: String, text: String) {
+        val cleanMsgId = msgId.trim()
+        if (cleanMsgId.isEmpty()) return
+        outboxInFlightTracker.clearInFlight(cleanMsgId)
+        val existingRank = highestDeliveryStatusByMsgId[cleanMsgId]?.first?.let { deliveryStatusRank(it) } ?: -1
+        if (existingRank >= deliveryStatusRank(MessageDeliveryStatus.DELIVERED)) return
+
+        scope.launch(Dispatchers.IO) {
+            val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+            if (isPeerBlockedOrBlockedBy(peerId, matchedPeers)) return@launch
+            val routePeerId = matchedPeers.firstOrNull()?.id?.takeIf { it.isNotBlank() } ?: peerId
+            val peerOnlineKey = resolvePeerOnlineKeyForPeer(routePeerId, matchedPeers)
+            val existing = pendingOutboxDao.getAllPending().firstOrNull { it.msgId == cleanMsgId }
+            val entry = existing?.copy(
+                peerOnlineKey = existing.peerOnlineKey ?: peerOnlineKey
+            ) ?: PendingOutboxEntity(
+                msgId = cleanMsgId,
+                peerId = routePeerId,
+                peerOnlineKey = peerOnlineKey,
+                payloadType = OutboxPayloadType.CHAT_ENCRYPTED.name,
+                text = text,
+                replyToText = null,
+                createdAtMillis = System.currentTimeMillis(),
+                attemptCount = 0,
+                lastAttemptAtMillis = 0L,
+                nextRetryAtMillis = System.currentTimeMillis()
+            )
+            runCatching { pendingOutboxDao.upsert(entry) }
+            registerPendingOutboxAliases(routePeerId, entry.peerOnlineKey, matchedPeers)
+            LayoverFileLogger.log(
+                "Hybrid fallback: BLE unacknowledged for msgId=$cleanMsgId (peerId=$routePeerId); " +
+                    "attempting Online SignalingWS delivery (hasOnlineKey=${!entry.peerOnlineKey.isNullOrBlank()}, " +
+                    "signalingReady=${onlineVoiceCallController.isSignalingRegistered()})"
+            )
+            if (!entry.peerOnlineKey.isNullOrBlank() && onlineVoiceCallController.isSignalingRegistered()) {
+                val now = System.currentTimeMillis()
+                if (outboxInFlightTracker.tryMarkInFlight(cleanMsgId, now)) {
+                    val sent = tryDeliverOutboxItemOnline(entry)
+                    if (!sent) {
+                        outboxInFlightTracker.clearInFlight(cleanMsgId)
+                    }
+                }
+            } else {
+                onlineVoiceCallController.reconnectNow()
+            }
+            scheduleOutboxFlush(reason = "ble_fallback_trigger", immediate = false)
+        }
+    }
+
+    private fun sendDeliveredAckHybrid(
+        peerId: String,
+        msgIds: List<String>,
+        preferredOnlineKey: String? = null
+    ) {
+        val cleanIds = msgIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (peerId.isBlank() || cleanIds.isEmpty()) return
+        val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+        if (HybridMessagingPolicy.shouldSuppressDeliveredAck(isPeerBlockedOrBlockedBy(peerId, matchedPeers))) {
+            return
+        }
+        val routePeerId = matchedPeers.firstOrNull()?.id?.takeIf { it.isNotBlank() } ?: peerId
+        val peerOnlineKey = preferredOnlineKey?.trim()?.lowercase()?.takeIf { OnlineIdentityRules.isValidOnlineKey(it) }
+            ?: resolvePeerOnlineKeyForPeer(routePeerId, matchedPeers)
+
+        val bleReady = bleTransport.isBleReadyForPeerChat(routePeerId)
+        if (bleReady && bleTransport.sendMessageDeliveredAck(routePeerId, cleanIds)) {
+            return
+        }
+
+        val ackKey = "ack_del_${routePeerId.lowercase()}_${cleanIds.sorted().joinToString(",").hashCode()}"
+        val now = System.currentTimeMillis()
+        val entry = PendingOutboxEntity(
+            msgId = ackKey,
+            peerId = routePeerId,
+            peerOnlineKey = peerOnlineKey,
+            payloadType = OutboxPayloadType.MESSAGE_DELIVERED.name,
+            text = cleanIds.joinToString(","),
+            createdAtMillis = now,
+            nextRetryAtMillis = now
+        )
+        scope.launch(Dispatchers.IO) {
+            val sentOnline = if (!peerOnlineKey.isNullOrBlank() && onlineVoiceCallController.isSignalingRegistered()) {
+                tryDeliverOutboxItemOnline(entry)
+            } else {
+                false
+            }
+            if (!sentOnline) {
+                runCatching { pendingOutboxDao.upsert(entry) }
+                if (!bleReady && isBluetoothEnabled()) {
+                    bleTransport.sendMessageDeliveredAck(routePeerId, cleanIds)
+                }
+                scheduleOutboxFlush(reason = "delivered_ack_queued", immediate = false)
+            }
+        }
+    }
+
+    private fun sendSeenAckHybrid(
+        peerId: String,
+        msgIds: List<String>,
+        preferredOnlineKey: String? = null
+    ): Boolean {
+        val cleanIds = msgIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (peerId.isBlank() || cleanIds.isEmpty()) return false
+        val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+        val isBlocked = isPeerBlockedOrBlockedBy(peerId, matchedPeers)
+        val muted = isPeerMuted(peerId, matchedPeers)
+        if (HybridMessagingPolicy.shouldSuppressSeenAck(isPeerBlocked = isBlocked, isPeerMuted = muted)) {
+            if (muted) {
+                LayoverFileLogger.log("Suppressed hybrid MESSAGE_SEEN ACK for muted peerId=$peerId, msgIds=$cleanIds")
+            }
+            return false
+        }
+
+        val routePeerId = matchedPeers.firstOrNull()?.id?.takeIf { it.isNotBlank() } ?: peerId
+        val peerOnlineKey = preferredOnlineKey?.trim()?.lowercase()?.takeIf { OnlineIdentityRules.isValidOnlineKey(it) }
+            ?: resolvePeerOnlineKeyForPeer(routePeerId, matchedPeers)
+
+        val bleReady = bleTransport.isBleReadyForPeerChat(routePeerId)
+        if (bleReady && bleTransport.sendMessageSeenAck(routePeerId, cleanIds)) {
+            recordSentSeenAckMsgIds(cleanIds)
+            return true
+        }
+
+        val ackKey = "ack_seen_${routePeerId.lowercase()}_${cleanIds.sorted().joinToString(",").hashCode()}"
+        val now = System.currentTimeMillis()
+        val entry = PendingOutboxEntity(
+            msgId = ackKey,
+            peerId = routePeerId,
+            peerOnlineKey = peerOnlineKey,
+            payloadType = OutboxPayloadType.MESSAGE_SEEN.name,
+            text = cleanIds.joinToString(","),
+            createdAtMillis = now,
+            nextRetryAtMillis = now
+        )
+        scope.launch(Dispatchers.IO) {
+            val sentOnline = if (!peerOnlineKey.isNullOrBlank() && onlineVoiceCallController.isSignalingRegistered()) {
+                tryDeliverOutboxItemOnline(entry)
+            } else {
+                false
+            }
+            if (sentOnline) {
+                recordSentSeenAckMsgIds(cleanIds)
+            } else {
+                runCatching { pendingOutboxDao.upsert(entry) }
+                scheduleOutboxFlush(reason = "seen_ack_queued", immediate = false)
+            }
+        }
+        return true
+    }
+
+    private suspend fun tryDeliverOutboxItemOnline(item: PendingOutboxEntity): Boolean {
+        val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, item.peerId)
+        val isBlocked = isPeerBlockedOrBlockedBy(item.peerId, matchedPeers, listOf(item.peerOnlineKey))
+        val isSeenAck = item.payloadType == OutboxPayloadType.MESSAGE_SEEN.name
+        val isMuted = isSeenAck && isPeerMuted(item.peerId, matchedPeers, listOf(item.peerOnlineKey))
+        if (isBlocked || isMuted) {
+            runCatching { pendingOutboxDao.deleteByMsgId(item.msgId) }
+            return false
+        }
+
+        val peerOnlineKey = item.peerOnlineKey?.trim()?.lowercase()
+            ?.takeIf { OnlineIdentityRules.isValidOnlineKey(it) }
+            ?: resolvePeerOnlineKeyForPeer(item.peerId, matchedPeers)
+            ?: return false
+
+        val localIdentity = onlineVoiceCallController.getLocalOnlineIdentity() ?: return false
+        if (!onlineVoiceCallController.isSignalingRegistered()) return false
+
+        val peerPubKey = resolvePinnedIdentityKeyForOnlineKey(peerOnlineKey)
+        if (peerPubKey.isNullOrBlank()) {
+            LayoverFileLogger.log(
+                "Online chat: peer public key not pinned yet; sending ONLINE_KEY_EXCHANGE for msgId=${item.msgId}"
+            )
+            onlineVoiceCallController.sendOnlineChatEnvelope(
+                toOnlineKey = peerOnlineKey,
+                kind = OnlineChatEnvelopeKind.ONLINE_KEY_EXCHANGE,
+                msgId = "kex_${System.currentTimeMillis()}",
+                senderIdentityPublicKey = localIdentity.publicKeyBase64,
+                requestReply = true
+            )
+            val now = System.currentTimeMillis()
+            val nextAttempt = item.attemptCount + 1
+            runCatching {
+                pendingOutboxDao.upsert(
+                    item.copy(
+                        peerOnlineKey = peerOnlineKey,
+                        attemptCount = nextAttempt,
+                        lastAttemptAtMillis = now,
+                        nextRetryAtMillis = now + HybridMessagingPolicy.computeNextRetryDelayMs(nextAttempt)
+                    )
+                )
+            }
+            return false
+        }
+
+        val kind = when (item.payloadType) {
+            OutboxPayloadType.MESSAGE_DELIVERED.name -> OnlineChatEnvelopeKind.MESSAGE_DELIVERED
+            OutboxPayloadType.MESSAGE_SEEN.name -> OnlineChatEnvelopeKind.MESSAGE_SEEN
+            else -> OnlineChatEnvelopeKind.CHAT_ENCRYPTED
+        }
+
+        val plaintextJson = when (kind) {
+            OnlineChatEnvelopeKind.CHAT_ENCRYPTED -> {
+                val profile = _uiState.value.userProfile
+                OnlineChatCrypto.encodeChatPlaintextJson(
+                    OnlineChatPlaintextPayload(
+                        text = item.text,
+                        timestampMillis = item.createdAtMillis,
+                        replyToText = item.replyToText,
+                        senderDeviceId = profile.handle.ifBlank { null },
+                        senderDisplayName = profile.displayName.ifBlank { null }
+                    )
+                )
+            }
+            else -> {
+                val ids = item.text.split(",").map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                if (ids.isEmpty()) {
+                    runCatching { pendingOutboxDao.deleteByMsgId(item.msgId) }
+                    return false
+                }
+                OnlineChatCrypto.encodeAckMsgIdsJson(ids)
+            }
+        }
+
+        val encrypted = OnlineChatCrypto.encryptPayload(
+            kind = kind,
+            senderOnlineKey = localIdentity.onlineKey,
+            receiverOnlineKey = peerOnlineKey,
+            msgId = item.msgId,
+            peerIdentityPublicKeyBase64 = peerPubKey,
+            plaintext = plaintextJson
+        ) ?: return false
+
+        val sent = onlineVoiceCallController.sendOnlineChatEnvelope(
+            toOnlineKey = peerOnlineKey,
+            kind = kind,
+            msgId = item.msgId,
+            ephemeralPublicKey = encrypted.ephemeralPublicKeyBase64,
+            senderIdentityPublicKey = localIdentity.publicKeyBase64,
+            iv = encrypted.ivBase64,
+            ciphertext = encrypted.ciphertextBase64
+        )
+        val now = System.currentTimeMillis()
+        if (sent) {
+            LayoverFileLogger.log("Online chat sent ($kind): msgId=${item.msgId} -> peerId=${item.peerId}")
+            if (kind == OnlineChatEnvelopeKind.CHAT_ENCRYPTED) {
+                advanceOutgoingMessageDeliveryStatus(
+                    msgIds = listOf(item.msgId),
+                    newStatus = MessageDeliveryStatus.SENT
+                )
+                val nextAttempt = item.attemptCount + 1
+                runCatching {
+                    pendingOutboxDao.upsert(
+                        item.copy(
+                            peerOnlineKey = peerOnlineKey,
+                            attemptCount = nextAttempt,
+                            lastAttemptAtMillis = now,
+                            nextRetryAtMillis = now + HybridMessagingPolicy.computeNextRetryDelayMs(nextAttempt)
+                        )
+                    )
+                }
+            } else {
+                val bucket = recentlySentOnlineAcks.computeIfAbsent(peerOnlineKey) {
+                    java.util.Collections.synchronizedList(mutableListOf())
+                }
+                synchronized(bucket) {
+                    bucket.removeAll { (now - it.sentAtMillis) > 15_000L }
+                    bucket.add(SentOnlineAckRecord(item.copy(peerOnlineKey = peerOnlineKey), now))
+                }
+                runCatching { pendingOutboxDao.deleteByMsgId(item.msgId) }
+            }
+        } else {
+            val nextAttempt = item.attemptCount + 1
+            runCatching {
+                pendingOutboxDao.upsert(
+                    item.copy(
+                        peerOnlineKey = peerOnlineKey,
+                        attemptCount = nextAttempt,
+                        lastAttemptAtMillis = now,
+                        nextRetryAtMillis = now + HybridMessagingPolicy.computeNextRetryDelayMs(nextAttempt)
+                    )
+                )
+            }
+        }
+        return sent
+    }
+
+    private fun handleOnlineSignalFailed(event: SignalingEvent.SignalFailed) {
+        if (!event.isPeerOffline) return
+        val targetOnlineKey = event.to.trim().lowercase()
+        if (targetOnlineKey.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val recentAcks = recentlySentOnlineAcks.remove(targetOnlineKey)
+        if (!recentAcks.isNullOrEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                val snapshot = synchronized(recentAcks) { recentAcks.toList() }
+                snapshot.filter { (now - it.sentAtMillis) <= 15_000L }.forEach { rec ->
+                    val nextAttempt = rec.entity.attemptCount + 1
+                    runCatching {
+                        pendingOutboxDao.upsert(
+                            rec.entity.copy(
+                                attemptCount = nextAttempt,
+                                lastAttemptAtMillis = now,
+                                nextRetryAtMillis = now + HybridMessagingPolicy.computeNextRetryDelayMs(nextAttempt)
+                            )
+                        )
+                    }
+                }
+                scheduleOutboxFlush(reason = "peer_offline_ack_requeue", immediate = false)
+            }
+        }
+    }
+
+    private fun handleIncomingOnlineChatEnvelope(envelope: SignalingEvent.OnlineChatEnvelope) {
+        scope.launch(Dispatchers.IO) {
+            val fromOnlineKey = envelope.from.trim().lowercase()
+            if (!OnlineIdentityRules.isValidOnlineKey(fromOnlineKey)) return@launch
+
+            val localIdentity = onlineVoiceCallController.getLocalOnlineIdentity() ?: return@launch
+            if (fromOnlineKey.equals(localIdentity.onlineKey, ignoreCase = true)) return@launch
+
+            val canonicalPeerIdHint = "peer_online_$fromOnlineKey"
+            val existingPeers = _uiState.value.nearbyPeers.filter { peer ->
+                peer.onlineKey.equals(fromOnlineKey, ignoreCase = true) ||
+                    peer.id.equals(canonicalPeerIdHint, ignoreCase = true) ||
+                    peerOnlineKeyByAlias[peer.id.lowercase()].equals(fromOnlineKey, ignoreCase = true) ||
+                    peerOnlineKeyByAlias[peer.handle.lowercase()].equals(fromOnlineKey, ignoreCase = true)
+            }
+            val primaryPeerId = existingPeers.firstOrNull()?.id ?: canonicalPeerIdHint
+            if (isPeerBlockedOrBlockedBy(primaryPeerId, existingPeers, listOf(fromOnlineKey, canonicalPeerIdHint))) {
+                LayoverFileLogger.log("Dropped online chat envelope (${envelope.kind}) from blocked peer")
+                return@launch
+            }
+
+            // Pin or verify sender's EC P-256 identity key if attached
+            val incomingIdentityKey = envelope.senderIdentityPublicKey?.trim()?.takeIf { it.isNotEmpty() }
+            if (incomingIdentityKey != null) {
+                val canonicalIncoming = VoiceCallE2eeHandshake.decodeEcP256PublicKey(incomingIdentityKey)?.first
+                val existingPinned = resolvePinnedIdentityKeyForOnlineKey(fromOnlineKey)
+                if (canonicalIncoming != null) {
+                    if (existingPinned != null && existingPinned != canonicalIncoming) {
+                        LayoverFileLogger.logError(
+                            "Online chat E2EE: rejecting envelope (${envelope.kind}) due to mismatched pinned identity key"
+                        )
+                        return@launch
+                    } else if (existingPinned == null) {
+                        pinPeerIdentityPublicKey(fromOnlineKey, canonicalIncoming)
+                    }
+                }
+            }
+
+            if (envelope.kind.equals(OnlineChatEnvelopeKind.ONLINE_KEY_EXCHANGE, ignoreCase = true)) {
+                if (envelope.requestReply) {
+                    onlineVoiceCallController.sendOnlineChatEnvelope(
+                        toOnlineKey = fromOnlineKey,
+                        kind = OnlineChatEnvelopeKind.ONLINE_KEY_EXCHANGE,
+                        msgId = "kex_ack_${envelope.msgId}",
+                        senderIdentityPublicKey = localIdentity.publicKeyBase64,
+                        requestReply = false
+                    )
+                }
+                scheduleOutboxFlush(reason = "online_key_exchange", immediate = true)
+                return@launch
+            }
+
+            val localPrivKey = onlineVoiceCallController.getLocalSigningPrivateKeyBase64() ?: return@launch
+            val ephPub = envelope.ephemeralPublicKey ?: return@launch
+            val iv = envelope.iv ?: return@launch
+            val ct = envelope.ciphertext ?: return@launch
+
+            val decryptedJson = OnlineChatCrypto.decryptPayload(
+                kind = envelope.kind,
+                senderOnlineKey = fromOnlineKey,
+                receiverOnlineKey = localIdentity.onlineKey,
+                msgId = envelope.msgId,
+                localPrivateKeyBase64 = localPrivKey,
+                ephemeralPublicKeyBase64 = ephPub,
+                ivBase64 = iv,
+                ciphertextBase64 = ct
+            ) ?: run {
+                LayoverFileLogger.logError("Online chat E2EE: failed to decrypt ${envelope.kind} msgId=${envelope.msgId}")
+                return@launch
+            }
+
+            when (envelope.kind.uppercase()) {
+                OnlineChatEnvelopeKind.MESSAGE_DELIVERED -> {
+                    val ackedIds = OnlineChatCrypto.decodeAckMsgIdsJson(decryptedJson)
+                    if (ackedIds.isNotEmpty()) {
+                        LayoverFileLogger.log("Online MESSAGE_DELIVERED received: msgIds=$ackedIds")
+                        advanceOutgoingMessageDeliveryStatus(ackedIds, MessageDeliveryStatus.DELIVERED)
+                        outboxInFlightTracker.clearInFlight(ackedIds)
+                        runCatching { pendingOutboxDao.deleteByMsgIds(ackedIds) }
+                        bleTransport.markExternalMessagesAcknowledged(ackedIds)
+                        refreshPendingOutboxCacheFromDb()
+                    }
+                    scheduleOutboxFlush(reason = "peer_online_delivered_ack", immediate = true)
+                }
+
+                OnlineChatEnvelopeKind.MESSAGE_SEEN -> {
+                    val seenIds = OnlineChatCrypto.decodeAckMsgIdsJson(decryptedJson)
+                    if (seenIds.isNotEmpty()) {
+                        LayoverFileLogger.log("Online MESSAGE_SEEN received: msgIds=$seenIds")
+                        advanceOutgoingMessageDeliveryStatus(seenIds, MessageDeliveryStatus.SEEN)
+                        outboxInFlightTracker.clearInFlight(seenIds)
+                        runCatching { pendingOutboxDao.deleteByMsgIds(seenIds) }
+                        bleTransport.markExternalMessagesAcknowledged(seenIds)
+                        refreshPendingOutboxCacheFromDb()
+                    }
+                    scheduleOutboxFlush(reason = "peer_online_seen_ack", immediate = true)
+                }
+
+                OnlineChatEnvelopeKind.CHAT_ENCRYPTED -> {
+                    val payload = OnlineChatCrypto.decodeChatPlaintextJson(decryptedJson) ?: return@launch
+                    val senderAliasList = listOfNotNull(
+                        primaryPeerId,
+                        canonicalPeerIdHint,
+                        payload.senderDeviceId,
+                        existingPeers.firstOrNull()?.handle?.takeIf { it.isNotBlank() }
+                    ).distinct()
+                    PeerAliasRegistry.linkAliases(senderAliasList.filter { PeerAliasRegistry.isStablePeerIdentifier(it) })
+
+                    val resolvedPeer = existingPeers.firstOrNull()
+                        ?: PeerSearchAndReconnectPolicy.buildReconnectedPeer(
+                            normalizedOnlineKey = fromOnlineKey,
+                            displayNameOverride = payload.senderDisplayName
+                        ).copy(
+                            id = payload.senderDeviceId?.takeIf { PeerAliasRegistry.isStablePeerIdentifier(it) }
+                                ?: canonicalPeerIdHint,
+                            handle = payload.senderDeviceId?.takeIf { PeerAliasRegistry.isStablePeerIdentifier(it) }
+                                ?: canonicalPeerIdHint,
+                            onlinePublicKey = resolvePinnedIdentityKeyForOnlineKey(fromOnlineKey)
+                        )
+                    val routePeerId = resolvedPeer.id
+                    recordPeerOnlineKey(
+                        aliases = listOfNotNull(routePeerId, resolvedPeer.handle, payload.senderDeviceId, canonicalPeerIdHint),
+                        onlineKey = fromOnlineKey,
+                        displayName = resolvedPeer.displayName,
+                        onlinePublicKey = resolvePinnedIdentityKeyForOnlineKey(fromOnlineKey)
+                    )
+                    recordAcceptedPeer(routePeerId, resolvedPeer.handle, canonicalPeerIdHint)
+                    persistKnownPeerToRoom(resolvedPeer)
+
+                    val safeTs = if (payload.timestampMillis > 0L) payload.timestampMillis else System.currentTimeMillis()
+                    val incomingMsg = ChatMessage(
+                        id = envelope.msgId,
+                        senderId = routePeerId,
+                        text = payload.text,
+                        timestampLabel = formatMessageBubbleTimestamp(safeTs),
+                        isOutgoing = false,
+                        replyToText = payload.replyToText,
+                        timestampMillis = safeTs,
+                        deliveryStatus = MessageDeliveryStatus.DELIVERED
+                    )
+
+                    var insertedCount = 0
+                    _uiState.update { state ->
+                        val updatedPeers = if (existingPeers.isEmpty()) {
+                            canonicalDeduplicatePeers(state.nearbyPeers + resolvedPeer)
+                        } else {
+                            state.nearbyPeers
+                        }
+                        val targetKeys = LinkedHashSet<String>().apply {
+                            add(routePeerId)
+                            add(canonicalPeerIdHint)
+                            if (resolvedPeer.handle.isNotBlank()) add(resolvedPeer.handle)
+                            payload.senderDeviceId?.let { add(it) }
+                            addAll(expandAllKnownAliasesForPeer(routePeerId, listOf(resolvedPeer)))
+                        }
+                        val updatedMap = state.chatMessages.toMutableMap()
+                        updatedMap.keys.filter { existingKey ->
+                            targetKeys.any { target -> existingKey.equals(target, ignoreCase = true) }
+                        }.forEach { targetKeys.add(it) }
+
+                        for (key in targetKeys) {
+                            val list = updatedMap[key]?.toMutableList() ?: mutableListOf()
+                            if (list.none { it.id == incomingMsg.id }) {
+                                list.add(incomingMsg)
+                                list.sortBy { it.timestampMillis }
+                                updatedMap[key] = list
+                                insertedCount++
+                            }
+                        }
+                        if (insertedCount > 0) {
+                            persistChatHistory(updatedMap)
+                        }
+                        val unreadCandidates = listOfNotNull(
+                            routePeerId,
+                            canonicalPeerIdHint,
+                            resolvedPeer.handle,
+                            resolvedPeer.displayName,
+                            payload.senderDeviceId
+                        )
+                        val updatedUnread = unreadTracker.recordIncomingMessage(
+                            senderCandidates = unreadCandidates,
+                            messageId = incomingMsg.id,
+                            isAppInForeground = _isAppInForeground.value,
+                            activeChatPeerId = _activeChatPeerId.value
+                        )
+                        state.copy(
+                            nearbyPeers = updatedPeers,
+                            chatMessages = updatedMap,
+                            unreadCountsByPeerId = updatedUnread
+                        )
+                    }
+
+                    LayoverFileLogger.log(
+                        "Online CHAT_ENCRYPTED processed: peerId=$routePeerId, msgId=${incomingMsg.id}, insertedKeys=$insertedCount"
+                    )
+
+                    // Always send MESSAGE_DELIVERED (green tick) — even when muted
+                    sendDeliveredAckHybrid(
+                        peerId = routePeerId,
+                        msgIds = listOf(incomingMsg.id),
+                        preferredOnlineKey = fromOnlineKey
+                    )
+
+                    val matchedNow = findAllMatchingPeers(_uiState.value.nearbyPeers, routePeerId)
+                    val peerMuted = isPeerMuted(routePeerId, matchedNow, listOf(fromOnlineKey, canonicalPeerIdHint))
+                    if (isPeerCurrentlyViewedInChat(routePeerId, resolvedPeer)) {
+                        if (!peerMuted) {
+                            sendSeenAckHybrid(
+                                peerId = routePeerId,
+                                msgIds = listOf(incomingMsg.id),
+                                preferredOnlineKey = fromOnlineKey
+                            )
+                        } else {
+                            LayoverFileLogger.log("Suppressed online MESSAGE_SEEN for muted peerId=$routePeerId")
+                        }
+                        playIncomingChatChimeIfActive(
+                            peerId = routePeerId,
+                            matchedPeer = resolvedPeer,
+                            isOutgoing = false,
+                            isMissedCall = false,
+                            isDuplicate = insertedCount == 0
+                        )
+                    }
+
+                    val currentState = _uiState.value
+                    val senderCandidates = (listOfNotNull(
+                        routePeerId,
+                        canonicalPeerIdHint,
+                        resolvedPeer.handle,
+                        resolvedPeer.displayName,
+                        payload.senderDeviceId
+                    ) + expandAllKnownAliasesForPeer(routePeerId, matchedNow)).distinct()
+                    val activeChatAliases = _activeChatPeerId.value
+                        ?.let { expandAllKnownAliasesForPeer(it) }
+                        ?: emptySet()
+                    val decision = notificationEvaluator.evaluateIncomingMessage(
+                        isSetupComplete = _hasSetUsername.value,
+                        localDisplayName = currentState.userProfile.displayName,
+                        isBluetoothEnabled = isBluetoothEnabled(),
+                        hasNotificationPermission = LayoverNotificationManager.hasNotificationPermission(appContext),
+                        senderCandidates = senderCandidates,
+                        messageId = incomingMsg.id,
+                        peerStatus = resolvedPeer.status,
+                        acceptedPeerIds = acceptedPeerIds,
+                        blockedPeerIds = currentState.blockedPeerIds,
+                        blockedByPeerIds = currentState.blockedByPeerIds,
+                        mutedPeerIds = currentState.mutedPeerIds,
+                        isAppInForeground = _isAppInForeground.value,
+                        activeChatPeerId = _activeChatPeerId.value,
+                        activeChatExtraAliases = activeChatAliases,
+                        requireBluetoothEnabled = false
+                    )
+                    if (decision.shouldNotify) {
+                        LayoverNotificationManager.showIncomingMessageNotification(
+                            context = appContext,
+                            peerId = routePeerId,
+                            senderName = resolvedPeer.displayName.ifBlank { "Layover Peer" },
+                            messageText = incomingMsg.text
+                        )
+                    }
+
+                    // Receiving a message proves this peer is online right now -> flush any queued outbox items
+                    scheduleOutboxFlush(reason = "peer_online_chat_received", immediate = true)
+                }
+            }
+        }
+    }
+
+    /**
+     * Invoked when [BleProximityService] starts or refreshes in foreground mode so any cached
+     * outbox messages for peers currently in proximity immediately initiate GATT connect & flush.
+     */
+    fun onProximityServiceActive() {
+        scheduleOutboxFlush(reason = "proximity_service_active", immediate = true)
+    }
+
+    private fun canonicalOutboxPeerKey(
+        peerId: String,
+        matchedPeers: List<NearbyPeer> = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+    ): String {
+        val expanded = expandAllKnownAliasesForPeer(peerId, matchedPeers)
+        return expanded.firstOrNull { it.startsWith("dev_", ignoreCase = true) }?.lowercase()
+            ?: matchedPeers.firstOrNull()?.id?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            ?: peerId.trim().lowercase()
+    }
+
+    private fun registerPendingOutboxAliases(
+        peerId: String,
+        peerOnlineKey: String?,
+        matchedPeers: List<NearbyPeer> = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+    ) {
+        val aliases = LinkedHashSet<String>()
+        fun addAlias(raw: String?) {
+            val clean = raw?.trim()?.lowercase()
+            if (!clean.isNullOrEmpty() && clean != "00000000" && clean != "user") {
+                aliases.add(clean)
+            }
+        }
+        addAlias(peerId)
+        addAlias(peerOnlineKey)
+        peerOnlineKey?.trim()?.takeIf { it.isNotEmpty() }?.let { addAlias("peer_online_$it") }
+        expandAllKnownAliasesForPeer(peerId, matchedPeers).forEach { addAlias(it) }
+        matchedPeers.forEach { p ->
+            addAlias(p.id)
+            addAlias(p.handle)
+            addAlias(p.onlineKey)
+            if (p.displayName.isNotBlank() && !p.displayName.startsWith("Layover Peer (", ignoreCase = true)) {
+                addAlias(p.displayName)
+            }
+        }
+        pendingOutboxPeerAliasesCache.addAll(aliases)
+    }
+
+    private suspend fun refreshPendingOutboxCacheFromDb(): List<PendingOutboxEntity> {
+        val pending = runCatching { pendingOutboxDao.getAllPending() }.getOrDefault(emptyList())
+        val updated = HashSet<String>()
+        for (item in pending) {
+            val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, item.peerId)
+            fun addAlias(raw: String?) {
+                val clean = raw?.trim()?.lowercase()
+                if (!clean.isNullOrEmpty() && clean != "00000000" && clean != "user") {
+                    updated.add(clean)
+                }
+            }
+            addAlias(item.peerId)
+            addAlias(item.peerOnlineKey)
+            item.peerOnlineKey?.trim()?.takeIf { it.isNotEmpty() }?.let { addAlias("peer_online_$it") }
+            expandAllKnownAliasesForPeer(item.peerId, matchedPeers).forEach { addAlias(it) }
+            matchedPeers.forEach { p ->
+                addAlias(p.id)
+                addAlias(p.handle)
+                addAlias(p.onlineKey)
+                if (p.displayName.isNotBlank() && !p.displayName.startsWith("Layover Peer (", ignoreCase = true)) {
+                    addAlias(p.displayName)
+                }
+            }
+        }
+        pendingOutboxPeerAliasesCache.clear()
+        pendingOutboxPeerAliasesCache.addAll(updated)
+        return pending
+    }
+
+    private fun launchProactiveOutboxHandshakeAndFlush(
+        routePeerId: String,
+        peerKey: String,
+        reason: String
+    ) {
+        scope.launch(Dispatchers.IO) {
+            val ready = bleTransport.ensureEncryptedChannelReady(routePeerId, timeoutMs = 10_000L)
+            if (ready) {
+                outboxInFlightTracker.clearProactiveConnectCooldown(peerKey)
+                flushOutboxPendingItems(
+                    reason = "${reason}_$peerKey",
+                    forceDue = true,
+                    targetPeerKey = peerKey
+                )
+            }
+        }
+    }
+
+    private fun handlePeerBleScanActivityForOutbox(
+        scannedPeerId: String,
+        macAddress: String,
+        displayName: String
+    ): Boolean {
+        if (pendingOutboxPeerAliasesCache.isEmpty()) return false
+        val scannedCandidates = LinkedHashSet<String>().apply {
+            listOf(scannedPeerId, macAddress, displayName).forEach { raw ->
+                val clean = raw.trim()
+                if (clean.isNotEmpty()) {
+                    add(clean.lowercase())
+                    if (clean.startsWith("dev_", ignoreCase = true)) {
+                        add(LayoverBlePayloadEncoder.getInstanceIdHex(clean).lowercase())
+                    }
+                    PeerAliasRegistry.resolveAliases(clean).forEach { add(it.trim().lowercase()) }
+                    PeerAliasRegistry.resolveStableIdentifiers(clean).forEach { add(it.trim().lowercase()) }
+                }
+            }
+        }
+        if (scannedCandidates.none { it in pendingOutboxPeerAliasesCache }) return false
+
+        val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, scannedPeerId, displayName)
+        val routePeerId = matchedPeers.firstOrNull()?.id?.takeIf { it.isNotBlank() } ?: scannedPeerId
+        if (isPeerBlockedOrBlockedBy(routePeerId, matchedPeers, listOf(macAddress))) return false
+
+        val stableLinkIds = (listOf(scannedPeerId, macAddress, routePeerId) +
+            matchedPeers.flatMap { listOfNotNull(it.id, it.handle.ifBlank { null }) })
+            .filter { PeerAliasRegistry.isStablePeerIdentifier(it) }
+        if (stableLinkIds.isNotEmpty()) {
+            PeerAliasRegistry.linkAliases(stableLinkIds)
+        }
+
+        val peerKey = canonicalOutboxPeerKey(routePeerId, matchedPeers)
+        val expandedAliases = expandAllKnownAliasesForPeer(routePeerId, matchedPeers) +
+            setOf(scannedPeerId, macAddress) +
+            listOfNotNull(displayName.trim().takeIf { it.isNotEmpty() && !it.startsWith("Layover Peer (", ignoreCase = true) })
+        if (outboxInFlightTracker.onFreshPeerMacObserved(peerKey, macAddress)) {
+            LayoverFileLogger.log(
+                "Outbox scan rediscovery: peerKey=$peerKey rotated to fresh MAC=$macAddress; cleared prior GATT failure backoff."
+            )
+        }
+        if (bleTransport.isBleReadyForPeerChat(routePeerId)) {
+            scope.launch(Dispatchers.IO) {
+                flushOutboxPendingItems(
+                    reason = "ble_scan_already_ready_$peerKey",
+                    forceDue = true,
+                    targetPeerKey = peerKey
+                )
+            }
+            return true
+        }
+
+        val now = System.currentTimeMillis()
+        val consecutiveFailures = outboxInFlightTracker.consecutiveProactiveConnectFailures(peerKey)
+        val shouldConnect = HybridMessagingPolicy.shouldInitiateProactiveBleConnectForOutbox(
+            hasPendingOutboxForPeer = true,
+            isBleReadyForPeer = false,
+            isClientConnecting = bleTransport.isClientConnecting(),
+            isBluetoothEnabled = isBluetoothEnabled(),
+            hasDiscoveredMacOrAlias = true,
+            nowMillis = now,
+            lastConnectAttemptMillis = outboxInFlightTracker.lastProactiveConnectMillis(peerKey),
+            consecutiveConnectFailures = consecutiveFailures
+        )
+        if (!shouldConnect) return true
+
+        outboxInFlightTracker.recordProactiveConnectAttempt(peerKey, now)
+        scope.launch(Dispatchers.IO) {
+            LayoverFileLogger.log(
+                "Outbox scan rediscovery: peerId=$routePeerId (MAC=$macAddress, priorFailures=$consecutiveFailures) " +
+                    "has cached outbox items; initiating proactive GATT/E2EE connect."
+            )
+            if (bleTransport.initiateProactiveOutboxGattConnect(routePeerId, expandedAliases)) {
+                launchProactiveOutboxHandshakeAndFlush(
+                    routePeerId = routePeerId,
+                    peerKey = peerKey,
+                    reason = "ble_scan_connected"
+                )
+            }
+        }
+        return true
+    }
+
+    private fun scheduleOutboxFlush(
+        reason: String,
+        immediate: Boolean,
+        targetPeerKey: String? = null
+    ) {
+        if (immediate) {
+            scope.launch(Dispatchers.IO) {
+                flushOutboxPendingItems(
+                    reason = reason,
+                    forceDue = true,
+                    targetPeerKey = targetPeerKey
+                )
+            }
+        }
+        if (outboxSweepJob?.isActive == true) return
+        outboxSweepJob = scope.launch(Dispatchers.IO) {
+            while (true) {
+                val pending = refreshPendingOutboxCacheFromDb()
+                if (pending.isEmpty()) break
+                val now = System.currentTimeMillis()
+                val nextDueAt = pending.minOf { it.nextRetryAtMillis }
+                val waitMs = (nextDueAt - now).coerceIn(2_000L, HybridMessagingPolicy.MAX_RETRY_BACKOFF_MS)
+                delay(waitMs)
+                flushOutboxPendingItems(reason = "scheduled_sweep", forceDue = false)
+            }
+        }
+    }
+
+    private suspend fun flushOutboxPendingItems(
+        reason: String,
+        forceDue: Boolean,
+        targetPeerKey: String? = null
+    ) {
+        val now = System.currentTimeMillis()
+        val cutoff = now - HybridMessagingPolicy.DEFAULT_OUTBOX_MAX_AGE_MS
+        runCatching { pendingOutboxDao.deleteExpired(cutoff) }
+
+        val allPending = refreshPendingOutboxCacheFromDb()
+        if (allPending.isEmpty()) return
+
+        // Group pending items by canonical peer key, preserving strict chronological FIFO order
+        val groupedByPeer = LinkedHashMap<String, MutableList<PendingOutboxEntity>>()
+        for (item in allPending.sortedBy { it.createdAtMillis }) {
+            val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, item.peerId)
+            val peerKey = canonicalOutboxPeerKey(item.peerId, matchedPeers)
+            if (targetPeerKey != null && !peerKey.equals(targetPeerKey, ignoreCase = true)) {
+                continue
+            }
+            groupedByPeer.getOrPut(peerKey) { mutableListOf() }.add(item)
+        }
+        if (groupedByPeer.isEmpty()) return
+
+        for ((peerKey, peerItems) in groupedByPeer) {
+            outboxInFlightTracker.mutexForPeer(peerKey).withLock {
+                val peerNow = System.currentTimeMillis()
+                val currentPeerItems = peerItems.sortedBy { it.createdAtMillis }
+                val firstItem = currentPeerItems.firstOrNull() ?: return@withLock
+                val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, firstItem.peerId)
+                val routePeerId = matchedPeers.firstOrNull()?.id?.takeIf { it.isNotBlank() } ?: firstItem.peerId
+                val expandedAliases = expandAllKnownAliasesForPeer(routePeerId, matchedPeers)
+                val isBlocked = isPeerBlockedOrBlockedBy(routePeerId, matchedPeers, listOf(firstItem.peerOnlineKey))
+                if (isBlocked) {
+                    runCatching { pendingOutboxDao.deleteByMsgIds(currentPeerItems.map { it.msgId }) }
+                    outboxInFlightTracker.clearInFlight(currentPeerItems.map { it.msgId })
+                    return@withLock
+                }
+
+                // Filter out expired, already-delivered, or muted SEEN items before dispatch
+                val actionable = mutableListOf<PendingOutboxEntity>()
+                for (item in currentPeerItems) {
+                    if (HybridMessagingPolicy.isOutboxItemExpired(item.createdAtMillis, peerNow)) {
+                        runCatching { pendingOutboxDao.deleteByMsgId(item.msgId) }
+                        outboxInFlightTracker.clearInFlight(item.msgId)
+                        continue
+                    }
+                    if (item.payloadType == OutboxPayloadType.CHAT_ENCRYPTED.name) {
+                        val highest = highestDeliveryStatusByMsgId[item.msgId]?.first
+                        if (highest != null && deliveryStatusRank(highest) >= deliveryStatusRank(MessageDeliveryStatus.DELIVERED)) {
+                            runCatching { pendingOutboxDao.deleteByMsgId(item.msgId) }
+                            outboxInFlightTracker.clearInFlight(item.msgId)
+                            continue
+                        }
+                    }
+                    if (item.payloadType == OutboxPayloadType.MESSAGE_SEEN.name &&
+                        isPeerMuted(routePeerId, matchedPeers, listOf(item.peerOnlineKey))
+                    ) {
+                        runCatching { pendingOutboxDao.deleteByMsgId(item.msgId) }
+                        outboxInFlightTracker.clearInFlight(item.msgId)
+                        continue
+                    }
+                    actionable.add(item)
+                }
+                if (actionable.isEmpty()) return@withLock
+
+                val bleReady = bleTransport.isBleReadyForPeerChat(routePeerId)
+                val dueItems = if (forceDue || bleReady) {
+                    actionable
+                } else {
+                    actionable.filter { it.nextRetryAtMillis <= peerNow }
+                }
+
+                if (bleReady) {
+                    if (dueItems.isEmpty()) return@withLock
+                    LayoverFileLogger.log(
+                        "Outbox flush ($reason): peerKey=$peerKey, routePeerId=$routePeerId, " +
+                            "bleReady=true, clientConnecting=${bleTransport.isClientConnecting()}, " +
+                            "fifoCount=${dueItems.size}"
+                    )
+                    outboxInFlightTracker.clearProactiveConnectCooldown(peerKey)
+                    var dispatchedOverBleCount = 0
+                    for (item in dueItems) {
+                        val itemNow = System.currentTimeMillis()
+                        if (item.payloadType == OutboxPayloadType.CHAT_ENCRYPTED.name) {
+                            if (bleTransport.isMessageCurrentlyInFlightOverBle(item.msgId) ||
+                                !outboxInFlightTracker.tryMarkInFlight(item.msgId, itemNow)
+                            ) {
+                                LayoverFileLogger.log(
+                                    "Outbox flush ($reason): skipping already in-flight msgId=${item.msgId}"
+                                )
+                                continue
+                            }
+                            if (dispatchedOverBleCount > 0) {
+                                delay(HybridMessagingPolicy.FIFO_BURST_PACING_DELAY_MS)
+                            }
+                            bleTransport.sendMessage(routePeerId, item.text, item.msgId)
+                            dispatchedOverBleCount++
+                            val nextAttempt = item.attemptCount + 1
+                            runCatching {
+                                pendingOutboxDao.upsert(
+                                    item.copy(
+                                        attemptCount = nextAttempt,
+                                        lastAttemptAtMillis = itemNow,
+                                        nextRetryAtMillis = itemNow + HybridMessagingPolicy.computeNextRetryDelayMs(nextAttempt)
+                                    )
+                                )
+                            }
+                        } else if (item.payloadType == OutboxPayloadType.MESSAGE_DELIVERED.name) {
+                            if (!outboxInFlightTracker.tryMarkInFlight(item.msgId, itemNow)) continue
+                            val ids = item.text.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                            val sent = bleTransport.sendMessageDeliveredAck(routePeerId, ids)
+                            outboxInFlightTracker.clearInFlight(item.msgId)
+                            if (sent) {
+                                runCatching { pendingOutboxDao.deleteByMsgId(item.msgId) }
+                            }
+                        } else if (item.payloadType == OutboxPayloadType.MESSAGE_SEEN.name) {
+                            if (!outboxInFlightTracker.tryMarkInFlight(item.msgId, itemNow)) continue
+                            val ids = item.text.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                            val sent = bleTransport.sendMessageSeenAck(routePeerId, ids)
+                            outboxInFlightTracker.clearInFlight(item.msgId)
+                            if (sent) {
+                                recordSentSeenAckMsgIds(ids)
+                                runCatching { pendingOutboxDao.deleteByMsgId(item.msgId) }
+                            }
+                        }
+                    }
+                    return@withLock
+                }
+
+                // BLE channel not yet ready: even if exponential retry backoff hasn't elapsed yet for
+                // online fallback, proactively connect GATT whenever actionable outbox messages exist
+                // and the peer has a discovered/known BLE MAC.
+                val macLookupAliases = expandedAliases + matchedPeers.mapNotNull { p ->
+                    p.displayName.trim().takeIf { it.isNotEmpty() && !it.startsWith("Layover Peer (", ignoreCase = true) }
+                }
+                val latestMac = bleTransport.getLatestDiscoveredMacForPeer(routePeerId, macLookupAliases)
+                val consecutiveFailures = outboxInFlightTracker.consecutiveProactiveConnectFailures(peerKey)
+                val shouldProactiveConnect = HybridMessagingPolicy.shouldInitiateProactiveBleConnectForOutbox(
+                    hasPendingOutboxForPeer = true,
+                    isBleReadyForPeer = false,
+                    isClientConnecting = bleTransport.isClientConnecting(),
+                    isBluetoothEnabled = isBluetoothEnabled(),
+                    hasDiscoveredMacOrAlias = !latestMac.isNullOrBlank(),
+                    nowMillis = peerNow,
+                    lastConnectAttemptMillis = outboxInFlightTracker.lastProactiveConnectMillis(peerKey),
+                    consecutiveConnectFailures = consecutiveFailures
+                )
+                if (shouldProactiveConnect) {
+                    outboxInFlightTracker.recordProactiveConnectAttempt(peerKey, peerNow)
+                    LayoverFileLogger.log(
+                        "Outbox flush ($reason): bleReady=false & clientConnecting=false; " +
+                            "proactively connecting GATT to latest MAC=$latestMac for peerId=$routePeerId " +
+                            "(actionableCount=${actionable.size}, priorFailures=$consecutiveFailures)"
+                    )
+                    if (bleTransport.initiateProactiveOutboxGattConnect(routePeerId, macLookupAliases)) {
+                        launchProactiveOutboxHandshakeAndFlush(
+                            routePeerId = routePeerId,
+                            peerKey = peerKey,
+                            reason = "outbox_sweep_connected"
+                        )
+                    }
+                } else if (latestMac.isNullOrBlank() && isBluetoothEnabled() && !bleTransport.isClientConnecting()) {
+                    bleTransport.resumeScanningForOutboxIfNeeded()
+                }
+
+                if (dueItems.isEmpty()) return@withLock
+
+                LayoverFileLogger.log(
+                    "Outbox flush ($reason): peerKey=$peerKey, routePeerId=$routePeerId, " +
+                        "bleReady=false, clientConnecting=${bleTransport.isClientConnecting()}, " +
+                        "latestMac=$latestMac, dueCount=${dueItems.size}"
+                )
+
+                // Concurrently attempt Online fallback via SignalingWS for due items not already in-flight
+                for (item in dueItems) {
+                    val itemNow = System.currentTimeMillis()
+                    if (!outboxInFlightTracker.tryMarkInFlight(item.msgId, itemNow)) continue
+                    val sentOnline = tryDeliverOutboxItemOnline(item)
+                    if (!sentOnline || item.payloadType != OutboxPayloadType.CHAT_ENCRYPTED.name) {
+                        outboxInFlightTracker.clearInFlight(item.msgId)
+                    }
+                }
+            }
+        }
+        refreshPendingOutboxCacheFromDb()
     }
 
     private fun advanceOutgoingMessageDeliveryStatus(
@@ -1712,13 +2976,49 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 LayoverNotificationManager.cancelMessageNotification(appContext, blockedId)
                 LayoverNotificationManager.cancelConnectionRequestNotification(appContext, blockedId)
             }
+            val newlyBlocked = sanitizedState.blockedPeerIds - oldState.blockedPeerIds
+            if (newlyBlocked.isNotEmpty()) {
+                val normBlocked = newlyBlocked.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+                if (normBlocked.isNotEmpty()) {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { pendingOutboxDao.deleteAllForPeers(normBlocked) }
+                    }
+                }
+            }
         }
         if (sanitizedState.mutedPeerIds != oldState.mutedPeerIds) {
             prefs.edit().putStringSet(KEY_MUTED_PEER_IDS, sanitizedState.mutedPeerIds.toSet()).apply()
             val newlyMuted = sanitizedState.mutedPeerIds - oldState.mutedPeerIds
+            val newlyUnmuted = oldState.mutedPeerIds - sanitizedState.mutedPeerIds
             newlyMuted.forEach { mutedId ->
                 LayoverNotificationManager.cancelMessageNotification(appContext, mutedId)
                 LayoverNotificationManager.cancelConnectionRequestNotification(appContext, mutedId)
+            }
+            if (newlyMuted.isNotEmpty()) {
+                bleTransport.purgePendingSeenAcksForPeer(newlyMuted)
+                val normMuted = newlyMuted
+                    .flatMap { id ->
+                        val matched = findAllMatchingPeers(sanitizedState.nearbyPeers, id)
+                        expandAllKnownAliasesForPeer(id, matched) + listOfNotNull(resolvePeerOnlineKeyForPeer(id, matched))
+                    }
+                    .map { it.trim().lowercase() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                if (normMuted.isNotEmpty()) {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { pendingOutboxDao.deleteSeenAcksForPeers(normMuted) }
+                    }
+                }
+            }
+            if (newlyUnmuted.isNotEmpty() && _isAppInForeground.value) {
+                val activeChat = _activeChatPeerId.value
+                if (!activeChat.isNullOrBlank()) {
+                    scope.launch {
+                        // Allow _uiState update below to settle before dispatching pending SEEN ACKs
+                        delay(50)
+                        sendPendingSeenAcksForChat(activeChat)
+                    }
+                }
             }
         }
         if (sanitizedState.blockedByPeerIds != oldState.blockedByPeerIds) {
@@ -2376,6 +3676,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 persistChatHistory(computed.updatedChatMessages)
                 scope.launch(Dispatchers.IO) {
                     runCatching { chatMessageDao.deleteMessageById(msgId) }
+                    runCatching { pendingOutboxDao.deleteByMsgId(msgId) }
                 }
                 state.copy(chatMessages = computed.updatedChatMessages)
             } else {
@@ -2500,11 +3801,15 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             )
             val notBlocked = !PeerAliasRegistry.matchesBlocklist(stableIds, currentState.blockedPeerIds) &&
                 !PeerAliasRegistry.matchesBlocklist(stableIds, currentState.blockedByPeerIds)
+            val matchedPeersForAck = findAllMatchingPeers(currentState.nearbyPeers, peerId)
+            val peerMuted = isPeerMuted(peerId, matchedPeersForAck, listOf(message.senderId))
             if (notBlocked) {
-                bleTransport.sendMessageDeliveredAck(routePeerId, listOf(message.id))
+                sendDeliveredAckHybrid(routePeerId, listOf(message.id))
                 if (isPeerCurrentlyViewedInChat(peerId, matchedPeer)) {
-                    if (bleTransport.sendMessageSeenAck(routePeerId, listOf(message.id))) {
-                        recordSentSeenAckMsgIds(listOf(message.id))
+                    if (!peerMuted) {
+                        sendSeenAckHybrid(routePeerId, listOf(message.id))
+                    } else {
+                        LayoverFileLogger.log("Suppressed photo MESSAGE_SEEN ACK for muted peerId=$routePeerId")
                     }
                     playIncomingChatChimeIfActive(
                         peerId = peerId,
@@ -3136,11 +4441,15 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 )
                 val peerNotBlocked = !PeerAliasRegistry.matchesBlocklist(ackStableIds, currentState.blockedPeerIds) &&
                     !PeerAliasRegistry.matchesBlocklist(ackStableIds, currentState.blockedByPeerIds)
+                val matchedPeersForChatAck = findAllMatchingPeers(currentState.nearbyPeers, peerId)
+                val peerMuted = isPeerMuted(peerId, matchedPeersForChatAck, listOf(message.senderId))
                 if (!message.isOutgoing && peerNotBlocked &&
                     isPeerCurrentlyViewedInChat(peerId, matchedPeer)
                 ) {
-                    if (bleTransport.sendMessageSeenAck(routePeerIdForAck, listOf(message.id))) {
-                        recordSentSeenAckMsgIds(listOf(message.id))
+                    if (!peerMuted) {
+                        sendSeenAckHybrid(routePeerIdForAck, listOf(message.id))
+                    } else {
+                        LayoverFileLogger.log("Suppressed BLE MESSAGE_SEEN ACK for muted peerId=$routePeerIdForAck")
                     }
                     playIncomingChatChimeIfActive(
                         peerId = peerId,
@@ -3513,6 +4822,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     msgIds = msgIds,
                     newStatus = MessageDeliveryStatus.DELIVERED
                 )
+                if (msgIds.isNotEmpty()) {
+                    outboxInFlightTracker.clearInFlight(msgIds)
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { pendingOutboxDao.deleteByMsgIds(msgIds) }
+                        refreshPendingOutboxCacheFromDb()
+                    }
+                }
             }
         }
 
@@ -3528,6 +4844,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     msgIds = msgIds,
                     newStatus = MessageDeliveryStatus.SEEN
                 )
+                if (msgIds.isNotEmpty()) {
+                    outboxInFlightTracker.clearInFlight(msgIds)
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { pendingOutboxDao.deleteByMsgIds(msgIds) }
+                        refreshPendingOutboxCacheFromDb()
+                    }
+                }
             }
         }
 

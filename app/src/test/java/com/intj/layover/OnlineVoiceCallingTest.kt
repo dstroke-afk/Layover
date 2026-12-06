@@ -165,7 +165,7 @@ class OnlineVoiceCallingTest {
         )
 
         val initialIdentity = OnlineIdentity("BalajiE", "balajie_111111", "PUB_KEY_1")
-        client.connect("wss://example.trycloudflare.com", initialIdentity)
+        client.connect("wss://representatives-viewer-tomato-activities.trycloudflare.com", initialIdentity)
 
         val socket = fakeFactory.lastSocket
         assertNotNull(socket)
@@ -223,7 +223,7 @@ class OnlineVoiceCallingTest {
             }
         )
 
-        client.connect("wss://example.trycloudflare.com", OnlineIdentity("BalajiE", "balajie_100001", "PUB"))
+        client.connect("wss://representatives-viewer-tomato-activities.trycloudflare.com", OnlineIdentity("BalajiE", "balajie_100001", "PUB"))
         val socket = fakeFactory.lastSocket!!
         fakeFactory.lastCallbacks!!.onOpen(socket)
 
@@ -254,7 +254,7 @@ class OnlineVoiceCallingTest {
         )
 
         val identity = OnlineIdentity("BalajiE", "balajie_948120", "PUB")
-        client.connect("wss://example.trycloudflare.com", identity)
+        client.connect("wss://representatives-viewer-tomato-activities.trycloudflare.com", identity)
         val firstSocket = fakeFactory.lastSocket!!
         fakeFactory.lastCallbacks!!.onOpen(firstSocket)
         fakeFactory.lastCallbacks!!.onMessage(
@@ -351,6 +351,37 @@ class OnlineVoiceCallingTest {
         assertEquals("dev_11223344", legacyDecoded.senderId)
         assertEquals("Alex", legacyDecoded.displayName)
         assertEquals(null, legacyDecoded.onlineKey)
+    }
+
+    @Test
+    fun buildConfigSignalingUrl_usesActiveWssCloudflareTunnel() {
+        assertEquals(
+            "wss://representatives-viewer-tomato-activities.trycloudflare.com",
+            BuildConfig.LAYOVER_SIGNALING_URL
+        )
+        assertTrue(BuildConfig.LAYOVER_SIGNALING_URL.startsWith("wss://"))
+        assertTrue(OnlineIdentityRules.isValidSignalingUrl(BuildConfig.LAYOVER_SIGNALING_URL))
+    }
+
+    @Test
+    fun resolveEffectiveSignalingUrl_ignoresStaleTryCloudflareOverride_andKeepsCustomServer() {
+        val activeDefault = BuildConfig.LAYOVER_SIGNALING_URL
+        val staleQuickTunnel = "wss://old-expired-tunnel-host.trycloudflare.com"
+        assertEquals(
+            activeDefault,
+            OnlineIdentityRules.resolveEffectiveSignalingUrl(staleQuickTunnel, activeDefault)
+        )
+        assertEquals(
+            activeDefault,
+            OnlineIdentityRules.resolveEffectiveSignalingUrl("", activeDefault)
+        )
+        assertEquals(
+            "wss://signaling.custom-layover.example.com",
+            OnlineIdentityRules.resolveEffectiveSignalingUrl(
+                "wss://signaling.custom-layover.example.com",
+                activeDefault
+            )
+        )
     }
 
     private class FakeSignalingSocket : SignalingSocket {

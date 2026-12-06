@@ -52,10 +52,28 @@ sealed interface SignalingEvent {
             get() = reason.equals(SignalingTypes.REASON_PEER_OFFLINE, ignoreCase = true)
     }
 
+    data class OnlineChatEnvelope(
+        val from: String,
+        val kind: String,
+        val msgId: String,
+        val ephemeralPublicKey: String? = null,
+        val senderIdentityPublicKey: String? = null,
+        val iv: String? = null,
+        val ciphertext: String? = null,
+        val requestReply: Boolean = false
+    ) : SignalingEvent
+
     data class ServerError(
         val code: String?,
         val message: String?
     ) : SignalingEvent
+}
+
+object OnlineChatEnvelopeKind {
+    const val CHAT_ENCRYPTED = "CHAT_ENCRYPTED"
+    const val MESSAGE_DELIVERED = "MESSAGE_DELIVERED"
+    const val MESSAGE_SEEN = "MESSAGE_SEEN"
+    const val ONLINE_KEY_EXCHANGE = "ONLINE_KEY_EXCHANGE"
 }
 
 object SignalingTypes {
@@ -65,6 +83,7 @@ object SignalingTypes {
     const val CALL_ANSWER = "CALL_ANSWER"
     const val ICE_CANDIDATE = "ICE_CANDIDATE"
     const val CALL_HANGUP = "CALL_HANGUP"
+    const val CHAT_RELAY = "CHAT_RELAY"
     const val SIGNAL_FAILED = "SIGNAL_FAILED"
     const val ERROR = "ERROR"
 
@@ -92,6 +111,41 @@ object SignalingJsonCodec {
     }
 
     private const val SDP_E2EE_CARRIER_PREFIX = "a=x-layover-e2ee:"
+    internal const val ONLINE_CHAT_CARRIER_PREFIX = "layover-chat-v1:"
+    internal const val ONLINE_CHAT_CARRIER_SDP_MID = "layover-chat-v1"
+
+    fun encodeOnlineChatEnvelope(
+        to: String,
+        kind: String,
+        msgId: String,
+        ephemeralPublicKey: String? = null,
+        senderIdentityPublicKey: String? = null,
+        iv: String? = null,
+        ciphertext: String? = null,
+        requestReply: Boolean = false
+    ): String {
+        val innerJson = JSONObject().apply {
+            put("kind", kind)
+            put("msgId", msgId)
+            if (!ephemeralPublicKey.isNullOrBlank()) put("ephPub", ephemeralPublicKey)
+            if (!senderIdentityPublicKey.isNullOrBlank()) put("idPub", senderIdentityPublicKey)
+            if (!iv.isNullOrBlank()) put("iv", iv)
+            if (!ciphertext.isNullOrBlank()) put("ct", ciphertext)
+            if (requestReply) put("reqReply", true)
+        }.toString()
+        val encodedCarrier = ONLINE_CHAT_CARRIER_PREFIX +
+            Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(innerJson.toByteArray(Charsets.UTF_8))
+        // Transport over ICE_CANDIDATE so Layover's existing server.js relays it transparently
+        // between registered online_keys without requiring server-side schema changes.
+        return JSONObject().apply {
+            put("type", SignalingTypes.ICE_CANDIDATE)
+            put("to", to)
+            put("candidate", encodedCarrier)
+            put("sdpMid", ONLINE_CHAT_CARRIER_SDP_MID)
+            put("sdpMLineIndex", 0)
+        }.toString()
+    }
 
     fun encodeCallInvite(
         to: String,
@@ -217,6 +271,10 @@ object SignalingJsonCodec {
                     json.optNonBlankString("candidate")
                 } ?: return null
 
+                if (candidateSdp.startsWith(ONLINE_CHAT_CARRIER_PREFIX)) {
+                    return parseOnlineChatCarrier(from = from, carrier = candidateSdp)
+                }
+
                 val sdpMid = nestedCandidate?.optNonBlankString("sdpMid")
                     ?: json.optNonBlankString("sdpMid")
                 val sdpMLineIndex = if (nestedCandidate != null && nestedCandidate.has("sdpMLineIndex")) {
@@ -230,6 +288,11 @@ object SignalingJsonCodec {
                     sdpMid = sdpMid,
                     sdpMLineIndex = sdpMLineIndex
                 )
+            }
+
+            SignalingTypes.CHAT_RELAY -> {
+                val from = json.optNonBlankString("from") ?: return null
+                parseOnlineChatJsonObject(from = from, obj = json)
             }
 
             SignalingTypes.CALL_HANGUP -> {
@@ -360,6 +423,34 @@ object SignalingJsonCodec {
             identityPublicKeyBase64 = identityPub,
             ephemeralPublicKeyBase64 = ephemeralPub,
             keySignatureBase64 = keySig
+        )
+    }
+
+    private fun parseOnlineChatCarrier(from: String, carrier: String): SignalingEvent.OnlineChatEnvelope? {
+        val b64 = carrier.removePrefix(ONLINE_CHAT_CARRIER_PREFIX).trim()
+        if (b64.isEmpty()) return null
+        val decodedJson = runCatching {
+            String(Base64.getUrlDecoder().decode(b64), Charsets.UTF_8)
+        }.getOrNull() ?: return null
+        val obj = runCatching { JSONObject(decodedJson) }.getOrNull() ?: return null
+        return parseOnlineChatJsonObject(from = from, obj = obj)
+    }
+
+    private fun parseOnlineChatJsonObject(
+        from: String,
+        obj: JSONObject
+    ): SignalingEvent.OnlineChatEnvelope? {
+        val kind = obj.optNonBlankString("kind") ?: return null
+        val msgId = obj.optNonBlankString("msgId") ?: return null
+        return SignalingEvent.OnlineChatEnvelope(
+            from = from,
+            kind = kind,
+            msgId = msgId,
+            ephemeralPublicKey = obj.optNonBlankString("ephPub"),
+            senderIdentityPublicKey = obj.optNonBlankString("idPub"),
+            iv = obj.optNonBlankString("iv"),
+            ciphertext = obj.optNonBlankString("ct"),
+            requestReply = obj.optBoolean("reqReply", false)
         )
     }
 

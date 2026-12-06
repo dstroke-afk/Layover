@@ -130,13 +130,14 @@ import kotlin.math.abs
 private const val TAG = "LayoverChatTrace"
 private const val ONE_DAY_MILLIS = 24L * 60L * 60L * 1000L
 
-internal val SEEN_TICK_GREEN = Color(0xFF4ADE80)
+internal val DELIVERED_TICK_GREEN = Color(0xFF4ADE80)
+internal val SEEN_TICK_RED = Color(0xFFEF4444)
 
 internal fun outgoingDeliveryTickTint(status: MessageDeliveryStatus): Color = when (status) {
     MessageDeliveryStatus.SENDING -> Color.White.copy(alpha = 0.72f)
     MessageDeliveryStatus.SENT -> Color.White
-    MessageDeliveryStatus.DELIVERED -> Color.White
-    MessageDeliveryStatus.SEEN -> SEEN_TICK_GREEN
+    MessageDeliveryStatus.DELIVERED -> DELIVERED_TICK_GREEN
+    MessageDeliveryStatus.SEEN -> SEEN_TICK_RED
 }
 
 /**

@@ -162,7 +162,10 @@ class OnlineVoiceCallController(
     private val peerPinnedIdentityKeyResolver: (onlineKey: String) -> String? = { null },
     private val onPeerIdentityKeyVerified: (onlineKey: String, identityPublicKeyBase64: String) -> Unit = { _, _ -> },
     private val onLocalIdentityReady: (OnlineIdentity) -> Unit = {},
-    private val onMissedIncomingCall: (MissedCallEvent) -> Unit = {}
+    private val onMissedIncomingCall: (MissedCallEvent) -> Unit = {},
+    private val onOnlineChatEnvelope: (SignalingEvent.OnlineChatEnvelope) -> Unit = {},
+    private val onOnlineSignalFailed: (SignalingEvent.SignalFailed) -> Unit = {},
+    private val onSignalingRegistered: (String) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val signalingClient = SignalingWebSocketClient(
@@ -473,6 +476,41 @@ class OnlineVoiceCallController(
                 signalingClient.connect(url, identity)
             }
         }
+    }
+
+    fun isSignalingRegistered(): Boolean = signalingClient.isRegistered()
+
+    fun getLocalOnlineIdentity(): OnlineIdentity? =
+        identityManager.identity.value ?: _uiState.value.identity
+
+    suspend fun getLocalSigningPrivateKeyBase64(): String? =
+        identityManager.getSigningPrivateKeyBase64()
+
+    fun sendOnlineChatEnvelope(
+        toOnlineKey: String,
+        kind: String,
+        msgId: String,
+        ephemeralPublicKey: String? = null,
+        senderIdentityPublicKey: String? = null,
+        iv: String? = null,
+        ciphertext: String? = null,
+        requestReply: Boolean = false
+    ): Boolean {
+        val cleanTo = toOnlineKey.trim().lowercase(Locale.ROOT)
+        if (!OnlineIdentityRules.isValidOnlineKey(cleanTo) || !signalingClient.isRegistered()) {
+            return false
+        }
+        val frame = SignalingJsonCodec.encodeOnlineChatEnvelope(
+            to = cleanTo,
+            kind = kind,
+            msgId = msgId,
+            ephemeralPublicKey = ephemeralPublicKey,
+            senderIdentityPublicKey = senderIdentityPublicKey,
+            iv = iv,
+            ciphertext = ciphertext,
+            requestReply = requestReply
+        )
+        return signalingClient.sendJson(frame)
     }
 
     fun clearStatusBanner() {
@@ -877,7 +915,16 @@ class OnlineVoiceCallController(
     private fun handleSignalingEvent(event: SignalingEvent) {
         when (event) {
             is SignalingEvent.RegisterResult -> {
-                // Connection state is tracked directly by SignalingWebSocketClient.
+                if (event.ok) {
+                    val confirmed = event.onlineKey ?: _uiState.value.identity?.onlineKey.orEmpty()
+                    if (confirmed.isNotBlank()) {
+                        onSignalingRegistered(confirmed)
+                    }
+                }
+            }
+
+            is SignalingEvent.OnlineChatEnvelope -> {
+                onOnlineChatEnvelope(event)
             }
 
             is SignalingEvent.CallInvite -> {
@@ -1108,6 +1155,7 @@ class OnlineVoiceCallController(
             }
 
             is SignalingEvent.SignalFailed -> {
+                onOnlineSignalFailed(event)
                 val current = _uiState.value
                 val expectedKey = activeRemotePeerKey
                 val matchesActive = expectedKey.isNullOrBlank() ||

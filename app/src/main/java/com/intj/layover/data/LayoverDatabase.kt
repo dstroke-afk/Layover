@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import com.intj.layover.model.ChatMessage
 import com.intj.layover.model.ChatMessageType
 import com.intj.layover.model.ConnectionStatus
@@ -235,17 +237,88 @@ interface KnownPeerDao {
     suspend fun findByOnlineKey(onlineKey: String): KnownPeerEntity?
 }
 
+@Entity(tableName = "pending_outbox_messages")
+data class PendingOutboxEntity(
+    @PrimaryKey
+    val msgId: String,
+    val peerId: String,
+    val peerOnlineKey: String? = null,
+    val payloadType: String,
+    val text: String,
+    val replyToText: String? = null,
+    val createdAtMillis: Long,
+    val attemptCount: Int = 0,
+    val lastAttemptAtMillis: Long = 0L,
+    val nextRetryAtMillis: Long = 0L
+)
+
+@Dao
+interface PendingOutboxDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: PendingOutboxEntity)
+
+    @Query("SELECT * FROM pending_outbox_messages ORDER BY createdAtMillis ASC")
+    suspend fun getAllPending(): List<PendingOutboxEntity>
+
+    @Query("SELECT * FROM pending_outbox_messages WHERE nextRetryAtMillis <= :nowMillis ORDER BY createdAtMillis ASC")
+    suspend fun getDuePending(nowMillis: Long): List<PendingOutboxEntity>
+
+    @Query("DELETE FROM pending_outbox_messages WHERE msgId = :msgId")
+    suspend fun deleteByMsgId(msgId: String)
+
+    @Query("DELETE FROM pending_outbox_messages WHERE msgId IN (:msgIds)")
+    suspend fun deleteByMsgIds(msgIds: List<String>)
+
+    @Query(
+        "DELETE FROM pending_outbox_messages WHERE payloadType = 'MESSAGE_SEEN' " +
+            "AND (LOWER(peerId) IN (:normalizedPeerIds) OR LOWER(COALESCE(peerOnlineKey, '')) IN (:normalizedPeerIds))"
+    )
+    suspend fun deleteSeenAcksForPeers(normalizedPeerIds: List<String>)
+
+    @Query(
+        "DELETE FROM pending_outbox_messages " +
+            "WHERE LOWER(peerId) IN (:normalizedPeerIds) OR LOWER(COALESCE(peerOnlineKey, '')) IN (:normalizedPeerIds)"
+    )
+    suspend fun deleteAllForPeers(normalizedPeerIds: List<String>)
+
+    @Query("DELETE FROM pending_outbox_messages WHERE createdAtMillis < :cutoffMillis")
+    suspend fun deleteExpired(cutoffMillis: Long)
+}
+
 @Database(
-    entities = [ChatMessageEntity::class, KnownPeerEntity::class],
-    version = 1,
+    entities = [ChatMessageEntity::class, KnownPeerEntity::class, PendingOutboxEntity::class],
+    version = 2,
     exportSchema = false
 )
 abstract class LayoverDatabase : RoomDatabase() {
     abstract fun chatMessageDao(): ChatMessageDao
     abstract fun knownPeerDao(): KnownPeerDao
+    abstract fun pendingOutboxDao(): PendingOutboxDao
 
     companion object {
         private const val DATABASE_NAME = "layover_history.db"
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pending_outbox_messages` (
+                        `msgId` TEXT NOT NULL,
+                        `peerId` TEXT NOT NULL,
+                        `peerOnlineKey` TEXT,
+                        `payloadType` TEXT NOT NULL,
+                        `text` TEXT NOT NULL,
+                        `replyToText` TEXT,
+                        `createdAtMillis` INTEGER NOT NULL,
+                        `attemptCount` INTEGER NOT NULL,
+                        `lastAttemptAtMillis` INTEGER NOT NULL,
+                        `nextRetryAtMillis` INTEGER NOT NULL,
+                        PRIMARY KEY(`msgId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         @Volatile
         private var instance: LayoverDatabase? = null
@@ -257,6 +330,7 @@ abstract class LayoverDatabase : RoomDatabase() {
                     LayoverDatabase::class.java,
                     DATABASE_NAME
                 )
+                    .addMigrations(MIGRATION_1_2)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { instance = it }

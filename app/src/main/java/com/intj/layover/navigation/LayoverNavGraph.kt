@@ -166,6 +166,7 @@ fun LayoverNavGraph(
     onReconnectByOnlineId: (String) -> String? = { null },
     peerOnlineKeyResolver: (Collection<String>) -> String? = { null },
     onOpenChatPeer: (String) -> Unit = {},
+    onSendChatMessage: ((peerId: String, text: String, msgId: String, replyToText: String?) -> Unit)? = null,
     onPlayOutgoingChatChime: (String) -> Unit = {},
     hasBlePermissionsState: Boolean? = null,
     hasNotificationsEnabledState: Boolean? = null,
@@ -518,7 +519,11 @@ fun LayoverNavGraph(
                         }
                     }
                     onUpdateUiState(uiState.copy(chatMessages = updatedMap))
-                    uiState.transport.sendMessage(peerId, text, msgId)
+                    if (onSendChatMessage != null) {
+                        onSendChatMessage(peerId, text, msgId, replyTo)
+                    } else {
+                        uiState.transport.sendMessage(peerId, text, msgId)
+                    }
                     onPlayOutgoingChatChime(peerId)
                 },
                 fallbackAvatarBytes = resolvedAvatarBytes,

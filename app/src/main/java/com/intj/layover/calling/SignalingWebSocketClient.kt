@@ -324,7 +324,7 @@ class SignalingWebSocketClient(
         }
 
         _connectionState.value = SignalingConnectionState.Connecting
-        logInfo("SignalingWS: connecting to signaling server")
+        logInfo("SignalingWS: connecting to signaling server ($urlSnapshot)")
 
         val socket = socketFactory.open(
             url = urlSnapshot,

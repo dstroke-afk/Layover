@@ -642,6 +642,18 @@ class BleProximityTransport(
     private var blockedPeerIds: Set<String> = emptySet()
     private var mutedPeerIds: Set<String> = emptySet()
 
+    @Volatile
+    var onBleChatDeliveryFallbackNeeded: ((peerId: String, msgId: String, text: String) -> Unit)? = null
+
+    @Volatile
+    var onBleSessionReadyForPeer: ((peerId: String?) -> Unit)? = null
+
+    @Volatile
+    var onClientConnectFailedForOutbox: ((peerId: String?, failedMac: String?, status: Int) -> Unit)? = null
+
+    @Volatile
+    var isPeerAcceptedProvider: ((aliases: Collection<String>) -> Boolean)? = null
+
     private val _incomingMessagesFlow = MutableSharedFlow<Pair<String, ChatMessage>>(extraBufferCapacity = 32)
     val incomingMessagesFlow: SharedFlow<Pair<String, ChatMessage>> = _incomingMessagesFlow.asSharedFlow()
 
@@ -1157,6 +1169,184 @@ class BleProximityTransport(
         return matched
     }
 
+    fun isPeerIdentifierMuted(vararg candidates: String?): Boolean {
+        return LayoverAppRuntime.isPeerMutedByAliases(candidates.toList(), mutedPeerIds)
+    }
+
+    fun purgePendingSeenAcksForPeer(aliases: Collection<String>) {
+        if (aliases.isEmpty()) return
+        val normalizedTargets = aliases
+            .flatMap { alias ->
+                PeerAliasRegistry.resolveAliases(alias) +
+                    PeerAliasRegistry.resolveStableIdentifiers(alias) +
+                    alias
+            }
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() && it != "00000000" && it != "user" }
+            .toSet()
+        if (normalizedTargets.isEmpty()) return
+        val iterator = pendingSeenAckRetries.iterator()
+        while (iterator.hasNext()) {
+            val item = iterator.next()
+            val itemAliases = (PeerAliasRegistry.resolveAliases(item.first) +
+                PeerAliasRegistry.resolveStableIdentifiers(item.first) +
+                item.first)
+                .map { it.trim().lowercase() }
+            if (itemAliases.any { it in normalizedTargets }) {
+                iterator.remove()
+            }
+        }
+    }
+
+    fun isBleReadyForPeerChat(peerId: String): Boolean {
+        if (peerId.isBlank()) return false
+        gattSessionManager.pruneStaleServerSubscribers("isBleReadyForPeerChat")
+        linkOutboundPeerAliases(peerId)
+        val peerAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+        val readyForPeer = gattSessionManager.isReadyForPeer(peerAliases)
+        val hasSession = sessionCryptoManager.hasSessionForPeer(peerAliases) &&
+            !sessionCryptoManager.needsReconnectConfirmation(peerAliases)
+        return readyForPeer && hasSession
+    }
+
+    fun isClientConnecting(): Boolean = gattSessionManager.isClientConnecting()
+
+    fun isMessageCurrentlyInFlightOverBle(msgId: String): Boolean {
+        val clean = msgId.trim()
+        if (clean.isEmpty()) return false
+        return activeChatDeliveryJobs[clean]?.isActive == true
+    }
+
+    fun getLatestDiscoveredMacForPeer(
+        peerId: String,
+        extraAliases: Collection<String> = emptyList()
+    ): String? {
+        if (peerId.isBlank()) return null
+        val enrichedAliases = LinkedHashSet<String>()
+        fun addWithDerived(raw: String) {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return
+            enrichedAliases.add(clean)
+            if (clean.startsWith("dev_", ignoreCase = true)) {
+                enrichedAliases.add(LayoverBlePayloadEncoder.getInstanceIdHex(clean))
+            }
+        }
+        addWithDerived(peerId)
+        extraAliases.forEach { addWithDerived(it) }
+
+        val record = discoveryManager.getDiscoveredDeviceRecord(peerId, enrichedAliases)
+        if (record != null) {
+            return record.device.address
+        }
+        for (alias in enrichedAliases) {
+            val mac = PeerAliasRegistry.resolveMacAddresses(alias).lastOrNull()
+            if (!mac.isNullOrBlank()) return mac
+        }
+        return peerId.takeIf { BluetoothAdapter.checkBluetoothAddress(it) }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun initiateProactiveOutboxGattConnect(
+        peerId: String,
+        extraAliases: Collection<String> = emptyList()
+    ): Boolean {
+        if (peerId.isBlank()) return false
+        if (isPeerIdentifierBlocked(peerId, activePeerId, lastGattMac)) return false
+        if (!BlePermissionHelper.hasAllRequiredPermissions(context)) return false
+        val adapter = bluetoothAdapter ?: return false
+        if (!adapter.isEnabled) return false
+
+        val enrichedAliases = LinkedHashSet<String>()
+        fun addWithDerived(raw: String) {
+            val clean = raw.trim()
+            if (clean.isEmpty()) return
+            enrichedAliases.add(clean)
+            if (clean.startsWith("dev_", ignoreCase = true)) {
+                enrichedAliases.add(LayoverBlePayloadEncoder.getInstanceIdHex(clean))
+            }
+        }
+        addWithDerived(peerId)
+        extraAliases.forEach { addWithDerived(it) }
+
+        val stableExtra = enrichedAliases.filter { PeerAliasRegistry.isStablePeerIdentifier(it) }
+        if (stableExtra.isNotEmpty()) {
+            PeerAliasRegistry.linkAliases(listOf(peerId) + stableExtra)
+        }
+        if (isBleReadyForPeerChat(peerId)) {
+            return true
+        }
+        if (gattSessionManager.isClientConnecting()) {
+            return false
+        }
+
+        val discoveredRecord = discoveryManager.getDiscoveredDeviceRecord(peerId, enrichedAliases)
+        val peerAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+        val alreadyReadyOnSameMac = gattSessionManager.isReadyForPeer(peerAliases) &&
+            (discoveredRecord == null ||
+                gattSessionManager.hasReadyClientForPeer(setOf(discoveredRecord.device.address)) ||
+                gattSessionManager.hasLiveServerSubscriberForPeer(setOf(discoveredRecord.device.address)))
+        if (alreadyReadyOnSameMac) {
+            activePeerId = peerId
+            LayoverFileLogger.log(
+                "Outbox proactive E2EE refresh on existing ready GATT channel for peerId=$peerId"
+            )
+            initiateE2eeHandshake(isReset = false)
+            return true
+        }
+
+        if (discoveredRecord != null) {
+            activePeerId = peerId
+            lastGattMac = discoveredRecord.device.address
+            PeerAliasRegistry.linkAliases(
+                listOf(peerId, discoveredRecord.peer.id, discoveredRecord.device.address) + stableExtra
+            )
+            LayoverFileLogger.log(
+                "Outbox proactive GATT connect -> discovered device MAC=${discoveredRecord.device.address} " +
+                    "(peerId=$peerId, ageMs=${System.currentTimeMillis() - discoveredRecord.lastSeenTimestamp})"
+            )
+            discoveryManager.stopScanning()
+            gattSessionManager.connectToDevice(discoveredRecord.device)
+            return true
+        }
+
+        val fallbackMac = getLatestDiscoveredMacForPeer(peerId, enrichedAliases)
+        if (fallbackMac != null) {
+            val remote = runCatching { adapter.getRemoteDevice(fallbackMac) }.getOrNull()
+            if (remote != null) {
+                activePeerId = peerId
+                lastGattMac = fallbackMac
+                PeerAliasRegistry.linkAliases(listOf(peerId, fallbackMac) + stableExtra)
+                LayoverFileLogger.log(
+                    "Outbox proactive GATT connect -> alias MAC=$fallbackMac for peerId=$peerId"
+                )
+                discoveryManager.stopScanning()
+                gattSessionManager.connectToDevice(remote)
+                return true
+            }
+        }
+
+        resumeScanningIfEligible()
+        gattSessionManager.startServer()
+        return false
+    }
+
+    fun resumeScanningForOutboxIfNeeded() {
+        resumeScanningIfEligible()
+    }
+
+    fun markExternalMessagesAcknowledged(msgIds: Collection<String>) {
+        val cleanIds = msgIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        if (cleanIds.isEmpty()) return
+        markOutgoingMessagesAcknowledged(cleanIds)
+        val iterator = pendingEncryptedRetries.iterator()
+        while (iterator.hasNext()) {
+            val item = iterator.next()
+            if (item.third in cleanIds) {
+                iterator.remove()
+            }
+        }
+    }
+
     init {
         gattSessionManager.compactAvatarBytesProvider = {
             resolveTransferableCompactAvatarBytes(currentUserProfile)
@@ -1199,6 +1389,7 @@ class BleProximityTransport(
         gattSessionManager.onClientLinkClosed = { closedMac, status ->
             if (status != 0 && !closedMac.isNullOrBlank()) {
                 lastFailedClientMac = closedMac
+                onClientConnectFailedForOutbox?.invoke(activePeerId ?: closedMac, closedMac, status)
             }
             // Always resume BLE scanning when a GATT Client link disconnects/fails, even if
             // GATT Server still has a subscribed client (where connectionState stays CONNECTED),
@@ -1330,7 +1521,16 @@ class BleProximityTransport(
                         frame is WireFrame.WifiApFallback ||
                         frame is WireFrame.PhotoTransferDone
 
-                if (!isControlFrame && !rateLimiter.allowMessage(effectivePeerId)) {
+                val inboundPeerAliases = collectPeerAliases(effectivePeerId, frameSenderId, rawSenderMac)
+                val hasVerifiedE2eeSession = sessionCryptoManager.hasSessionForPeer(inboundPeerAliases)
+                val isAcceptedPeer = isPeerAcceptedProvider?.invoke(inboundPeerAliases) == true
+
+                if (HybridMessagingPolicy.shouldApplyInboundRateLimit(
+                        isControlFrame = isControlFrame,
+                        isAcceptedPeer = isAcceptedPeer,
+                        hasE2eeSession = hasVerifiedE2eeSession
+                    ) && !rateLimiter.allowMessage(effectivePeerId)
+                ) {
                     LayoverFileLogger.log("Dropping rate-limited frame from peer: $effectivePeerId")
                     diagnosticsTracker.incrementRateLimitedDrops()
                     return@collect
@@ -1608,7 +1808,7 @@ class BleProximityTransport(
                 diagnosticsTracker.updateSessionFingerprint(outcome.fingerprint)
                 diagnosticsTracker.updateLastErrorMessage(null)
                 _e2eeSessionReadyFlow.tryEmit(effectivePeerId)
-                flushPendingRetries()
+                flushPendingRetries(readyPeerId = effectivePeerId)
             } else {
                 LayoverFileLogger.log(
                     "Ignoring out-of-order KeyExchange response from $effectivePeerId " +
@@ -1683,7 +1883,7 @@ class BleProximityTransport(
                     )
                 }
                 _e2eeSessionReadyFlow.tryEmit(effectivePeerId)
-                flushPendingRetries()
+                flushPendingRetries(readyPeerId = effectivePeerId)
                 return
             }
 
@@ -1722,7 +1922,7 @@ class BleProximityTransport(
                     )
                 }
                 _e2eeSessionReadyFlow.tryEmit(effectivePeerId)
-                flushPendingRetries()
+                flushPendingRetries(readyPeerId = effectivePeerId)
                 return
             }
 
@@ -2362,14 +2562,18 @@ class BleProximityTransport(
         }
     }
 
-    private fun flushPendingRetries() {
-        val activeAliases = collectPeerAliases(activePeerId, lastGattMac)
+    private fun flushPendingRetries(readyPeerId: String? = null) {
+        val effectiveReadyPeerId = readyPeerId?.takeIf { it.isNotBlank() } ?: activePeerId ?: lastGattMac
+        val activeAliases = collectPeerAliases(readyPeerId, activePeerId, lastGattMac)
         if (!sessionCryptoManager.hasSessionForPeer(activeAliases)) return
         if (!gattSessionManager.hasReadyChannel()) return
         val remaining = mutableListOf<Triple<String, String, String>>()
         while (pendingEncryptedRetries.isNotEmpty()) {
             val item = pendingEncryptedRetries.poll() ?: break
-            val itemAliases = collectPeerAliases(item.first, activePeerId, lastGattMac)
+            if (isOutgoingMessageAcknowledged(item.third)) {
+                continue
+            }
+            val itemAliases = collectPeerAliases(item.first, readyPeerId, activePeerId, lastGattMac)
             if (sessionCryptoManager.hasSessionForPeer(itemAliases) &&
                 !sessionCryptoManager.needsReconnectConfirmation(itemAliases)
             ) {
@@ -2383,7 +2587,7 @@ class BleProximityTransport(
         val remainingDeletes = mutableListOf<Pair<String, String>>()
         while (pendingEncryptedDeleteRetries.isNotEmpty()) {
             val item = pendingEncryptedDeleteRetries.poll() ?: break
-            val itemAliases = collectPeerAliases(item.first, activePeerId, lastGattMac)
+            val itemAliases = collectPeerAliases(item.first, readyPeerId, activePeerId, lastGattMac)
             if (sessionCryptoManager.hasSessionForPeer(itemAliases) &&
                 !sessionCryptoManager.needsReconnectConfirmation(itemAliases)
             ) {
@@ -2400,7 +2604,7 @@ class BleProximityTransport(
         }
         val remainingDeliveredAcks = mutableListOf<Pair<String, List<String>>>()
         for (item in deliveredSnapshot) {
-            val itemAliases = collectPeerAliases(item.first, activePeerId, lastGattMac)
+            val itemAliases = collectPeerAliases(item.first, readyPeerId, activePeerId, lastGattMac)
             if (sessionCryptoManager.hasSessionForPeer(itemAliases) &&
                 !sessionCryptoManager.needsReconnectConfirmation(itemAliases)
             ) {
@@ -2417,7 +2621,11 @@ class BleProximityTransport(
         }
         val remainingSeenAcks = mutableListOf<Pair<String, List<String>>>()
         for (item in seenSnapshot) {
-            val itemAliases = collectPeerAliases(item.first, activePeerId, lastGattMac)
+            if (isPeerIdentifierMuted(item.first)) {
+                LayoverFileLogger.log("Dropping queued MESSAGE_SEEN retry for muted peerId=${item.first}")
+                continue
+            }
+            val itemAliases = collectPeerAliases(item.first, readyPeerId, activePeerId, lastGattMac)
             if (sessionCryptoManager.hasSessionForPeer(itemAliases) &&
                 !sessionCryptoManager.needsReconnectConfirmation(itemAliases)
             ) {
@@ -2427,6 +2635,8 @@ class BleProximityTransport(
             }
         }
         remainingSeenAcks.forEach { pendingSeenAckRetries.add(it) }
+
+        onBleSessionReadyForPeer?.invoke(effectiveReadyPeerId)
     }
 
     fun sendMessageDeliveredAck(peerId: String, msgIds: List<String>): Boolean {
@@ -2452,6 +2662,10 @@ class BleProximityTransport(
         val cleanIds = msgIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (peerId.isBlank() || cleanIds.isEmpty()) return false
         if (isPeerIdentifierBlocked(peerId, activePeerId, lastGattMac)) {
+            return false
+        }
+        if (isSeen && isPeerIdentifierMuted(peerId)) {
+            LayoverFileLogger.log("Suppressed BLE MESSAGE_SEEN ACK for muted peerId=$peerId, msgIds=$cleanIds")
             return false
         }
         gattSessionManager.pruneStaleServerSubscribers(if (isSeen) "sendMessageSeenAck" else "sendMessageDeliveredAck")
@@ -2623,6 +2837,7 @@ class BleProximityTransport(
             } else if (channelReady) {
                 initiateE2eeHandshake(isReset = false)
             }
+            onBleChatDeliveryFallbackNeeded?.invoke(peerId, resolvedMsgId, text)
             return
         }
 
@@ -2636,6 +2851,7 @@ class BleProximityTransport(
                 connectGattDevice(peerId)
             }
             diagnosticsTracker.updateLastErrorMessage("E2EE key session missing - re-initiating handshake")
+            onBleChatDeliveryFallbackNeeded?.invoke(peerId, resolvedMsgId, text)
             return
         }
 
@@ -2646,7 +2862,7 @@ class BleProximityTransport(
         val deliveryJob = scope.launch {
             val thisJob = coroutineContext[Job]
             try {
-                deliverOutgoingChatMessageWithFallback(
+                val deliveredOverBle = deliverOutgoingChatMessageWithFallback(
                     msgId = resolvedMsgId,
                     peerId = peerId,
                     text = text,
@@ -2704,6 +2920,12 @@ class BleProximityTransport(
                         sent
                     }
                 )
+                if (!deliveredOverBle &&
+                    !isOutgoingMessageAcknowledged(resolvedMsgId) &&
+                    !isPeerIdentifierBlocked(peerId, activePeerId, lastGattMac)
+                ) {
+                    onBleChatDeliveryFallbackNeeded?.invoke(peerId, resolvedMsgId, text)
+                }
             } finally {
                 if (thisJob != null) {
                     activeChatDeliveryJobs.remove(resolvedMsgId, thisJob)

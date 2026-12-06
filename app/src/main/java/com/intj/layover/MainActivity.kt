@@ -1133,6 +1133,14 @@ class MainActivity : ComponentActivity() {
                         onOpenChatPeer = { peerId ->
                             runtime.setActiveChatPeerId(peerId)
                         },
+                        onSendChatMessage = { peerId, text, msgId, replyToText ->
+                            runtime.sendChatMessage(
+                                peerId = peerId,
+                                text = text,
+                                msgId = msgId,
+                                replyToText = replyToText
+                            )
+                        },
                         onPlayOutgoingChatChime = { peerId ->
                             runtime.playOutgoingChatChime(peerId)
                         },

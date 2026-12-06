@@ -151,6 +151,35 @@ object OnlineIdentityRules {
         val afterScheme = trimmed.substringAfter("://")
         return afterScheme.isNotBlank() && !afterScheme.contains(' ')
     }
+
+    /**
+     * Resolves the effective signaling WebSocket URL from an optional persisted override and the
+     * build's [defaultUrl]. Because Cloudflare Quick Tunnel (`*.trycloudflare.com`) hostnames rotate
+     * across tunnel restarts, any persisted override pointing to a stale `trycloudflare.com` host
+     * different from [defaultUrl] is automatically ignored in favor of [defaultUrl].
+     */
+    fun resolveEffectiveSignalingUrl(storedOverride: String?, defaultUrl: String): String {
+        val fallback = defaultUrl.trim()
+        val candidate = storedOverride?.trim().orEmpty()
+        if (!isValidSignalingUrl(candidate)) return fallback
+        val candidateHost = candidate
+            .substringAfter("://")
+            .substringBefore("/")
+            .substringBefore(":")
+            .lowercase(Locale.ROOT)
+        val fallbackHost = fallback
+            .substringAfter("://")
+            .substringBefore("/")
+            .substringBefore(":")
+            .lowercase(Locale.ROOT)
+        if (candidateHost.endsWith(".trycloudflare.com") &&
+            fallbackHost.isNotEmpty() &&
+            candidateHost != fallbackHost
+        ) {
+            return fallback
+        }
+        return candidate
+    }
 }
 
 /**
@@ -184,10 +213,13 @@ class OnlineIdentityManager(
     suspend fun loadPersistedState(): OnlineIdentity? = mutex.withLock {
         val prefs = appContext.onlineIdentityDataStore.data.first()
         val storedOverride = prefs[KEY_SIGNALING_URL_OVERRIDE]?.trim().orEmpty()
-        _signalingUrl.value = if (OnlineIdentityRules.isValidSignalingUrl(storedOverride)) {
-            storedOverride
-        } else {
-            defaultSignalingUrl.trim()
+        val effectiveUrl = OnlineIdentityRules.resolveEffectiveSignalingUrl(storedOverride, defaultSignalingUrl)
+        _signalingUrl.value = effectiveUrl
+        if (storedOverride.isNotEmpty() && effectiveUrl != storedOverride) {
+            appContext.onlineIdentityDataStore.edit { mutable ->
+                mutable.remove(KEY_SIGNALING_URL_OVERRIDE)
+            }
+            LayoverFileLogger.log("OnlineIdentityManager: cleared stale signaling URL override; using default=$effectiveUrl")
         }
 
         val username = prefs[KEY_USERNAME]?.trim().orEmpty()
@@ -240,10 +272,13 @@ class OnlineIdentityManager(
 
         val prefs = appContext.onlineIdentityDataStore.data.first()
         val storedOverride = prefs[KEY_SIGNALING_URL_OVERRIDE]?.trim().orEmpty()
-        _signalingUrl.value = if (OnlineIdentityRules.isValidSignalingUrl(storedOverride)) {
-            storedOverride
-        } else {
-            defaultSignalingUrl.trim()
+        val effectiveUrl = OnlineIdentityRules.resolveEffectiveSignalingUrl(storedOverride, defaultSignalingUrl)
+        _signalingUrl.value = effectiveUrl
+        if (storedOverride.isNotEmpty() && effectiveUrl != storedOverride) {
+            appContext.onlineIdentityDataStore.edit { mutable ->
+                mutable.remove(KEY_SIGNALING_URL_OVERRIDE)
+            }
+            LayoverFileLogger.log("OnlineIdentityManager: cleared stale signaling URL override; using default=$effectiveUrl")
         }
 
         var publicKey = prefs[KEY_PUBLIC_KEY]?.trim().orEmpty()
