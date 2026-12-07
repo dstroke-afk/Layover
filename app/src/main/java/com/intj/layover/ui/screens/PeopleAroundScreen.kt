@@ -345,6 +345,7 @@ fun PeopleAroundScreen(
             uiState.transport.downloadPeerProfilePicture(peerId, digest)
         }
     },
+    onEnsurePeerOnlineAvatar: (onlineKey: String) -> Unit = {},
     onNavigateToProfile: () -> Unit,
     onNavigateToSettings: () -> Unit = {},
     onNavigateBack: () -> Unit,
@@ -932,6 +933,12 @@ fun PeopleAroundScreen(
                         unreadCountsByPeerId = uiState.unreadCountsByPeerId,
                         peerCandidates = peerCandidates
                     )
+                    val peerOnlineKey = peer.onlineKey?.trim()?.takeIf { it.isNotEmpty() }
+                    LaunchedEffect(peerOnlineKey) {
+                        if (peerOnlineKey != null) {
+                            onEnsurePeerOnlineAvatar(peerOnlineKey)
+                        }
+                    }
                     val avatarDigest = remember(peer.avatar.avatarBase64OrBytes) {
                         PeerDpCacheStore.computeAvatarDigest(peer.avatar.avatarBase64OrBytes)
                     }

@@ -29,6 +29,31 @@ data class OnlineChatPlaintextPayload(
     val senderDisplayName: String? = null
 )
 
+data class OnlinePhotoRelayPayload(
+    val transferId: String,
+    val keyB64: String,
+    val ivB64: String,
+    val messageId: String,
+    val sizeBytes: Long,
+    val mimeType: String = "image/jpeg",
+    val fileName: String? = null,
+    val timestampMillis: Long = System.currentTimeMillis(),
+    val senderDeviceId: String? = null,
+    val senderDisplayName: String? = null
+)
+
+data class EncryptedRelayPhotoBlob(
+    val keyBytes: ByteArray,
+    val ivBytes: ByteArray,
+    val ciphertext: ByteArray
+) {
+    val keyB64: String
+        get() = Base64.getEncoder().encodeToString(keyBytes)
+
+    val ivB64: String
+        get() = Base64.getEncoder().encodeToString(ivBytes)
+}
+
 /**
  * End-to-end encryption for online Wi-Fi / Mobile Data fallback chat frames relayed through
  * `SignalingWS` using ephemeral EC P-256 ECDH + SHA-256 key derivation + AES-256-GCM.
@@ -199,6 +224,95 @@ object OnlineChatCrypto {
                 }
             }.distinct()
         }.getOrDefault(emptyList())
+    }
+
+    fun encodePhotoRelayPlaintextJson(payload: OnlinePhotoRelayPayload): String {
+        return JSONObject().apply {
+            put("transferId", payload.transferId.trim())
+            put("keyB64", payload.keyB64.trim())
+            put("ivB64", payload.ivB64.trim())
+            put("messageId", payload.messageId.trim())
+            put("sizeBytes", payload.sizeBytes.coerceAtLeast(0L))
+            put("mimeType", payload.mimeType.ifBlank { "image/jpeg" })
+            put("ts", payload.timestampMillis)
+            if (!payload.fileName.isNullOrBlank()) {
+                put("fileName", payload.fileName.trim())
+            }
+            if (!payload.senderDeviceId.isNullOrBlank()) {
+                put("senderId", payload.senderDeviceId.trim())
+            }
+            if (!payload.senderDisplayName.isNullOrBlank()) {
+                put("senderName", payload.senderDisplayName.trim())
+            }
+        }.toString()
+    }
+
+    fun decodePhotoRelayPlaintextJson(rawJson: String): OnlinePhotoRelayPayload? {
+        return runCatching {
+            val obj = JSONObject(rawJson)
+            val transferId = obj.optString("transferId", "").trim()
+            val keyB64 = obj.optString("keyB64", "").trim()
+            val ivB64 = obj.optString("ivB64", "").trim()
+            val messageId = obj.optString("messageId", "").trim()
+            if (transferId.isEmpty() || keyB64.isEmpty() || ivB64.isEmpty() || messageId.isEmpty()) {
+                return null
+            }
+            val sizeBytes = obj.optLong("sizeBytes", 0L).coerceAtLeast(0L)
+            val mimeType = obj.optString("mimeType", "").trim().ifEmpty { "image/jpeg" }
+            val fileName = obj.optString("fileName", "").trim().takeIf { it.isNotEmpty() }
+            val ts = obj.optLong("ts", System.currentTimeMillis())
+            val senderId = obj.optString("senderId", "").trim().takeIf { it.isNotEmpty() }
+            val senderName = obj.optString("senderName", "").trim().takeIf { it.isNotEmpty() }
+            OnlinePhotoRelayPayload(
+                transferId = transferId,
+                keyB64 = keyB64,
+                ivB64 = ivB64,
+                messageId = messageId,
+                sizeBytes = sizeBytes,
+                mimeType = mimeType,
+                fileName = fileName,
+                timestampMillis = if (ts > 0L) ts else System.currentTimeMillis(),
+                senderDeviceId = senderId,
+                senderDisplayName = senderName
+            )
+        }.getOrNull()
+    }
+
+    /**
+     * Encrypts photo bytes with a fresh random 256-bit AES key and 12-byte random IV using
+     * AES-256-GCM (128-bit auth tag) for opaque relay upload to `/api/media/relay/:transferId`.
+     */
+    fun encryptRelayPhotoBytes(plainBytes: ByteArray): EncryptedRelayPhotoBlob {
+        require(plainBytes.isNotEmpty()) { "Relay photo bytes must not be empty" }
+        val keyBytes = ByteArray(32).also { secureRandom.nextBytes(it) }
+        val ivBytes = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(GCM_TAG_BITS, ivBytes))
+        val ciphertext = cipher.doFinal(plainBytes)
+        return EncryptedRelayPhotoBlob(
+            keyBytes = keyBytes,
+            ivBytes = ivBytes,
+            ciphertext = ciphertext
+        )
+    }
+
+    /**
+     * Decrypts an AES-256-GCM encrypted photo blob downloaded from `/api/media/relay/:transferId`.
+     */
+    fun decryptRelayPhotoBytes(
+        ciphertext: ByteArray,
+        keyB64: String,
+        ivB64: String
+    ): ByteArray {
+        val decoder = Base64.getDecoder()
+        val keyBytes = decoder.decode(keyB64.trim())
+        val ivBytes = decoder.decode(ivB64.trim())
+        require(keyBytes.size == 32) { "Relay photo AES key must be 32 bytes" }
+        require(ivBytes.size == GCM_IV_BYTES) { "Relay photo AES-GCM IV must be $GCM_IV_BYTES bytes" }
+        require(ciphertext.size >= 16) { "Relay photo ciphertext is too short" }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), GCMParameterSpec(GCM_TAG_BITS, ivBytes))
+        return cipher.doFinal(ciphertext)
     }
 
     private fun deriveAesKey(

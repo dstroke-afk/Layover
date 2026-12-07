@@ -1129,6 +1129,9 @@ class MainActivity : ComponentActivity() {
                         peerOnlineKeyResolver = { aliases ->
                             runtime.resolvePeerOnlineKey(aliases)
                         },
+                        onEnsurePeerOnlineAvatar = { onlineKey ->
+                            runtime.ensurePeerOnlineAvatarLoaded(onlineKey)
+                        },
                         onOpenChatPeer = { peerId ->
                             runtime.setActiveChatPeerId(peerId)
                         },

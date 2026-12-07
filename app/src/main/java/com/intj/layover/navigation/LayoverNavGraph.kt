@@ -216,6 +216,7 @@ fun LayoverNavGraph(
         Result.failure(IllegalStateException("Auth service unavailable"))
     },
     peerOnlineKeyResolver: (Collection<String>) -> String? = { null },
+    onEnsurePeerOnlineAvatar: (String) -> Unit = {},
     onOpenChatPeer: (String) -> Unit = {},
     onSendChatMessage: ((peerId: String, text: String, msgId: String, replyToText: String?) -> Unit)? = null,
     onPlayOutgoingChatChime: (String) -> Unit = {},
@@ -493,6 +494,7 @@ fun LayoverNavGraph(
                         uiState.transport.downloadPeerProfilePicture(peerId, digest)
                     }
                 },
+                onEnsurePeerOnlineAvatar = onEnsurePeerOnlineAvatar,
                 onNavigateToProfile = {
                     navController.navigate(LayoverRoute.Profile.route)
                 },
@@ -812,6 +814,7 @@ fun LayoverNavGraph(
                         uiState.transport.downloadPeerProfilePicture(resolvedTargetId, digest)
                     }
                 },
+                onEnsurePeerOnlineAvatar = onEnsurePeerOnlineAvatar,
                 onNavigateBack = {
                     navController.popBackStack()
                 }

@@ -73,6 +73,7 @@ sealed interface SignalingEvent {
 
 object OnlineChatEnvelopeKind {
     const val CHAT_ENCRYPTED = "CHAT_ENCRYPTED"
+    const val PHOTO_RELAY = "PHOTO_RELAY"
     const val MESSAGE_DELIVERED = "MESSAGE_DELIVERED"
     const val MESSAGE_SEEN = "MESSAGE_SEEN"
     const val ONLINE_KEY_EXCHANGE = "ONLINE_KEY_EXCHANGE"

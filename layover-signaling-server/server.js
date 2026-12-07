@@ -93,6 +93,40 @@ function resolveSafeMediaPath(onlineId, fileId) {
   return { safeOnlineId, safeFileId, userDir, filePath };
 }
 
+function resolveSafeAvatarPath(onlineId) {
+  const safeOnlineId = sanitizeSegment(onlineId).toLowerCase();
+  if (!safeOnlineId) {
+    return null;
+  }
+  const rootResolved = path.resolve(MEDIA_ROOT);
+  const avatarsDir = path.resolve(rootResolved, "avatars");
+  const filePath = path.resolve(avatarsDir, `${safeOnlineId}.jpg`);
+  if (
+    !avatarsDir.startsWith(rootResolved + path.sep) ||
+    !filePath.startsWith(avatarsDir + path.sep)
+  ) {
+    return null;
+  }
+  return { safeOnlineId, avatarsDir, filePath };
+}
+
+function resolveSafeRelayPath(transferId) {
+  const safeTransferId = sanitizeSegment(transferId);
+  if (!safeTransferId) {
+    return null;
+  }
+  const rootResolved = path.resolve(MEDIA_ROOT);
+  const relayDir = path.resolve(rootResolved, "relay");
+  const filePath = path.resolve(relayDir, `${safeTransferId}.enc`);
+  if (
+    !relayDir.startsWith(rootResolved + path.sep) ||
+    !filePath.startsWith(relayDir + path.sep)
+  ) {
+    return null;
+  }
+  return { safeTransferId, relayDir, filePath };
+}
+
 function serializeUser(doc) {
   return {
     onlineId: doc.onlineId,
@@ -100,6 +134,7 @@ function serializeUser(doc) {
     age: doc.age ?? null,
     gender: doc.gender ?? null,
     onlinePublicKey: doc.onlinePublicKey ?? null,
+    avatarUpdatedAt: doc.avatarUpdatedAt ?? null,
     createdAt: doc.createdAt ?? null,
     updatedAt: doc.updatedAt ?? null,
   };
@@ -205,6 +240,18 @@ const jsonParser = express.json({ limit: "25mb" });
 const rawMediaParser = express.raw({
   type: "application/octet-stream",
   limit: "15mb",
+});
+
+// Raw binary parser for avatar uploads (2mb limit)
+const rawAvatarParser = express.raw({
+  type: ["application/octet-stream", "image/jpeg"],
+  limit: "2mb",
+});
+
+// Raw binary parser for encrypted online photo relay uploads (5mb limit)
+const rawRelayParser = express.raw({
+  type: "application/octet-stream",
+  limit: "5mb",
 });
 
 // GET /api/auth/generate-id
@@ -434,6 +481,7 @@ app.get(
         age: userDoc.age ?? null,
         gender: userDoc.gender ?? null,
         onlinePublicKey: userDoc.onlinePublicKey ?? null,
+        avatarUpdatedAt: userDoc.avatarUpdatedAt ?? null,
         isOnline: isPeerConnectedOnWs(userDoc.onlineId),
       });
     } catch (err) {
@@ -442,6 +490,149 @@ app.get(
     }
   }
 );
+
+// POST /api/users/avatar
+app.post(
+  "/api/users/avatar",
+  requireAuth,
+  requireMongo,
+  rawAvatarParser,
+  async (req, res) => {
+    try {
+      const resolved = resolveSafeAvatarPath(req.onlineId);
+      if (!resolved) {
+        return res.status(400).json({ error: "INVALID_ONLINE_ID" });
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        return res.status(400).json({ error: "EMPTY_MEDIA_BODY" });
+      }
+
+      await fsp.mkdir(resolved.avatarsDir, { recursive: true });
+      const tmpPath = `${resolved.filePath}.tmp.${Date.now()}`;
+      await fsp.writeFile(tmpPath, req.body);
+      await fsp.rename(tmpPath, resolved.filePath);
+
+      const avatarUpdatedAt = Date.now();
+      await usersCol.updateOne(
+        {
+          $or: [
+            { onlineId: req.onlineId },
+            { onlineIdLower: req.onlineId.toLowerCase() },
+            { onlineId: req.onlineId.toUpperCase() },
+          ],
+        },
+        {
+          $set: {
+            avatarUpdatedAt,
+            updatedAt: new Date(avatarUpdatedAt),
+          },
+        }
+      );
+
+      return res.status(200).json({
+        ok: true,
+        avatarUpdatedAt,
+      });
+    } catch (err) {
+      console.error("[api] post user avatar error:", err);
+      return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
+    }
+  }
+);
+
+// GET /api/users/avatar/:onlineId
+app.get("/api/users/avatar/:onlineId", requireAuth, async (req, res) => {
+  try {
+    const resolved = resolveSafeAvatarPath(req.params.onlineId);
+    if (!resolved) {
+      return res.status(400).json({ error: "INVALID_ONLINE_ID" });
+    }
+
+    try {
+      await fsp.access(resolved.filePath, fs.constants.R_OK);
+    } catch {
+      return res.status(404).json({ error: "AVATAR_NOT_FOUND" });
+    }
+
+    res.setHeader("Content-Type", "image/jpeg");
+    const stream = fs.createReadStream(resolved.filePath);
+    stream.on("error", (streamErr) => {
+      console.error("[api] read avatar stream error:", streamErr);
+      if (!res.headersSent) {
+        res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
+      } else {
+        res.destroy(streamErr);
+      }
+    });
+    return stream.pipe(res);
+  } catch (err) {
+    console.error("[api] get user avatar error:", err);
+    return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
+  }
+});
+
+// POST /api/media/relay/:transferId
+app.post(
+  "/api/media/relay/:transferId",
+  requireAuth,
+  rawRelayParser,
+  async (req, res) => {
+    try {
+      const resolved = resolveSafeRelayPath(req.params.transferId);
+      if (!resolved) {
+        return res.status(400).json({ error: "INVALID_TRANSFER_ID" });
+      }
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        return res.status(400).json({ error: "EMPTY_MEDIA_BODY" });
+      }
+
+      await fsp.mkdir(resolved.relayDir, { recursive: true });
+      const tmpPath = `${resolved.filePath}.tmp.${Date.now()}`;
+      await fsp.writeFile(tmpPath, req.body);
+      await fsp.rename(tmpPath, resolved.filePath);
+
+      return res.status(201).json({
+        ok: true,
+        transferId: resolved.safeTransferId,
+        sizeBytes: req.body.length,
+      });
+    } catch (err) {
+      console.error("[api] post relay media error:", err);
+      return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
+    }
+  }
+);
+
+// GET /api/media/relay/:transferId
+app.get("/api/media/relay/:transferId", requireAuth, async (req, res) => {
+  try {
+    const resolved = resolveSafeRelayPath(req.params.transferId);
+    if (!resolved) {
+      return res.status(400).json({ error: "INVALID_TRANSFER_ID" });
+    }
+
+    try {
+      await fsp.access(resolved.filePath, fs.constants.R_OK);
+    } catch {
+      return res.status(404).json({ error: "RELAY_MEDIA_NOT_FOUND" });
+    }
+
+    res.setHeader("Content-Type", "application/octet-stream");
+    const stream = fs.createReadStream(resolved.filePath);
+    stream.on("error", (streamErr) => {
+      console.error("[api] read relay media stream error:", streamErr);
+      if (!res.headersSent) {
+        res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
+      } else {
+        res.destroy(streamErr);
+      }
+    });
+    return stream.pipe(res);
+  } catch (err) {
+    console.error("[api] get relay media error:", err);
+    return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
+  }
+});
 
 // POST /api/backup/chats
 app.post(
@@ -853,7 +1044,22 @@ wss.on("close", () => {
 // ---------------------------------------------------------------------------
 // Startup & Graceful Shutdown
 // ---------------------------------------------------------------------------
+async function ensureMediaDirs() {
+  const dirs = [
+    path.resolve(MEDIA_ROOT, "avatars"),
+    path.resolve(MEDIA_ROOT, "relay"),
+  ];
+  for (const dir of dirs) {
+    try {
+      await fsp.mkdir(dir, { recursive: true });
+    } catch (err) {
+      console.warn(`[media] Failed to create directory ${dir}:`, err.message);
+    }
+  }
+}
+
 async function start() {
+  await ensureMediaDirs();
   await connectMongo();
   server.listen(PORT, HOST, () => {
     console.log(

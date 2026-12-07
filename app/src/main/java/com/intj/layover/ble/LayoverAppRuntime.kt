@@ -12,6 +12,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.intj.layover.audio.ChatSoundPlayer
 import com.intj.layover.audio.ChatSoundPolicy
+import com.intj.layover.backup.BackupSnapshotCodec
 import com.intj.layover.backup.LayoverBackupManager
 import com.intj.layover.calling.CallMediaType
 import com.intj.layover.calling.DialTargetValidationResult
@@ -21,6 +22,7 @@ import com.intj.layover.calling.MissedCallPolicy
 import com.intj.layover.calling.OnlineChatCrypto
 import com.intj.layover.calling.OnlineChatEnvelopeKind
 import com.intj.layover.calling.OnlineChatPlaintextPayload
+import com.intj.layover.calling.OnlinePhotoRelayPayload
 import com.intj.layover.calling.OnlineIdentity
 import com.intj.layover.calling.OnlineIdentityManager
 import com.intj.layover.calling.OnlineIdentityRules
@@ -54,7 +56,11 @@ import com.intj.layover.notifications.UnreadMessageTracker
 import com.intj.layover.p2p.WireFrame
 import com.intj.layover.ui.screens.canonicalDeduplicatePeers
 import com.intj.layover.ui.screens.formatMessageBubbleTimestamp
+import com.intj.layover.wifi.OnlinePhotoTransferPolicy
 import com.intj.layover.wifi.PeerDpCacheStore
+import com.intj.layover.wifi.PhotoLoadResult
+import com.intj.layover.wifi.PhotoSizeValidator
+import com.intj.layover.wifi.PhotoTransportRoute
 import com.intj.layover.wifi.WifiPhotoTransferManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -97,6 +103,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         private const val MAX_PERSISTED_MESSAGES_PER_PEER = 200
         private const val PEER_PRESENCE_SWEEP_INTERVAL_MS = 10_000L
         private const val BACKUP_DEBOUNCE_MS = 15_000L
+        private const val ONLINE_AVATARS_DIR_NAME = "layover_avatars"
+        private const val ONLINE_AVATAR_MAX_BYTES = 2 * 1024 * 1024
+        private const val PEER_AVATAR_REFRESH_TTL_MS = 5 * 60 * 1000L
+        private const val PEER_AVATAR_RETRY_BACKOFF_MS = 30_000L
+        private const val ONLINE_PHOTO_FALLBACK_WINDOW_MS = 10_000L
 
         internal fun customBackgroundFile(filesDir: File): File =
             File(File(filesDir, CUSTOM_BACKGROUND_DIR_NAME), CUSTOM_BACKGROUND_FILE_NAME)
@@ -748,6 +759,18 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     )
 
     private val cachedPeerMetaByAlias = ConcurrentHashMap<String, CachedPeerProfileMeta>()
+    private val inFlightOnlineAvatarKeys = ConcurrentHashMap.newKeySet<String>()
+    private val lastOnlineAvatarAttemptMillis = ConcurrentHashMap<String, Long>()
+    private val lastOnlineAvatarSucceededKeys = ConcurrentHashMap.newKeySet<String>()
+    private data class PendingOnlinePhotoFallback(
+        val peerId: String,
+        val uriString: String,
+        val transferId: String,
+        val messageId: String,
+        val sentAtMillis: Long,
+        val fallbackTriggered: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false)
+    )
+    private val pendingOnlinePhotoFallbacksByPeerKey = ConcurrentHashMap<String, PendingOnlinePhotoFallback>()
     private val sentSeenAckMsgIds = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
     private val highestDeliveryStatusByMsgId = ConcurrentHashMap<String, Pair<MessageDeliveryStatus, Long>>()
 
@@ -1049,26 +1072,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         )
 
         bleTransport.onSendPhotoRequested = { peerId, uriString ->
-            runCatching { Uri.parse(uriString) }
-                .onSuccess { uri -> wifiPhotoTransferManager.sendPhotoFromUri(peerId, uri) }
-                .onFailure { setPhotoErrorForPeer(peerId, "Unable to read selected photo") }
+            sendPhotoOnlineFirstOrHotspotFallback(peerId, uriString)
         }
         bleTransport.onDownloadPhotoRequested = { peerId, transferId ->
             wifiPhotoTransferManager.requestDownload(peerId, transferId)
         }
         bleTransport.onDownloadPeerDpRequested = { peerId, avatarDigest ->
-            val matchedPeer = findMatchingPeer(_uiState.value.nearbyPeers, peerId)
-            val stableSeeds = listOfNotNull(peerId, matchedPeer?.id, matchedPeer?.handle)
-                .filter { it.isNotBlank() }
-            val expandedAliases = (
-                PeerAliasRegistry.resolveStableIdentifiers(stableSeeds) + stableSeeds
-            ).filter { it.isNotBlank() }.toSet()
-            val targetPeerId = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
-            wifiPhotoTransferManager.requestPeerFullResDp(
-                peerId = targetPeerId,
-                peerAliases = expandedAliases,
-                avatarDigest = avatarDigest
-            )
+            requestPeerFullResDpOnlineFirst(peerId, avatarDigest)
         }
         bleTransport.onCancelPhotoRequested = { transferId ->
             wifiPhotoTransferManager.cancelTransfer(transferId)
@@ -1485,6 +1495,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 current.copy(nearbyPeers = updatedPeers)
             }
         }
+        ensurePeerOnlineAvatarLoaded(normalizedKey)
     }
 
     fun resolvePeerOnlineKey(aliases: Collection<String>): String? = lookupPeerOnlineKey(aliases)
@@ -2293,6 +2304,17 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         if (targetOnlineKey.isEmpty()) return
         markPeerOfflineFromSignaling(targetOnlineKey)
         val now = System.currentTimeMillis()
+        val pendingPhoto = pendingOnlinePhotoFallbacksByPeerKey.remove(targetOnlineKey)
+        if (pendingPhoto != null &&
+            (now - pendingPhoto.sentAtMillis) <= ONLINE_PHOTO_FALLBACK_WINDOW_MS &&
+            pendingPhoto.fallbackTriggered.compareAndSet(false, true)
+        ) {
+            LayoverFileLogger.log(
+                "Online photo relay SIGNAL_FAILED (PEER_OFFLINE) for peer=$targetOnlineKey; " +
+                    "falling back to LocalOnlyHotspot for transferId=${pendingPhoto.transferId}"
+            )
+            triggerHotspotPhotoFallbackAfterOnlineFailure(pendingPhoto)
+        }
         val recentAcks = recentlySentOnlineAcks.remove(targetOnlineKey)
         if (!recentAcks.isNullOrEmpty()) {
             scope.launch(Dispatchers.IO) {
@@ -2399,6 +2421,10 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 OnlineChatEnvelopeKind.MESSAGE_DELIVERED -> {
                     val ackedIds = OnlineChatCrypto.decodeAckMsgIdsJson(decryptedJson)
                     if (ackedIds.isNotEmpty()) {
+                        val pendingPhoto = pendingOnlinePhotoFallbacksByPeerKey[fromOnlineKey]
+                        if (pendingPhoto != null && pendingPhoto.messageId in ackedIds) {
+                            pendingOnlinePhotoFallbacksByPeerKey.remove(fromOnlineKey, pendingPhoto)
+                        }
                         LayoverFileLogger.log("Online MESSAGE_DELIVERED received: msgIds=$ackedIds")
                         advanceOutgoingMessageDeliveryStatus(ackedIds, MessageDeliveryStatus.DELIVERED)
                         outboxInFlightTracker.clearInFlight(ackedIds)
@@ -2597,6 +2623,120 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
                     // Receiving a message proves this peer is online right now -> flush any queued outbox items
                     scheduleOutboxFlush(reason = "peer_online_chat_received", immediate = true)
+                }
+
+                OnlineChatEnvelopeKind.PHOTO_RELAY -> {
+                    val payload = OnlineChatCrypto.decodePhotoRelayPlaintextJson(decryptedJson) ?: return@launch
+                    val authToken = onlineIdentityManager.getAuthToken()?.trim().orEmpty()
+                    if (authToken.isEmpty()) {
+                        LayoverFileLogger.logError("Online PHOTO_RELAY: missing auth token for transferId=${payload.transferId}")
+                        return@launch
+                    }
+
+                    val senderAliasList = listOfNotNull(
+                        primaryPeerId,
+                        canonicalPeerIdHint,
+                        payload.senderDeviceId,
+                        existingPeers.firstOrNull()?.handle?.takeIf { it.isNotBlank() }
+                    ).distinct()
+                    PeerAliasRegistry.linkAliases(senderAliasList.filter { PeerAliasRegistry.isStablePeerIdentifier(it) })
+
+                    val resolvedPeer = existingPeers.firstOrNull()
+                        ?: PeerSearchAndReconnectPolicy.buildReconnectedPeer(
+                            normalizedOnlineKey = fromOnlineKey,
+                            displayNameOverride = payload.senderDisplayName
+                        ).copy(
+                            id = payload.senderDeviceId?.takeIf { PeerAliasRegistry.isStablePeerIdentifier(it) }
+                                ?: canonicalPeerIdHint,
+                            handle = payload.senderDeviceId?.takeIf { PeerAliasRegistry.isStablePeerIdentifier(it) }
+                                ?: canonicalPeerIdHint,
+                            onlinePublicKey = resolvePinnedIdentityKeyForOnlineKey(fromOnlineKey)
+                        )
+                    val routePeerId = resolvedPeer.id
+                    recordPeerOnlineKey(
+                        aliases = listOfNotNull(routePeerId, resolvedPeer.handle, payload.senderDeviceId, canonicalPeerIdHint),
+                        onlineKey = fromOnlineKey,
+                        displayName = resolvedPeer.displayName,
+                        onlinePublicKey = resolvePinnedIdentityKeyForOnlineKey(fromOnlineKey)
+                    )
+                    recordAcceptedPeer(routePeerId, resolvedPeer.handle, canonicalPeerIdHint)
+                    persistKnownPeerToRoom(resolvedPeer)
+                    if (existingPeers.isEmpty()) {
+                        _uiState.update { state ->
+                            state.copy(nearbyPeers = canonicalDeduplicatePeers(state.nearbyPeers + resolvedPeer))
+                        }
+                    }
+
+                    val downloadResult = apiClient.downloadRelayPhoto(authToken, payload.transferId)
+                    val encryptedBlob = downloadResult.getOrNull()
+                    if (encryptedBlob == null || encryptedBlob.isEmpty()) {
+                        LayoverFileLogger.logError(
+                            "Online PHOTO_RELAY: failed to download relay blob transferId=${payload.transferId}",
+                            downloadResult.exceptionOrNull()
+                        )
+                        return@launch
+                    }
+
+                    val decryptedBytes = runCatching {
+                        OnlineChatCrypto.decryptRelayPhotoBytes(
+                            ciphertext = encryptedBlob,
+                            keyB64 = payload.keyB64,
+                            ivB64 = payload.ivB64
+                        )
+                    }.onFailure { err ->
+                        LayoverFileLogger.logError(
+                            "Online PHOTO_RELAY: failed to decrypt relay blob transferId=${payload.transferId}",
+                            err
+                        )
+                    }.getOrNull() ?: return@launch
+
+                    val safeTransferId = BackupSnapshotCodec.sanitizeMediaFileId(payload.transferId)
+                        ?: "ph_${System.currentTimeMillis()}"
+                    val savedFile = savePhotoBytesToPrivateDir(safeTransferId, decryptedBytes) ?: run {
+                        LayoverFileLogger.logError("Online PHOTO_RELAY: failed to write decrypted photo $safeTransferId")
+                        return@launch
+                    }
+
+                    val safeTs = if (payload.timestampMillis > 0L) payload.timestampMillis else System.currentTimeMillis()
+                    val incomingPhotoMsg = ChatMessage(
+                        id = payload.messageId,
+                        senderId = routePeerId,
+                        text = "",
+                        timestampLabel = formatMessageBubbleTimestamp(safeTs),
+                        isOutgoing = false,
+                        timestampMillis = safeTs,
+                        photoAttachment = PhotoAttachment(
+                            transferId = safeTransferId,
+                            fileSizeBytes = decryptedBytes.size.toLong(),
+                            mimeType = payload.mimeType,
+                            localFilePath = savedFile.absolutePath,
+                            state = PhotoTransferState.COMPLETED,
+                            progress = 1f
+                        ),
+                        deliveryStatus = MessageDeliveryStatus.DELIVERED
+                    )
+
+                    runCatching {
+                        chatMessageDao.upsertMessage(ChatMessageEntity.fromChatMessage(routePeerId, incomingPhotoMsg))
+                    }.onFailure { err ->
+                        LayoverFileLogger.logError("Online PHOTO_RELAY: failed to upsert ChatMessageEntity", err)
+                    }
+
+                    appendPhotoMessageToState(
+                        peerId = routePeerId,
+                        message = incomingPhotoMsg,
+                        isIncoming = true,
+                        requireBluetoothForNotification = false
+                    )
+                    recordExplicitPeerPresence(
+                        peerId = routePeerId,
+                        isOnline = true,
+                        extraAliases = listOfNotNull(fromOnlineKey, canonicalPeerIdHint, resolvedPeer.handle, payload.senderDeviceId)
+                    )
+                    LayoverFileLogger.log(
+                        "Online PHOTO_RELAY received & saved: peerId=$routePeerId, transferId=$safeTransferId, bytes=${decryptedBytes.size}"
+                    )
+                    scheduleOutboxFlush(reason = "peer_online_photo_received", immediate = true)
                 }
             }
         }
@@ -3109,6 +3249,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 chosenAge = age
             )
             backupManager.initializeBackupKeyForSignUp(password)
+            if (hasLocalOwnAvatar()) {
+                uploadOwnAvatarInBackground(reason = "signup_dp_sync")
+            }
         }
     }
 
@@ -3137,6 +3280,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 chosenGender = resolvedGender,
                 chosenAge = resolvedAge
             )
+            if (hasLocalOwnAvatar()) {
+                uploadOwnAvatarInBackground(reason = "login_dp_sync")
+            } else if (auth.user.avatarUpdatedAtMillis != null) {
+                downloadAndApplyOwnAvatarOnLogin(auth.token, auth.user.onlineId)
+            }
             val restoreOutcome = backupManager.restoreBackupOnLogin(
                 authToken = auth.token,
                 password = password
@@ -3174,6 +3322,486 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             LayoverFileLogger.log("BackupManager: running best-effort background backup (reason=$reason)")
             backupChatsAndMediaNow()
         }
+    }
+
+    private fun hasLocalOwnAvatar(): Boolean {
+        val profile = _uiState.value.userProfile
+        if (profile.avatarBytes?.isNotEmpty() == true) return true
+        if (profile.compactTransferAvatarBytes?.isNotEmpty() == true) return true
+        val fullResPath = profile.fullResAvatarFilePath?.trim()
+        return !fullResPath.isNullOrEmpty() && File(fullResPath).let { it.exists() && it.length() > 0L }
+    }
+
+    private fun uploadOwnAvatarInBackground(reason: String, overrideJpegBytes: ByteArray? = null) {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val authToken = onlineIdentityManager.getAuthToken()?.trim().orEmpty()
+                if (authToken.isEmpty()) return@runCatching
+                val profile = _uiState.value.userProfile
+                val fullResBytes = profile.fullResAvatarFilePath
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { path ->
+                        val file = File(path)
+                        if (file.exists() && file.isFile && file.length() in 1L..ONLINE_AVATAR_MAX_BYTES.toLong()) {
+                            runCatching { file.readBytes() }.getOrNull()
+                        } else {
+                            null
+                        }
+                    }
+                val jpegBytes = overrideJpegBytes?.takeIf { it.isNotEmpty() && it.size <= ONLINE_AVATAR_MAX_BYTES }
+                    ?: fullResBytes
+                    ?: profile.avatarBytes?.takeIf { it.isNotEmpty() && it.size <= ONLINE_AVATAR_MAX_BYTES }
+                    ?: profile.compactTransferAvatarBytes?.takeIf { it.isNotEmpty() && it.size <= ONLINE_AVATAR_MAX_BYTES }
+                    ?: return@runCatching
+
+                val result = apiClient.uploadAvatar(authToken, jpegBytes)
+                result.onSuccess { updatedAt ->
+                    LayoverFileLogger.log(
+                        "Online DP: uploaded own avatar (reason=$reason, bytes=${jpegBytes.size}, updatedAt=$updatedAt)"
+                    )
+                }.onFailure { err ->
+                    LayoverFileLogger.logError("Online DP: failed to upload own avatar (reason=$reason)", err)
+                }
+            }.onFailure { err ->
+                LayoverFileLogger.logError("Online DP: unexpected error uploading own avatar (reason=$reason)", err)
+            }
+        }
+    }
+
+    private suspend fun downloadAndApplyOwnAvatarOnLogin(authToken: String, onlineId: String) {
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching {
+                val downloadResult = apiClient.downloadAvatar(authToken, onlineId)
+                val jpegBytes = downloadResult.getOrNull() ?: return@runCatching
+                if (jpegBytes.isEmpty()) return@runCatching
+
+                val savedFullRes = peerDpCacheStore.saveOwnFullResAvatar(jpegBytes)
+                val compactBytes = BleProximityTransport.ensureCompactBleAvatarBytes(jpegBytes) ?: jpegBytes
+                val now = System.currentTimeMillis()
+                val editor = prefs.edit()
+                    .putString("avatar_base64", Base64.encodeToString(jpegBytes, Base64.NO_WRAP))
+                    .putString("avatar_compact_base64", Base64.encodeToString(compactBytes, Base64.NO_WRAP))
+                    .putLong("avatar_updated_at", now)
+                if (savedFullRes != null) {
+                    editor.putString("full_res_avatar_path", savedFullRes.first.absolutePath)
+                    editor.putString("full_res_avatar_sha256", savedFullRes.second)
+                }
+                editor.apply()
+
+                _uiState.update { current ->
+                    val updatedProfile = current.userProfile.copy(
+                        avatarBytes = jpegBytes,
+                        compactTransferAvatarBytes = compactBytes,
+                        fullResAvatarFilePath = savedFullRes?.first?.absolutePath ?: current.userProfile.fullResAvatarFilePath,
+                        fullResAvatarSha256 = savedFullRes?.second ?: current.userProfile.fullResAvatarSha256
+                    )
+                    bleTransport.updateProfile(updatedProfile)
+                    current.copy(userProfile = updatedProfile)
+                }
+                LayoverFileLogger.log("Online DP: downloaded and applied own avatar on login (bytes=${jpegBytes.size})")
+            }.onFailure { err ->
+                LayoverFileLogger.logError("Online DP: failed to download own avatar on login", err)
+            }
+        }
+    }
+
+    private fun onlineAvatarCacheFile(normalizedOnlineKey: String): File? {
+        val safeKey = BackupSnapshotCodec.sanitizeMediaFileId(normalizedOnlineKey.trim().lowercase()) ?: return null
+        val dir = File(appContext.filesDir, ONLINE_AVATARS_DIR_NAME)
+        return File(dir, "$safeKey.jpg")
+    }
+
+    /**
+     * Online-first peer DP loader: checks local `filesDir/layover_avatars/<onlineKey>.jpg` cache,
+     * deduplicates in-flight HTTP downloads, and updates `LayoverUiState.nearbyPeers` immediately
+     * when the online DP arrives. Falls back cleanly to existing BLE avatar transfer/cache when
+     * offline or when the server has no avatar (404).
+     */
+    fun ensurePeerOnlineAvatarLoaded(rawOnlineKey: String?, forceRefresh: Boolean = false) {
+        val normalizedKey = rawOnlineKey?.trim()?.lowercase()?.takeIf { OnlineIdentityRules.isValidOnlineKey(it) }
+            ?: return
+        val selfOnlineKey = _uiState.value.userProfile.onlineKey?.trim()?.lowercase()
+        if (!selfOnlineKey.isNullOrEmpty() && normalizedKey == selfOnlineKey) return
+
+        val cacheFile = onlineAvatarCacheFile(normalizedKey) ?: return
+        if (cacheFile.exists() && cacheFile.isFile && cacheFile.length() > 0L) {
+            val needsHydration = _uiState.value.nearbyPeers.any { peer ->
+                peerMatchesOnlineKey(peer, normalizedKey) &&
+                    peer.avatar.croppedFullResPath != cacheFile.absolutePath
+            }
+            if (needsHydration) {
+                scope.launch(Dispatchers.IO) {
+                    val cachedBytes = runCatching { cacheFile.readBytes() }.getOrNull()
+                    if (cachedBytes != null && cachedBytes.isNotEmpty()) {
+                        applyOnlineAvatarToMatchingPeers(normalizedKey, cacheFile, cachedBytes)
+                    }
+                }
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        if (!forceRefresh) {
+            val lastAttempt = lastOnlineAvatarAttemptMillis[normalizedKey] ?: 0L
+            val ttl = if (normalizedKey in lastOnlineAvatarSucceededKeys) {
+                PEER_AVATAR_REFRESH_TTL_MS
+            } else {
+                PEER_AVATAR_RETRY_BACKOFF_MS
+            }
+            if (lastAttempt > 0L && (now - lastAttempt) < ttl) {
+                return
+            }
+        }
+
+        if (!inFlightOnlineAvatarKeys.add(normalizedKey)) return
+        scope.launch(Dispatchers.IO) {
+            try {
+                val authToken = onlineIdentityManager.getAuthToken()?.trim().orEmpty()
+                if (authToken.isEmpty()) return@launch
+                lastOnlineAvatarAttemptMillis[normalizedKey] = System.currentTimeMillis()
+                val result = apiClient.downloadAvatar(authToken, normalizedKey)
+                result.onSuccess { jpegBytes ->
+                    lastOnlineAvatarSucceededKeys.add(normalizedKey)
+                    if (jpegBytes != null && jpegBytes.isNotEmpty()) {
+                        if (writeBytesAtomically(cacheFile, jpegBytes)) {
+                            applyOnlineAvatarToMatchingPeers(normalizedKey, cacheFile, jpegBytes)
+                            LayoverFileLogger.log(
+                                "Online DP: downloaded & cached avatar for onlineKey=$normalizedKey (bytes=${jpegBytes.size})"
+                            )
+                        }
+                    }
+                }.onFailure { err ->
+                    lastOnlineAvatarSucceededKeys.remove(normalizedKey)
+                    LayoverFileLogger.logThrottled(
+                        "online_dp_fail_$normalizedKey",
+                        "Online DP: fetch failed for $normalizedKey (${err.message}); keeping BLE fallback."
+                    )
+                }
+            } finally {
+                inFlightOnlineAvatarKeys.remove(normalizedKey)
+            }
+        }
+    }
+
+    private fun peerMatchesOnlineKey(peer: NearbyPeer, normalizedOnlineKey: String): Boolean {
+        if (peer.onlineKey.equals(normalizedOnlineKey, ignoreCase = true)) return true
+        if (peerOnlineKeyByAlias[peer.id.lowercase()].equals(normalizedOnlineKey, ignoreCase = true)) return true
+        if (peer.handle.isNotBlank() &&
+            peerOnlineKeyByAlias[peer.handle.lowercase()].equals(normalizedOnlineKey, ignoreCase = true)
+        ) {
+            return true
+        }
+        return peer.id.equals("peer_online_$normalizedOnlineKey", ignoreCase = true)
+    }
+
+    private fun applyOnlineAvatarToMatchingPeers(
+        normalizedOnlineKey: String,
+        cachedFile: File,
+        jpegBytes: ByteArray
+    ) {
+        val compactBytes = BleProximityTransport.ensureCompactBleAvatarBytes(jpegBytes) ?: jpegBytes
+        val digest = PeerDpCacheStore.computeAvatarDigest(compactBytes)
+        val existingMeta = cachedPeerMetaByAlias[normalizedOnlineKey]
+        cachedPeerMetaByAlias[normalizedOnlineKey] = CachedPeerProfileMeta(
+            displayName = existingMeta?.displayName,
+            gender = existingMeta?.gender,
+            age = existingMeta?.age,
+            avatarBytes = compactBytes
+        )
+
+        _uiState.update { current ->
+            var modified = false
+            val updatedPeers = current.nearbyPeers.map { peer ->
+                if (peerMatchesOnlineKey(peer, normalizedOnlineKey)) {
+                    modified = true
+                    if (peer.id.isNotBlank()) {
+                        val prevIdMeta = cachedPeerMetaByAlias[peer.id]
+                        cachedPeerMetaByAlias[peer.id] = CachedPeerProfileMeta(
+                            displayName = prevIdMeta?.displayName ?: peer.displayName,
+                            gender = prevIdMeta?.gender ?: peer.gender,
+                            age = prevIdMeta?.age ?: peer.age,
+                            avatarBytes = compactBytes
+                        )
+                    }
+                    peer.copy(
+                        avatar = peer.avatar.copy(
+                            avatarBase64OrBytes = compactBytes,
+                            croppedFullResPath = cachedFile.absolutePath,
+                            croppedFullResDigest = digest
+                        )
+                    )
+                } else {
+                    peer
+                }
+            }
+            if (modified) current.copy(nearbyPeers = updatedPeers) else current
+        }
+    }
+
+    private fun requestPeerFullResDpOnlineFirst(peerId: String, avatarDigest: String) {
+        val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+        val matchedPeer = matchedPeers.firstOrNull()
+        val targetPeerId = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
+        val peerOnlineKey = resolvePeerOnlineKeyForPeer(targetPeerId, matchedPeers)
+
+        if (!peerOnlineKey.isNullOrBlank()) {
+            scope.launch(Dispatchers.IO) {
+                val authToken = onlineIdentityManager.getAuthToken()?.trim().orEmpty()
+                if (authToken.isNotEmpty()) {
+                    val result = apiClient.downloadAvatar(authToken, peerOnlineKey)
+                    val bytes = result.getOrNull()
+                    val cacheFile = onlineAvatarCacheFile(peerOnlineKey)
+                    if (bytes != null && bytes.isNotEmpty() && cacheFile != null && writeBytesAtomically(cacheFile, bytes)) {
+                        lastOnlineAvatarAttemptMillis[peerOnlineKey.lowercase()] = System.currentTimeMillis()
+                        lastOnlineAvatarSucceededKeys.add(peerOnlineKey.lowercase())
+                        applyOnlineAvatarToMatchingPeers(peerOnlineKey.lowercase(), cacheFile, bytes)
+                        LayoverFileLogger.log("Online DP: full-res DP loaded over internet for peerId=$targetPeerId")
+                        return@launch
+                    }
+                }
+                // Fallback to BLE/Hotspot DP transfer if offline or server returned 404/error
+                val stableSeeds = listOfNotNull(peerId, matchedPeer?.id, matchedPeer?.handle)
+                    .filter { it.isNotBlank() }
+                val expandedAliases = (
+                    PeerAliasRegistry.resolveStableIdentifiers(stableSeeds) + stableSeeds
+                ).filter { it.isNotBlank() }.toSet()
+                wifiPhotoTransferManager.requestPeerFullResDp(
+                    peerId = targetPeerId,
+                    peerAliases = expandedAliases,
+                    avatarDigest = avatarDigest
+                )
+            }
+            return
+        }
+
+        val stableSeeds = listOfNotNull(peerId, matchedPeer?.id, matchedPeer?.handle)
+            .filter { it.isNotBlank() }
+        val expandedAliases = (
+            PeerAliasRegistry.resolveStableIdentifiers(stableSeeds) + stableSeeds
+        ).filter { it.isNotBlank() }.toSet()
+        wifiPhotoTransferManager.requestPeerFullResDp(
+            peerId = targetPeerId,
+            peerAliases = expandedAliases,
+            avatarDigest = avatarDigest
+        )
+    }
+
+    private fun sendPhotoOnlineFirstOrHotspotFallback(peerId: String, uriString: String) {
+        val parsedUri = runCatching { Uri.parse(uriString) }.getOrNull()
+        if (parsedUri == null) {
+            setPhotoErrorForPeer(peerId, "Unable to read selected photo")
+            return
+        }
+
+        scope.launch(Dispatchers.IO) {
+            val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, peerId)
+            val matchedPeer = matchedPeers.firstOrNull()
+            val routePeerId = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
+            val peerOnlineKey = resolvePeerOnlineKeyForPeer(routePeerId, matchedPeers)
+            val authToken = onlineIdentityManager.getAuthToken()?.trim().orEmpty()
+            val signalingReady = onlineVoiceCallController.isSignalingRegistered()
+
+            val initialRoute = OnlinePhotoTransferPolicy.selectInitialPhotoRoute(
+                hasAuthToken = authToken.isNotEmpty(),
+                hasPeerOnlineKey = !peerOnlineKey.isNullOrBlank(),
+                isSignalingRegistered = signalingReady
+            )
+            if (initialRoute == PhotoTransportRoute.LOCAL_HOTSPOT_FALLBACK) {
+                LayoverFileLogger.log(
+                    "Photo send: initial route=LOCAL_HOTSPOT_FALLBACK (hasAuth=${authToken.isNotEmpty()}, " +
+                        "hasOnlineKey=${!peerOnlineKey.isNullOrBlank()}, signalingReady=$signalingReady)"
+                )
+                wifiPhotoTransferManager.sendPhotoFromUri(peerId, parsedUri)
+                return@launch
+            }
+
+            // Load & validate photo size (<= 3 MB) before attempting online relay
+            val loadResult = PhotoSizeValidator.loadAndValidatePhotoUri(appContext, parsedUri)
+            if (loadResult is PhotoLoadResult.Rejected) {
+                setPhotoErrorForPeer(routePeerId, loadResult.message)
+                return@launch
+            }
+            val payload = (loadResult as PhotoLoadResult.Success).payload
+            val cleanPeerOnlineKey = peerOnlineKey!!.trim().lowercase()
+
+            val localIdentity = onlineVoiceCallController.getLocalOnlineIdentity()
+            var peerPublicKey = resolvePinnedIdentityKeyForOnlineKey(cleanPeerOnlineKey)
+            if (peerPublicKey.isNullOrBlank()) {
+                val lookupResult = apiClient.lookupUserByOnlineId(cleanPeerOnlineKey, authToken)
+                val fetchedKey = lookupResult.getOrNull()?.onlinePublicKey
+                val canonical = VoiceCallE2eeHandshake.decodeEcP256PublicKey(fetchedKey)?.first
+                if (!canonical.isNullOrBlank()) {
+                    pinPeerIdentityPublicKey(cleanPeerOnlineKey, canonical)
+                    peerPublicKey = canonical
+                }
+            }
+            if (localIdentity == null || peerPublicKey.isNullOrBlank()) {
+                LayoverFileLogger.log(
+                    "Photo send: missing local identity or peer public key for onlineKey=$cleanPeerOnlineKey; " +
+                        "falling back to LocalOnlyHotspot"
+                )
+                wifiPhotoTransferManager.sendPhotoFromUri(peerId, parsedUri)
+                return@launch
+            }
+
+            val transferId = "ph_" + UUID.randomUUID().toString().replace("-", "").take(10)
+            val messageId = "photo_$transferId"
+            val now = System.currentTimeMillis()
+
+            val encryptedBlob = runCatching {
+                kotlinx.coroutines.withContext(Dispatchers.Default) {
+                    OnlineChatCrypto.encryptRelayPhotoBytes(payload.bytes)
+                }
+            }.getOrNull()
+            if (encryptedBlob == null) {
+                wifiPhotoTransferManager.sendPhotoFromUri(peerId, parsedUri)
+                return@launch
+            }
+
+            val uploadResult = apiClient.uploadRelayPhoto(
+                authToken = authToken,
+                transferId = transferId,
+                encryptedBytes = encryptedBlob.ciphertext
+            )
+            if (uploadResult.isFailure) {
+                LayoverFileLogger.logError(
+                    "Photo send: online relay upload failed for transferId=$transferId; falling back to LocalOnlyHotspot",
+                    uploadResult.exceptionOrNull()
+                )
+                wifiPhotoTransferManager.sendPhotoFromUri(peerId, parsedUri)
+                return@launch
+            }
+
+            val profile = _uiState.value.userProfile
+            val relayPayload = OnlinePhotoRelayPayload(
+                transferId = transferId,
+                keyB64 = encryptedBlob.keyB64,
+                ivB64 = encryptedBlob.ivB64,
+                messageId = messageId,
+                sizeBytes = payload.bytes.size.toLong(),
+                mimeType = payload.mimeType,
+                fileName = "$transferId.jpg",
+                timestampMillis = now,
+                senderDeviceId = profile.handle.takeIf { it.isNotBlank() },
+                senderDisplayName = profile.displayName.takeIf { it.isNotBlank() }
+            )
+            val encryptedEnvelope = OnlineChatCrypto.encryptPayload(
+                kind = OnlineChatEnvelopeKind.PHOTO_RELAY,
+                senderOnlineKey = localIdentity.onlineKey,
+                receiverOnlineKey = cleanPeerOnlineKey,
+                msgId = messageId,
+                peerIdentityPublicKeyBase64 = peerPublicKey,
+                plaintext = OnlineChatCrypto.encodePhotoRelayPlaintextJson(relayPayload)
+            )
+            if (encryptedEnvelope == null) {
+                LayoverFileLogger.logError("Photo send: failed to encrypt signaling photo frame; falling back to LocalOnlyHotspot")
+                wifiPhotoTransferManager.sendPhotoFromUri(peerId, parsedUri)
+                return@launch
+            }
+
+            val fallbackEntry = PendingOnlinePhotoFallback(
+                peerId = routePeerId,
+                uriString = uriString,
+                transferId = transferId,
+                messageId = messageId,
+                sentAtMillis = now
+            )
+            pendingOnlinePhotoFallbacksByPeerKey[cleanPeerOnlineKey] = fallbackEntry
+
+            val frameSent = onlineVoiceCallController.sendOnlineChatEnvelope(
+                toOnlineKey = cleanPeerOnlineKey,
+                kind = OnlineChatEnvelopeKind.PHOTO_RELAY,
+                msgId = messageId,
+                ephemeralPublicKey = encryptedEnvelope.ephemeralPublicKeyBase64,
+                senderIdentityPublicKey = localIdentity.publicKeyBase64,
+                iv = encryptedEnvelope.ivBase64,
+                ciphertext = encryptedEnvelope.ciphertextBase64
+            )
+            if (OnlinePhotoTransferPolicy.shouldFallbackToLocalHotspot(
+                    uploadSucceeded = true,
+                    signalingFrameSent = frameSent,
+                    peerReportedOffline = false
+                )
+            ) {
+                pendingOnlinePhotoFallbacksByPeerKey.remove(cleanPeerOnlineKey, fallbackEntry)
+                LayoverFileLogger.log(
+                    "Photo send: signaling frame dispatch failed for transferId=$transferId; falling back to LocalOnlyHotspot"
+                )
+                wifiPhotoTransferManager.sendPhotoFromUri(peerId, parsedUri)
+                return@launch
+            }
+
+            val savedLocalFile = savePhotoBytesToPrivateDir(transferId, payload.bytes)
+            val outgoingPhotoMsg = ChatMessage(
+                id = messageId,
+                senderId = "user",
+                text = "",
+                timestampLabel = formatMessageBubbleTimestamp(now),
+                isOutgoing = true,
+                timestampMillis = now,
+                photoAttachment = PhotoAttachment(
+                    transferId = transferId,
+                    fileSizeBytes = payload.bytes.size.toLong(),
+                    mimeType = payload.mimeType,
+                    localFilePath = savedLocalFile?.absolutePath,
+                    state = PhotoTransferState.COMPLETED,
+                    progress = 1f
+                ),
+                deliveryStatus = MessageDeliveryStatus.SENT
+            )
+            clearPhotoErrorForPeer(routePeerId)
+            appendPhotoMessageToState(routePeerId, outgoingPhotoMsg, isIncoming = false)
+            LayoverFileLogger.log(
+                "Photo send: delivered via online relay transferId=$transferId to onlineKey=$cleanPeerOnlineKey " +
+                    "(bytes=${payload.bytes.size})"
+            )
+        }
+    }
+
+    private fun triggerHotspotPhotoFallbackAfterOnlineFailure(pending: PendingOnlinePhotoFallback) {
+        scope.launch(Dispatchers.IO) {
+            val matchedPeers = findAllMatchingPeers(_uiState.value.nearbyPeers, pending.peerId)
+            val aliases = expandAllKnownAliasesForPeer(pending.peerId, matchedPeers)
+            _uiState.update { state ->
+                val removed = removeMessageFromHistory(
+                    chatMessages = state.chatMessages,
+                    msgId = pending.messageId,
+                    peerAliases = aliases
+                )
+                if (removed.removedMessages.isNotEmpty()) {
+                    persistChatHistory(removed.updatedChatMessages)
+                    state.copy(chatMessages = removed.updatedChatMessages)
+                } else {
+                    state
+                }
+            }
+            runCatching { chatMessageDao.deleteMessageById(pending.messageId) }
+            runCatching { Uri.parse(pending.uriString) }
+                .onSuccess { uri -> wifiPhotoTransferManager.sendPhotoFromUri(pending.peerId, uri) }
+                .onFailure { setPhotoErrorForPeer(pending.peerId, "Unable to read selected photo") }
+        }
+    }
+
+    private fun savePhotoBytesToPrivateDir(transferId: String, bytes: ByteArray): File? {
+        val safeId = BackupSnapshotCodec.sanitizeMediaFileId(transferId) ?: return null
+        val photosDir = File(appContext.filesDir, LayoverBackupManager.PHOTOS_DIR_NAME)
+        val outFile = File(photosDir, "$safeId.jpg")
+        return if (writeBytesAtomically(outFile, bytes)) outFile else null
+    }
+
+    private fun writeBytesAtomically(targetFile: File, bytes: ByteArray): Boolean {
+        return runCatching {
+            targetFile.parentFile?.let { parent ->
+                if (!parent.exists()) parent.mkdirs()
+            }
+            val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp.${System.currentTimeMillis()}")
+            tmpFile.writeBytes(bytes)
+            if (!tmpFile.renameTo(targetFile)) {
+                targetFile.writeBytes(bytes)
+                tmpFile.delete()
+            }
+            true
+        }.getOrDefault(false)
     }
 
     suspend fun lookupRemoteUserByOnlineId(rawOnlineId: String): Result<RemoteUserLookup?> {
@@ -3378,6 +4006,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 editor.putLong("avatar_updated_at", System.currentTimeMillis())
             }
             editor.apply()
+            if (avatarChanged) {
+                val uploadCandidate = newState.userProfile.pendingFullResAvatarBytes
+                    ?.takeIf { it.isNotEmpty() && it.size <= ONLINE_AVATAR_MAX_BYTES }
+                    ?: sanitizedProfile.avatarBytes?.takeIf { it.isNotEmpty() && it.size <= ONLINE_AVATAR_MAX_BYTES }
+                    ?: sanitizedProfile.compactTransferAvatarBytes?.takeIf { it.isNotEmpty() }
+                uploadOwnAvatarInBackground(reason = "profile_updated", overrideJpegBytes = uploadCandidate)
+            }
 
             if (sanitizedProfile.isVisibleToNearby && _hasSetUsername.value && isBluetoothEnabled()) {
                 bleDiscoveryManager.startAdvertising(sanitizedProfile)
@@ -4204,6 +4839,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                             peerPresence = updatedPresence
                         )
                     }
+                    hydratedPeers.forEach { peer ->
+                        peer.onlineKey?.let { ensurePeerOnlineAvatarLoaded(it) }
+                    }
                 }
             }.onFailure { err ->
                 LayoverFileLogger.logError("Room: failed to hydrate chat history / known peers", err)
@@ -4353,6 +4991,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         }
 
         onlineVoiceCallController.reconnectNow()
+        ensurePeerOnlineAvatarLoaded(normalizedKey, forceRefresh = true)
         LayoverFileLogger.log("Reconnected peer by Online ID: peerId=${reconnectedPeer.id}")
         return reconnectedPeer
     }
@@ -4414,6 +5053,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         }
 
         onlineVoiceCallController.reconnectNow()
+        ensurePeerOnlineAvatarLoaded(normalizedKey, forceRefresh = true)
         LayoverFileLogger.log("Connected remote peer by Online ID: peerId=${enrichedPeer.id}, name=${enrichedPeer.displayName}")
         return enrichedPeer
     }
@@ -4535,7 +5175,12 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         }
     }
 
-    private fun appendPhotoMessageToState(peerId: String, message: ChatMessage, isIncoming: Boolean) {
+    private fun appendPhotoMessageToState(
+        peerId: String,
+        message: ChatMessage,
+        isIncoming: Boolean,
+        requireBluetoothForNotification: Boolean = true
+    ) {
         var matchedPeer: NearbyPeer? = null
         var photoMessageInserted = false
         _uiState.update { state ->
@@ -4651,7 +5296,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 mutedPeerIds = currentState.mutedPeerIds,
                 isAppInForeground = _isAppInForeground.value,
                 activeChatPeerId = _activeChatPeerId.value,
-                activeChatExtraAliases = activeChatAliases
+                activeChatExtraAliases = activeChatAliases,
+                requireBluetoothEnabled = requireBluetoothForNotification
             )
             if (decision.shouldNotify) {
                 val notifyRoutePeerId = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId

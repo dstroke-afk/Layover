@@ -17,7 +17,8 @@ data class RemoteAuthUser(
     val username: String,
     val age: Int? = null,
     val gender: String? = null,
-    val onlinePublicKey: String? = null
+    val onlinePublicKey: String? = null,
+    val avatarUpdatedAtMillis: Long? = null
 )
 
 data class AuthResult(
@@ -31,7 +32,13 @@ data class RemoteUserLookup(
     val age: Int? = null,
     val gender: String? = null,
     val onlinePublicKey: String? = null,
+    val avatarUpdatedAtMillis: Long? = null,
     val isOnline: Boolean = false
+)
+
+data class RelayPhotoUploadResponse(
+    val transferId: String,
+    val sizeBytes: Long
 )
 
 data class ChatBackupResponse(
@@ -100,6 +107,7 @@ class LayoverApiClient(
             }
             val gender = userObj.optStringOrNull("gender")
             val onlinePublicKey = userObj.optStringOrNull("onlinePublicKey")
+            val avatarUpdatedAtMillis = parseTimestampMillis(userObj, "avatarUpdatedAt")
             return AuthResult(
                 token = token,
                 user = RemoteAuthUser(
@@ -107,7 +115,8 @@ class LayoverApiClient(
                     username = username,
                     age = age,
                     gender = gender,
-                    onlinePublicKey = onlinePublicKey
+                    onlinePublicKey = onlinePublicKey,
+                    avatarUpdatedAtMillis = avatarUpdatedAtMillis
                 )
             )
         }
@@ -126,6 +135,7 @@ class LayoverApiClient(
             }
             val gender = json.optStringOrNull("gender")
             val onlinePublicKey = json.optStringOrNull("onlinePublicKey")
+            val avatarUpdatedAtMillis = parseTimestampMillis(json, "avatarUpdatedAt")
             val isOnline = json.optBoolean("isOnline", false)
             return RemoteUserLookup(
                 onlineId = onlineId,
@@ -133,7 +143,29 @@ class LayoverApiClient(
                 age = age,
                 gender = gender,
                 onlinePublicKey = onlinePublicKey,
+                avatarUpdatedAtMillis = avatarUpdatedAtMillis,
                 isOnline = isOnline
+            )
+        }
+
+        internal fun parseUploadAvatarResponse(
+            body: String,
+            fallbackNowMillis: Long = System.currentTimeMillis()
+        ): Long {
+            val json = JSONObject(body)
+            return parseTimestampMillis(json, "avatarUpdatedAt") ?: fallbackNowMillis
+        }
+
+        internal fun parseUploadRelayPhotoResponse(body: String): RelayPhotoUploadResponse {
+            val json = JSONObject(body)
+            val transferId = json.optString("transferId", "").trim()
+            if (transferId.isEmpty()) {
+                throw IllegalArgumentException("Server relay upload response missing transferId")
+            }
+            val sizeBytes = json.optLong("sizeBytes", -1L).coerceAtLeast(0L)
+            return RelayPhotoUploadResponse(
+                transferId = transferId,
+                sizeBytes = sizeBytes
             )
         }
 
@@ -204,6 +236,9 @@ class LayoverApiClient(
                 "INVALID_FILE_ID" -> "Invalid media file identifier."
                 "EMPTY_MEDIA_BODY" -> "Media file is empty."
                 "MEDIA_NOT_FOUND" -> "Media backup not found."
+                "AVATAR_NOT_FOUND" -> "Profile photo not found."
+                "RELAY_MEDIA_NOT_FOUND" -> "Photo is no longer available on relay."
+                "INVALID_TRANSFER_ID" -> "Invalid photo transfer identifier."
                 "PAYLOAD_TOO_LARGE" -> "Backup size exceeds server limit."
                 else -> when (statusCode) {
                     401 -> "Invalid Online ID or password."
@@ -467,6 +502,121 @@ class LayoverApiClient(
             if (cleanFileId.isEmpty()) return@runCatching null
             val encodedFileId = URLEncoder.encode(cleanFileId, "UTF-8")
             val url = "${resolveHttpBaseUrl()}/api/backup/media/$encodedFileId"
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $cleanToken")
+                .get()
+                .build()
+            backupHttpClient.newCall(request).execute().use { response ->
+                if (response.code == 404) {
+                    return@runCatching null
+                }
+                if (!response.isSuccessful) {
+                    val body = response.body.string()
+                    val (code, message) = parseErrorCodeAndMessage(response.code, body)
+                    throw LayoverApiException(response.code, code, message)
+                }
+                response.body.bytes()
+            }
+        }
+    }
+
+    suspend fun uploadAvatar(
+        authToken: String,
+        jpegBytes: ByteArray
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanToken = authToken.trim()
+            require(cleanToken.isNotEmpty()) { "Missing auth token" }
+            require(jpegBytes.isNotEmpty()) { "Avatar bytes must not be empty" }
+            val url = "${resolveHttpBaseUrl()}/api/users/avatar"
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $cleanToken")
+                .post(jpegBytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
+                .build()
+            backupHttpClient.newCall(request).execute().use { response ->
+                val body = response.body.string()
+                if (!response.isSuccessful) {
+                    val (code, message) = parseErrorCodeAndMessage(response.code, body)
+                    throw LayoverApiException(response.code, code, message)
+                }
+                parseUploadAvatarResponse(body)
+            }
+        }
+    }
+
+    suspend fun downloadAvatar(
+        authToken: String,
+        onlineId: String
+    ): Result<ByteArray?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanToken = authToken.trim()
+            val cleanOnlineId = onlineId.trim()
+            require(cleanToken.isNotEmpty()) { "Missing auth token" }
+            if (cleanOnlineId.isEmpty()) return@runCatching null
+            val encodedId = URLEncoder.encode(cleanOnlineId, "UTF-8")
+            val url = "${resolveHttpBaseUrl()}/api/users/avatar/$encodedId"
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $cleanToken")
+                .get()
+                .build()
+            backupHttpClient.newCall(request).execute().use { response ->
+                if (response.code == 404) {
+                    return@runCatching null
+                }
+                if (!response.isSuccessful) {
+                    val body = response.body.string()
+                    val (code, message) = parseErrorCodeAndMessage(response.code, body)
+                    throw LayoverApiException(response.code, code, message)
+                }
+                response.body.bytes()
+            }
+        }
+    }
+
+    suspend fun uploadRelayPhoto(
+        authToken: String,
+        transferId: String,
+        encryptedBytes: ByteArray
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanToken = authToken.trim()
+            val cleanTransferId = transferId.trim()
+            require(cleanToken.isNotEmpty()) { "Missing auth token" }
+            require(cleanTransferId.isNotEmpty()) { "Missing transferId" }
+            require(encryptedBytes.isNotEmpty()) { "Encrypted relay photo bytes must not be empty" }
+            val encodedTransferId = URLEncoder.encode(cleanTransferId, "UTF-8")
+            val url = "${resolveHttpBaseUrl()}/api/media/relay/$encodedTransferId"
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $cleanToken")
+                .post(encryptedBytes.toRequestBody(OCTET_STREAM_MEDIA_TYPE))
+                .build()
+            backupHttpClient.newCall(request).execute().use { response ->
+                val body = response.body.string()
+                if (!response.isSuccessful) {
+                    val (code, message) = parseErrorCodeAndMessage(response.code, body)
+                    throw LayoverApiException(response.code, code, message)
+                }
+                parseUploadRelayPhotoResponse(body)
+            }
+            Unit
+        }
+    }
+
+    suspend fun downloadRelayPhoto(
+        authToken: String,
+        transferId: String
+    ): Result<ByteArray?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanToken = authToken.trim()
+            val cleanTransferId = transferId.trim()
+            require(cleanToken.isNotEmpty()) { "Missing auth token" }
+            if (cleanTransferId.isEmpty()) return@runCatching null
+            val encodedTransferId = URLEncoder.encode(cleanTransferId, "UTF-8")
+            val url = "${resolveHttpBaseUrl()}/api/media/relay/$encodedTransferId"
             val request = Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer $cleanToken")

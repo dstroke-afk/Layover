@@ -48,6 +48,7 @@ class PeerDpCacheStore(
         internal const val OWN_FULL_DP_FILE_NAME = "self_cropped_full_dp_v2.jpg"
         private const val LEGACY_PEER_DP_PREFIX = "dp_"
         private const val PEER_DP_PREFIX = "dp_v2_"
+        internal const val ONLINE_AVATARS_DIR_NAME = "layover_avatars"
 
         fun isCroppedOwnFullResPath(path: String?): Boolean {
             if (path.isNullOrBlank()) return false
@@ -56,7 +57,10 @@ class PeerDpCacheStore(
 
         fun isCroppedPeerDpPath(path: String?): Boolean {
             if (path.isNullOrBlank()) return false
-            return File(path).name.startsWith(PEER_DP_PREFIX)
+            val file = File(path)
+            if (file.name.startsWith(PEER_DP_PREFIX)) return true
+            return file.parentFile?.name == ONLINE_AVATARS_DIR_NAME &&
+                file.name.endsWith(".jpg", ignoreCase = true)
         }
 
         fun computeAvatarDigest(avatarBytes: ByteArray?): String? {

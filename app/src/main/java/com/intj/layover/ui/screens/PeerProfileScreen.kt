@@ -32,6 +32,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,11 +74,18 @@ fun PeerProfileScreen(
     dpDownloadState: PeerDpDownloadState? = null,
     cachedFullResDpPath: String? = null,
     onRequestFullResDp: (avatarDigest: String) -> Unit = {},
+    onEnsurePeerOnlineAvatar: (onlineKey: String) -> Unit = {},
     onNavigateBack: () -> Unit
 ) {
     val colors = LayoverTheme.colors
 
     val effectivePeerId = peer?.id?.takeIf { it.isNotBlank() } ?: peerIdFallback
+    val peerOnlineKey = peer?.onlineKey?.trim()?.takeIf { it.isNotEmpty() }
+    LaunchedEffect(peerOnlineKey) {
+        if (peerOnlineKey != null) {
+            onEnsurePeerOnlineAvatar(peerOnlineKey)
+        }
+    }
     val resolvedName = peer?.displayName?.takeIf { it.isNotBlank() }
         ?: if (effectivePeerId.isNotEmpty()) "Peer (${effectivePeerId.takeLast(4)})" else "Nearby Peer"
 
@@ -94,9 +102,16 @@ fun PeerProfileScreen(
         }
     }
 
-    val resolvedFullResPath = remember(dpDownloadState?.localFilePath, cachedFullResDpPath) {
-        listOfNotNull(dpDownloadState?.localFilePath, cachedFullResDpPath)
-            .firstOrNull { path -> path.isNotBlank() && File(path).exists() }
+    val resolvedFullResPath = remember(
+        dpDownloadState?.localFilePath,
+        peer?.avatar?.croppedFullResPath,
+        cachedFullResDpPath
+    ) {
+        listOfNotNull(
+            dpDownloadState?.localFilePath,
+            peer?.avatar?.croppedFullResPath,
+            cachedFullResDpPath
+        ).firstOrNull { path -> path.isNotBlank() && File(path).exists() }
     }
 
     val fullResBitmap = remember(resolvedFullResPath) {
