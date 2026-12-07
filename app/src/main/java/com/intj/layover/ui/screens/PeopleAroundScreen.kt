@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -87,7 +88,9 @@ import com.intj.layover.ble.NotificationRecoveryAction
 import com.intj.layover.ble.OnboardingPermissionPolicy
 import com.intj.layover.ble.PeerAliasRegistry
 import com.intj.layover.calling.MissedCallPolicy
+import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.calling.PeerSearchAndReconnectPolicy
+import com.intj.layover.calling.RemoteUserLookup
 import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.ConnectionStatus
 import com.intj.layover.model.GenderOption
@@ -102,6 +105,7 @@ import com.intj.layover.ui.components.PeerFullResAvatarViewerDialog
 import com.intj.layover.ui.components.decodeSampledImageBitmap
 import com.intj.layover.ui.theme.LayoverTheme
 import com.intj.layover.wifi.PeerDpCacheStore
+import kotlinx.coroutines.delay
 import java.io.File
 
 internal fun initialsForName(name: String, fallback: String = "?"): String {
@@ -307,6 +311,14 @@ fun canonicalDeduplicatePeers(peers: List<NearbyPeer>): List<NearbyPeer> {
     return canonicalList
 }
 
+private sealed interface RemoteOnlineIdLookupState {
+    data object Idle : RemoteOnlineIdLookupState
+    data object Loading : RemoteOnlineIdLookupState
+    data class Found(val user: RemoteUserLookup) : RemoteOnlineIdLookupState
+    data object NotFound : RemoteOnlineIdLookupState
+    data object FallbackOffline : RemoteOnlineIdLookupState
+}
+
 @Composable
 fun PeopleAroundScreen(
     uiState: LayoverUiState,
@@ -324,6 +336,8 @@ fun PeopleAroundScreen(
     onConnectPeer: (String) -> Unit,
     onOpenChat: (String) -> Unit,
     onReconnectByOnlineId: (String) -> Unit = {},
+    onLookupUserByOnlineId: (suspend (String) -> Result<RemoteUserLookup?>)? = null,
+    onConnectRemoteUserByOnlineId: (RemoteUserLookup) -> Unit = {},
     onToggleBlockPeer: (String) -> Unit,
     onToggleMutePeer: (String) -> Unit,
     onRequestPeerFullResDp: (peerId: String, avatarDigest: String) -> Unit = { peerId, digest ->
@@ -422,6 +436,50 @@ fun PeopleAroundScreen(
                 selfOnlineKey = uiState.userProfile.onlineKey,
                 existingPeers = canonicalPeers
             )
+        }
+    }
+
+    var remoteLookupState by remember { mutableStateOf<RemoteOnlineIdLookupState>(RemoteOnlineIdLookupState.Idle) }
+    val trimmedSearchQuery = searchQuery.trim()
+    val hasAcceptedLocalOnlineIdMatch = remember(canonicalPeers, trimmedSearchQuery) {
+        trimmedSearchQuery.isNotEmpty() && canonicalPeers.any { peer ->
+            peer.onlineKey.equals(trimmedSearchQuery, ignoreCase = true) &&
+                peer.status == ConnectionStatus.ACCEPTED
+        }
+    }
+    val isSelfOnlineIdQuery = remember(uiState.userProfile.onlineKey, trimmedSearchQuery) {
+        val selfKey = uiState.userProfile.onlineKey?.trim().orEmpty()
+        selfKey.isNotEmpty() && trimmedSearchQuery.equals(selfKey, ignoreCase = true)
+    }
+
+    LaunchedEffect(
+        searchActive,
+        trimmedSearchQuery,
+        hasAcceptedLocalOnlineIdMatch,
+        isSelfOnlineIdQuery,
+        onLookupUserByOnlineId
+    ) {
+        if (!searchActive ||
+            onLookupUserByOnlineId == null ||
+            trimmedSearchQuery.isEmpty() ||
+            isSelfOnlineIdQuery ||
+            hasAcceptedLocalOnlineIdMatch ||
+            !OnlineIdentityRules.isValidOnlineKey(trimmedSearchQuery)
+        ) {
+            remoteLookupState = RemoteOnlineIdLookupState.Idle
+            return@LaunchedEffect
+        }
+        remoteLookupState = RemoteOnlineIdLookupState.Loading
+        delay(400L)
+        val result = onLookupUserByOnlineId(trimmedSearchQuery)
+        result.onSuccess { remoteUser ->
+            remoteLookupState = if (remoteUser != null) {
+                RemoteOnlineIdLookupState.Found(remoteUser)
+            } else {
+                RemoteOnlineIdLookupState.NotFound
+            }
+        }.onFailure {
+            remoteLookupState = RemoteOnlineIdLookupState.FallbackOffline
         }
     }
 
@@ -745,16 +803,89 @@ fun PeopleAroundScreen(
                     }
                 }
 
-                if (onlineIdReconnectCandidate != null) {
-                    item(key = "online_id_reconnect_card") {
-                        OnlineIdReconnectCard(
-                            suggestedDisplayName = onlineIdReconnectCandidate.suggestedDisplayName,
-                            onReconnect = {
-                                val targetKey = onlineIdReconnectCandidate.normalizedOnlineKey
-                                searchQuery = ""
-                                onReconnectByOnlineId(targetKey)
+                when (val lookup = remoteLookupState) {
+                    is RemoteOnlineIdLookupState.Loading -> {
+                        item(key = "remote_online_id_loading") {
+                            Surface(
+                                color = colors.cardSurface,
+                                shape = RoundedCornerShape(16.dp),
+                                border = BorderStroke(1.dp, colors.incomingBubble),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.cyanPrimary
+                                    )
+                                    Text(
+                                        text = "Searching Online ID...",
+                                        color = colors.mutedText,
+                                        fontSize = 13.sp
+                                    )
+                                }
                             }
-                        )
+                        }
+                    }
+
+                    is RemoteOnlineIdLookupState.Found -> {
+                        item(key = "remote_online_id_found_${lookup.user.onlineId}") {
+                            RemoteOnlineIdSearchResultCard(
+                                user = lookup.user,
+                                onChat = {
+                                    searchQuery = ""
+                                    onConnectRemoteUserByOnlineId(lookup.user)
+                                }
+                            )
+                        }
+                    }
+
+                    is RemoteOnlineIdLookupState.NotFound -> {
+                        if (filteredPeers.isEmpty()) {
+                            item(key = "remote_online_id_not_found") {
+                                Surface(
+                                    color = colors.cardSurface.copy(alpha = 0.85f),
+                                    shape = RoundedCornerShape(16.dp),
+                                    border = BorderStroke(1.dp, colors.incomingBubble),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "No user found for that Online ID",
+                                        color = colors.mutedText,
+                                        fontSize = 13.sp,
+                                        modifier = Modifier.padding(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    RemoteOnlineIdLookupState.FallbackOffline,
+                    RemoteOnlineIdLookupState.Idle -> {
+                        val isExplicitOfflineOnlineId = OnlineIdentityRules.isLegacyOnlineKey(trimmedSearchQuery.lowercase()) ||
+                            trimmedSearchQuery.matches(Regex("^[0-9A-Fa-f]{12}$"))
+                        if ((onLookupUserByOnlineId == null || lookup is RemoteOnlineIdLookupState.FallbackOffline) &&
+                            onlineIdReconnectCandidate != null &&
+                            filteredPeers.isEmpty() &&
+                            isExplicitOfflineOnlineId
+                        ) {
+                            item(key = "online_id_reconnect_card") {
+                                OnlineIdReconnectCard(
+                                    suggestedDisplayName = onlineIdReconnectCandidate.suggestedDisplayName,
+                                    onReconnect = {
+                                        val targetKey = onlineIdReconnectCandidate.normalizedOnlineKey
+                                        searchQuery = ""
+                                        onReconnectByOnlineId(targetKey)
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1031,6 +1162,119 @@ private fun OnlineIdReconnectCard(
                     fontSize = 13.sp,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteOnlineIdSearchResultCard(
+    user: RemoteUserLookup,
+    onChat: () -> Unit
+) {
+    val colors = LayoverTheme.colors
+    val parsedGender = remember(user.gender) {
+        user.gender?.takeIf { it.isNotBlank() }?.let { GenderOption.fromLabelOrName(it) }
+    }
+    val formattedName = remember(user.username, user.age, parsedGender) {
+        formatPeerNameWithBadge(
+            displayName = user.username,
+            age = user.age,
+            gender = parsedGender
+        )
+    }
+    val initials = remember(user.username) { initialsForName(user.username) }
+    val statusColor = if (user.isOnline) Color(0xFF10B981) else colors.mutedText
+    val statusText = if (user.isOnline) "Online" else "Offline"
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onChat() },
+        colors = CardDefaults.cardColors(containerColor = colors.cardSurface),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.5.dp, colors.cyanPrimary.copy(alpha = 0.7f))
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(colors.incomingBubble)
+                        .border(1.5.dp, colors.cyanPrimary, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = initials,
+                        color = colors.cyanAccent,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = formattedName,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.lightText,
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(statusColor)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = statusText,
+                            color = statusColor,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Surface(
+                modifier = Modifier.clickable { onChat() },
+                color = Color(0xFF10B981),
+                shape = RoundedCornerShape(20.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Chat,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Chat",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp
+                    )
+                }
             }
         }
     }

@@ -35,13 +35,16 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.intj.layover.ble.PeerAliasRegistry
+import com.intj.layover.calling.RemoteUserLookup
 import com.intj.layover.calling.VoiceCallUiState
 import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.ChatMessage
 import com.intj.layover.model.ConnectionStatus
+import com.intj.layover.model.GenderOption
 import com.intj.layover.model.LayoverUiState
 import com.intj.layover.model.MessageDeliveryStatus
 import com.intj.layover.ui.components.decodeSampledBitmapFromFile
+import com.intj.layover.ui.screens.AuthScreen
 import com.intj.layover.ui.screens.ChatScreen
 import com.intj.layover.ui.screens.DEFAULT_LOADING_DISPLAY_MS
 import com.intj.layover.ui.screens.IncomingCallScreen
@@ -58,6 +61,7 @@ import kotlinx.coroutines.withContext
 
 sealed class LayoverRoute(val route: String) {
     data object Splash : LayoverRoute("splash")
+    data object Auth : LayoverRoute("auth")
     data object Scan : LayoverRoute("scan")
     data object PeopleAround : LayoverRoute("people_around")
     data object Profile : LayoverRoute("profile")
@@ -200,12 +204,24 @@ fun LayoverNavGraph(
     onDismissVoiceCallBanner: () -> Unit = {},
     onConnectPeerRequest: ((String) -> Unit)? = null,
     onReconnectByOnlineId: (String) -> String? = { null },
+    onLookupUserByOnlineId: (suspend (String) -> Result<RemoteUserLookup?>)? = null,
+    onConnectRemoteUserByOnlineId: (RemoteUserLookup) -> String? = { null },
+    onCheckOnlineIdAvailability: suspend (String) -> Result<Boolean> = {
+        Result.failure(IllegalStateException("Auth service unavailable"))
+    },
+    onLoginWithServer: suspend (onlineId: String, password: String) -> Result<Unit> = { _, _ ->
+        Result.failure(IllegalStateException("Auth service unavailable"))
+    },
+    onSignUpWithServer: suspend (onlineId: String, username: String, password: String, age: Int, gender: GenderOption) -> Result<Unit> = { _, _, _, _, _ ->
+        Result.failure(IllegalStateException("Auth service unavailable"))
+    },
     peerOnlineKeyResolver: (Collection<String>) -> String? = { null },
     onOpenChatPeer: (String) -> Unit = {},
     onSendChatMessage: ((peerId: String, text: String, msgId: String, replyToText: String?) -> Unit)? = null,
     onPlayOutgoingChatChime: (String) -> Unit = {},
     onSaveCustomBackground: (ByteArray) -> Unit = {},
     onClearCustomBackground: () -> Unit = {},
+    onBackUpNow: (suspend () -> Result<Long>)? = null,
     hasBlePermissionsState: Boolean? = null,
     hasNotificationsEnabledState: Boolean? = null,
     isBlePermissionPromptOpen: Boolean = false,
@@ -332,7 +348,11 @@ fun LayoverNavGraph(
     }
 
     val startDestination = remember(skipSplash) {
-        if (skipSplash) LayoverRoute.PeopleAround.route else LayoverRoute.Splash.route
+        if (skipSplash) {
+            if (hasSetUsername == false) LayoverRoute.Auth.route else LayoverRoute.PeopleAround.route
+        } else {
+            LayoverRoute.Splash.route
+        }
     }
 
     CompositionLocalProvider(LocalCustomBackgroundBitmap provides customBackgroundBitmap) {
@@ -347,8 +367,29 @@ fun LayoverNavGraph(
                 isReady = isRuntimeReady,
                 onFinished = {
                     if (navController.currentDestination?.route == LayoverRoute.Splash.route) {
-                        navController.navigate(LayoverRoute.PeopleAround.route) {
+                        val nextRoute = if (hasSetUsername == false) {
+                            LayoverRoute.Auth.route
+                        } else {
+                            LayoverRoute.PeopleAround.route
+                        }
+                        navController.navigate(nextRoute) {
                             popUpTo(LayoverRoute.Splash.route) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    }
+                }
+            )
+        }
+
+        composable(LayoverRoute.Auth.route) {
+            AuthScreen(
+                onCheckOnlineIdAvailability = onCheckOnlineIdAvailability,
+                onLogin = onLoginWithServer,
+                onSignUp = onSignUpWithServer,
+                onAuthSuccess = {
+                    if (navController.currentDestination?.route == LayoverRoute.Auth.route) {
+                        navController.navigate(LayoverRoute.PeopleAround.route) {
+                            popUpTo(LayoverRoute.Auth.route) { inclusive = true }
                             launchSingleTop = true
                         }
                     }
@@ -437,6 +478,14 @@ fun LayoverNavGraph(
                         navController.navigate(LayoverRoute.Chat.createRoute(reconnectedPeerId))
                     }
                 },
+                onLookupUserByOnlineId = onLookupUserByOnlineId,
+                onConnectRemoteUserByOnlineId = { remoteUser ->
+                    val connectedPeerId = onConnectRemoteUserByOnlineId(remoteUser)
+                    if (!connectedPeerId.isNullOrBlank()) {
+                        onOpenChatPeer(connectedPeerId)
+                        navController.navigate(LayoverRoute.Chat.createRoute(connectedPeerId))
+                    }
+                },
                 onToggleBlockPeer = toggleBlockPeer,
                 onToggleMutePeer = toggleMutePeer,
                 onRequestPeerFullResDp = { peerId, digest ->
@@ -475,7 +524,9 @@ fun LayoverNavGraph(
                 onClearCustomBackground = onClearCustomBackground,
                 onNavigateBack = {
                     navController.popBackStack()
-                }
+                },
+                lastBackupAtMillis = uiState.lastBackupAtMillis,
+                onBackUpNow = onBackUpNow
             )
         }
 

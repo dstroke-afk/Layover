@@ -82,7 +82,6 @@ import com.intj.layover.notifications.NotificationDeepLink
 import com.intj.layover.ui.components.PeerFullResAvatarViewerDialog
 import com.intj.layover.ui.components.VoiceCallOverlay
 import com.intj.layover.ui.components.decodeSampledImageBitmap
-import com.intj.layover.ui.screens.OneTimeUsernameDialog
 import com.intj.layover.ui.screens.initialsForName
 import com.intj.layover.ui.screens.resolvePeopleAroundCroppedDpPath
 import com.intj.layover.ui.theme.LayoverTheme
@@ -685,23 +684,19 @@ class MainActivity : ComponentActivity() {
                     pendingDeepLink.value = null
                 }
 
-                val shouldShowUsernameDialog = OnboardingPermissionPolicy.shouldShowOneTimeUsernameDialog(
-                    isOnSplash = isOnSplash,
-                    hasSetUsername = hasSetUsername,
-                    isCallIdle = voiceCallState.callPhase == VoiceCallPhase.IDLE
-                )
+                val isOnSplashOrAuth = isOnSplash || currentRoute == LayoverRoute.Auth.route
 
                 // Step 1 after user registration: launch initial Nearby/BLE (+ NEARBY_WIFI_DEVICES
                 // on API 33+) permission prompt once after usernameSet == true.
                 LaunchedEffect(
-                    isOnSplash,
+                    isOnSplashOrAuth,
                     hasSetUsername,
                     hasCompletedInitialPermissionFlow,
                     isBlePermissionPromptVisible,
                     hasBlePermissions
                 ) {
                     if (OnboardingPermissionPolicy.shouldLaunchInitialNearbyPermissionPrompt(
-                            isOnSplash = isOnSplash,
+                            isOnSplash = isOnSplashOrAuth,
                             hasSetUsername = hasSetUsername,
                             initialBleFlowDone = hasCompletedInitialPermissionFlow,
                             blePromptLaunchedInSession = blePromptLaunchedInSession,
@@ -719,7 +714,7 @@ class MainActivity : ComponentActivity() {
                         LayoverFileLogger.log("Post-registration: starting initial Nearby Devices permission prompt (${launchPerms.joinToString()})")
                         Log.d(TAG, "Post-registration: launching initial Nearby Devices permission prompt once.")
                         permissionLauncher.launch(launchPerms)
-                    } else if (!isOnSplash &&
+                    } else if (!isOnSplashOrAuth &&
                         hasSetUsername &&
                         !hasCompletedInitialPermissionFlow &&
                         !isBlePermissionPromptVisible &&
@@ -737,7 +732,7 @@ class MainActivity : ComponentActivity() {
                 // Step 2 after user registration: launch POST_NOTIFICATIONS once on Android 13+
                 // immediately after the initial Nearby/BLE prompt settles.
                 LaunchedEffect(
-                    isOnSplash,
+                    isOnSplashOrAuth,
                     hasSetUsername,
                     hasCompletedInitialPermissionFlow,
                     isBlePermissionPromptVisible,
@@ -747,7 +742,7 @@ class MainActivity : ComponentActivity() {
                     val notifPerm = BlePermissionHelper.getNotificationPermissionOrNull()
                     if (OnboardingPermissionPolicy.shouldLaunchInitialNotificationPrompt(
                             sdkInt = Build.VERSION.SDK_INT,
-                            isOnSplash = isOnSplash,
+                            isOnSplash = isOnSplashOrAuth,
                             hasSetUsername = hasSetUsername,
                             initialBleFlowDone = hasCompletedInitialPermissionFlow,
                             isBlePromptVisible = isBlePermissionPromptVisible,
@@ -764,7 +759,7 @@ class MainActivity : ComponentActivity() {
                             .apply()
                         LayoverFileLogger.log("Post-registration: requesting initial POST_NOTIFICATIONS runtime permission on Android 13+.")
                         notificationPermissionLauncher.launch(notifPerm)
-                    } else if (!isOnSplash &&
+                    } else if (!isOnSplashOrAuth &&
                         hasSetUsername &&
                         hasCompletedInitialPermissionFlow &&
                         !isBlePermissionPromptVisible &&
@@ -777,17 +772,6 @@ class MainActivity : ComponentActivity() {
                             .putBoolean(KEY_NOTIFICATION_PERMISSION_PROMPT_OPEN, false)
                             .apply()
                     }
-                }
-
-                if (shouldShowUsernameDialog) {
-                    LayoverFileLogger.log(
-                        "Showing OneTimeUsernameDialog before permission prompts (username_set=false)"
-                    )
-                    OneTimeUsernameDialog(
-                        onConfirmUsername = { chosenName, chosenGender, chosenAge ->
-                            runtime.confirmInitialProfile(chosenName, chosenGender, chosenAge)
-                        }
-                    )
                 }
 
                 incomingRequestPeer?.let { request ->
@@ -1127,6 +1111,21 @@ class MainActivity : ComponentActivity() {
                         onReconnectByOnlineId = { rawOnlineKey ->
                             runtime.reconnectPeerByOnlineId(rawOnlineKey)?.id
                         },
+                        onLookupUserByOnlineId = { onlineId ->
+                            runtime.lookupRemoteUserByOnlineId(onlineId)
+                        },
+                        onConnectRemoteUserByOnlineId = { remoteUser ->
+                            runtime.connectOrOpenRemotePeerByOnlineId(remoteUser)?.id
+                        },
+                        onCheckOnlineIdAvailability = { onlineId ->
+                            runtime.checkOnlineIdAvailability(onlineId)
+                        },
+                        onLoginWithServer = { onlineId, password ->
+                            runtime.loginWithServer(onlineId, password)
+                        },
+                        onSignUpWithServer = { onlineId, username, password, age, gender ->
+                            runtime.signUpWithServer(onlineId, username, password, age, gender)
+                        },
                         peerOnlineKeyResolver = { aliases ->
                             runtime.resolvePeerOnlineKey(aliases)
                         },
@@ -1149,6 +1148,9 @@ class MainActivity : ComponentActivity() {
                         },
                         onClearCustomBackground = {
                             runtime.clearCustomBackground()
+                        },
+                        onBackUpNow = {
+                            runtime.backupChatsAndMediaNow()
                         },
                         hasBlePermissionsState = hasBlePermissions,
                         hasNotificationsEnabledState = hasNotificationsEnabled,

@@ -306,6 +306,7 @@ data class LayoverUiState(
     val isSearchActive: Boolean = false,
     val customBackgroundPath: String? = null,
     val customBackgroundVersion: Long = 0L,
+    val lastBackupAtMillis: Long? = null,
     val transport: ProximityTransport = NoOpProximityTransport(),
     val diagnostics: Phase1Diagnostics = Phase1Diagnostics()
 )

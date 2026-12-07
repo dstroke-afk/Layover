@@ -64,7 +64,10 @@ class OnlineVoiceCallingTest {
             OnlineIdentityRules.validateDialTarget("", "balajie_948120") is DialTargetValidationResult.Invalid
         )
         assertTrue(
-            OnlineIdentityRules.validateDialTarget("bad_format", "balajie_948120") is DialTargetValidationResult.Invalid
+            OnlineIdentityRules.validateDialTarget("bad format!", "balajie_948120") is DialTargetValidationResult.Invalid
+        )
+        assertTrue(
+            OnlineIdentityRules.validateDialTarget("abc", "balajie_948120") is DialTargetValidationResult.Invalid
         )
         assertTrue(
             OnlineIdentityRules.validateDialTarget("balajie_948120", "balajie_948120") is DialTargetValidationResult.Invalid
@@ -76,6 +79,10 @@ class OnlineVoiceCallingTest {
         val valid = OnlineIdentityRules.validateDialTarget("  Alex_123456 ", "balajie_948120")
         assertTrue(valid is DialTargetValidationResult.Valid)
         assertEquals("alex_123456", (valid as DialTargetValidationResult.Valid).normalizedTargetKey)
+
+        val validServerId = OnlineIdentityRules.validateDialTarget("  A1B2C3D4E5F6 ", "balajie_948120")
+        assertTrue(validServerId is DialTargetValidationResult.Valid)
+        assertEquals("a1b2c3d4e5f6", (validServerId as DialTargetValidationResult.Valid).normalizedTargetKey)
     }
 
     @Test
@@ -165,7 +172,7 @@ class OnlineVoiceCallingTest {
         )
 
         val initialIdentity = OnlineIdentity("BalajiE", "balajie_111111", "PUB_KEY_1")
-        client.connect("wss://representatives-viewer-tomato-activities.trycloudflare.com", initialIdentity)
+        client.connect("wss://animals-hawaiian-hosts-usr.trycloudflare.com", initialIdentity)
 
         val socket = fakeFactory.lastSocket
         assertNotNull(socket)
@@ -223,7 +230,7 @@ class OnlineVoiceCallingTest {
             }
         )
 
-        client.connect("wss://representatives-viewer-tomato-activities.trycloudflare.com", OnlineIdentity("BalajiE", "balajie_100001", "PUB"))
+        client.connect("wss://animals-hawaiian-hosts-usr.trycloudflare.com", OnlineIdentity("BalajiE", "balajie_100001", "PUB"))
         val socket = fakeFactory.lastSocket!!
         fakeFactory.lastCallbacks!!.onOpen(socket)
 
@@ -254,7 +261,7 @@ class OnlineVoiceCallingTest {
         )
 
         val identity = OnlineIdentity("BalajiE", "balajie_948120", "PUB")
-        client.connect("wss://representatives-viewer-tomato-activities.trycloudflare.com", identity)
+        client.connect("wss://animals-hawaiian-hosts-usr.trycloudflare.com", identity)
         val firstSocket = fakeFactory.lastSocket!!
         fakeFactory.lastCallbacks!!.onOpen(firstSocket)
         fakeFactory.lastCallbacks!!.onMessage(
@@ -356,7 +363,7 @@ class OnlineVoiceCallingTest {
     @Test
     fun buildConfigSignalingUrl_usesActiveWssCloudflareTunnel() {
         assertEquals(
-            "wss://representatives-viewer-tomato-activities.trycloudflare.com",
+            "wss://animals-hawaiian-hosts-usr.trycloudflare.com",
             BuildConfig.LAYOVER_SIGNALING_URL
         )
         assertTrue(BuildConfig.LAYOVER_SIGNALING_URL.startsWith("wss://"))

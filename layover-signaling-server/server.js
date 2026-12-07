@@ -227,12 +227,44 @@ app.get("/api/auth/generate-id", requireMongo, async (_req, res) => {
   }
 });
 
+// GET /api/auth/check-id/:onlineId
+app.get("/api/auth/check-id/:onlineId", async (req, res) => {
+  try {
+    const rawId =
+      typeof req.params.onlineId === "string" ? req.params.onlineId.trim() : "";
+    if (!rawId || !/^[A-Za-z0-9_-]{4,32}$/.test(rawId)) {
+      return res.status(400).json({ error: "INVALID_ONLINE_ID", available: false });
+    }
+    if (!mongoConnected || !usersCol) {
+      return res.status(503).json({ error: "DATABASE_UNAVAILABLE" });
+    }
+
+    const exists = await usersCol.findOne(
+      {
+        $or: [
+          { onlineId: rawId },
+          { onlineId: rawId.toUpperCase() },
+          { onlineIdLower: rawId.toLowerCase() },
+        ],
+      },
+      { projection: { _id: 1 } }
+    );
+    return res.status(200).json({
+      onlineId: rawId,
+      available: !exists,
+    });
+  } catch (err) {
+    console.error("[api] check-id error:", err);
+    return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
+  }
+});
+
 // POST /api/auth/signup
 app.post("/api/auth/signup", jsonParser, requireMongo, async (req, res) => {
   try {
     const body = req.body || {};
     const onlineId =
-      typeof body.onlineId === "string" ? body.onlineId.trim().toUpperCase() : "";
+      typeof body.onlineId === "string" ? body.onlineId.trim() : "";
     const username =
       typeof body.username === "string" ? body.username.trim() : "";
     const password = typeof body.password === "string" ? body.password : "";
@@ -249,7 +281,7 @@ app.post("/api/auth/signup", jsonParser, requireMongo, async (req, res) => {
         ? body.onlinePublicKey.trim()
         : null;
 
-    if (!onlineId || !/^[A-Z0-9_-]{4,64}$/.test(onlineId)) {
+    if (!onlineId || !/^[A-Za-z0-9_-]{4,32}$/.test(onlineId)) {
       return res.status(400).json({ error: "INVALID_ONLINE_ID" });
     }
     if (!username) {
@@ -262,10 +294,25 @@ app.post("/api/auth/signup", jsonParser, requireMongo, async (req, res) => {
       return res.status(400).json({ error: "INVALID_AGE" });
     }
 
+    const existingUser = await usersCol.findOne(
+      {
+        $or: [
+          { onlineId },
+          { onlineId: onlineId.toUpperCase() },
+          { onlineIdLower: onlineId.toLowerCase() },
+        ],
+      },
+      { projection: { _id: 1 } }
+    );
+    if (existingUser) {
+      return res.status(409).json({ error: "ONLINE_ID_TAKEN" });
+    }
+
     const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
     const now = new Date();
     const userDoc = {
       onlineId,
+      onlineIdLower: onlineId.toLowerCase(),
       username,
       usernameLower: username.toLowerCase(),
       passwordHash,
@@ -316,9 +363,12 @@ app.post("/api/auth/login", jsonParser, requireMongo, async (req, res) => {
       return res.status(401).json({ error: "INVALID_CREDENTIALS" });
     }
 
-    let userDoc = await usersCol.findOne({ onlineId: rawIdentifier.toUpperCase() });
+    let userDoc = await usersCol.findOne({ onlineId: rawIdentifier });
     if (!userDoc) {
-      userDoc = await usersCol.findOne({ onlineId: rawIdentifier });
+      userDoc = await usersCol.findOne({ onlineIdLower: rawIdentifier.toLowerCase() });
+    }
+    if (!userDoc) {
+      userDoc = await usersCol.findOne({ onlineId: rawIdentifier.toUpperCase() });
     }
     if (!userDoc) {
       userDoc = await usersCol.findOne({
@@ -367,9 +417,12 @@ app.get(
         return res.status(404).json({ error: "USER_NOT_FOUND" });
       }
 
-      let userDoc = await usersCol.findOne({ onlineId: rawId.toUpperCase() });
+      let userDoc = await usersCol.findOne({ onlineId: rawId });
       if (!userDoc) {
-        userDoc = await usersCol.findOne({ onlineId: rawId });
+        userDoc = await usersCol.findOne({ onlineIdLower: rawId.toLowerCase() });
+      }
+      if (!userDoc) {
+        userDoc = await usersCol.findOne({ onlineId: rawId.toUpperCase() });
       }
       if (!userDoc) {
         return res.status(404).json({ error: "USER_NOT_FOUND" });

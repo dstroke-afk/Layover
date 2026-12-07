@@ -27,11 +27,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.material3.Button
@@ -78,6 +82,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
@@ -271,12 +280,56 @@ private fun renderTransformedBackgroundJpeg(
     }
 }
 
+internal fun formatBackupTimestamp(
+    timestampMillis: Long?,
+    nowMillis: Long = System.currentTimeMillis(),
+    timeZone: TimeZone = TimeZone.getDefault(),
+    locale: Locale = Locale.getDefault()
+): String {
+    if (timestampMillis == null || timestampMillis <= 0L) {
+        return "Not backed up yet"
+    }
+    val targetCal = Calendar.getInstance(timeZone, locale).apply {
+        timeInMillis = timestampMillis
+    }
+    val nowCal = Calendar.getInstance(timeZone, locale).apply {
+        timeInMillis = nowMillis
+    }
+    val timeFormatter = SimpleDateFormat("HH:mm", locale).apply {
+        this.timeZone = timeZone
+    }
+    val timeLabel = timeFormatter.format(Date(timestampMillis))
+
+    val sameYear = targetCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR)
+    val sameDay = sameYear && targetCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
+    if (sameDay) {
+        return "Last backed up: today at $timeLabel"
+    }
+
+    val yesterdayCal = (nowCal.clone() as Calendar).apply {
+        add(Calendar.DAY_OF_YEAR, -1)
+    }
+    val isYesterday = targetCal.get(Calendar.YEAR) == yesterdayCal.get(Calendar.YEAR) &&
+        targetCal.get(Calendar.DAY_OF_YEAR) == yesterdayCal.get(Calendar.DAY_OF_YEAR)
+    if (isYesterday) {
+        return "Last backed up: yesterday at $timeLabel"
+    }
+
+    val datePattern = if (sameYear) "MMM d 'at' HH:mm" else "MMM d, yyyy 'at' HH:mm"
+    val dateFormatter = SimpleDateFormat(datePattern, locale).apply {
+        this.timeZone = timeZone
+    }
+    return "Last backed up: ${dateFormatter.format(Date(timestampMillis))}"
+}
+
 @Composable
 fun SettingsScreen(
     customBackgroundPath: String?,
     onSaveCustomBackground: (ByteArray) -> Unit,
     onClearCustomBackground: () -> Unit,
-    onNavigateBack: () -> Unit
+    onNavigateBack: () -> Unit,
+    lastBackupAtMillis: Long? = null,
+    onBackUpNow: (suspend () -> Result<Long>)? = null
 ) {
     val colors = LayoverTheme.colors
     val context = LocalContext.current
@@ -285,6 +338,9 @@ fun SettingsScreen(
 
     var pendingSourceBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var isProcessingImage by remember { mutableStateOf(false) }
+    var isBackingUp by remember { mutableStateOf(false) }
+    var backupFeedbackMessage by remember { mutableStateOf<String?>(null) }
+    var backupFeedbackIsError by remember { mutableStateOf(false) }
 
     val pickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -349,6 +405,7 @@ fun SettingsScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(16.dp)
         ) {
             Row(
@@ -489,6 +546,150 @@ fun SettingsScreen(
                                 fontSize = 14.sp
                             )
                         }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = colors.cardSurface.copy(alpha = 0.92f)),
+                shape = RoundedCornerShape(22.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(18.dp)
+                ) {
+                    Text(
+                        text = "Chat & Media Backup",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.cyanAccent
+                    )
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .border(1.dp, colors.cyanPrimary.copy(alpha = 0.35f), RoundedCornerShape(16.dp)),
+                        color = colors.darkBackground.copy(alpha = 0.72f),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(colors.cyanPrimary.copy(alpha = 0.16f))
+                                    .border(1.dp, colors.cyanPrimary.copy(alpha = 0.45f), RoundedCornerShape(12.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (lastBackupAtMillis != null && lastBackupAtMillis > 0L) {
+                                        Icons.Default.CloudDone
+                                    } else {
+                                        Icons.Default.CloudUpload
+                                    },
+                                    contentDescription = null,
+                                    tint = colors.cyanPrimary,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.width(14.dp))
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = formatBackupTimestamp(lastBackupAtMillis),
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.lightText
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = "End-to-end encrypted with your account password",
+                                    fontSize = 12.sp,
+                                    color = colors.mutedText
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    Button(
+                        onClick = {
+                            if (isBackingUp || onBackUpNow == null) return@Button
+                            scope.launch {
+                                isBackingUp = true
+                                backupFeedbackMessage = null
+                                backupFeedbackIsError = false
+                                val result = onBackUpNow()
+                                isBackingUp = false
+                                result.onSuccess {
+                                    backupFeedbackIsError = false
+                                    backupFeedbackMessage = "Chats and media backed up securely."
+                                }.onFailure { err ->
+                                    backupFeedbackIsError = true
+                                    backupFeedbackMessage = err.message?.takeIf { it.isNotBlank() }
+                                        ?: "Backup failed. Check your connection and try again."
+                                }
+                            }
+                        },
+                        enabled = !isBackingUp && onBackUpNow != null,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.cyanPrimary,
+                            contentColor = if (colors.isDark) colors.darkBackground else Color.White
+                        )
+                    ) {
+                        if (isBackingUp) {
+                            CircularProgressIndicator(
+                                color = if (colors.isDark) colors.darkBackground else Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Backing Up...",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.CloudUpload,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Back Up Now",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp
+                            )
+                        }
+                    }
+
+                    backupFeedbackMessage?.let { feedback ->
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = feedback,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (backupFeedbackIsError) Color(0xFFFF6B6B) else Color(0xFF4ADE80)
+                        )
                     }
                 }
             }

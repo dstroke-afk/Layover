@@ -179,13 +179,19 @@ object OnlineIdVisibilityPolicy {
     fun shouldShowPeerOnlineId(surface: ScreenSurface): Boolean = surface == ScreenSurface.PEER_PROFILE
 
     fun formatOwnOnlineId(onlineKey: String?): String {
-        val clean = onlineKey?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        return if (OnlineIdentityRules.isValidOnlineKey(clean)) clean else "Generating..."
+        val raw = onlineKey?.trim().orEmpty()
+        if (raw.isEmpty()) return "Generating..."
+        val lowered = raw.lowercase(Locale.ROOT)
+        if (OnlineIdentityRules.isLegacyOnlineKey(lowered)) return lowered
+        return if (OnlineIdentityRules.isValidOnlineKey(raw)) raw else "Generating..."
     }
 
     fun formatPeerOnlineId(onlineKey: String?): String {
-        val clean = onlineKey?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        return if (OnlineIdentityRules.isValidOnlineKey(clean)) clean else "Not shared yet"
+        val raw = onlineKey?.trim().orEmpty()
+        if (raw.isEmpty()) return "Not shared yet"
+        val lowered = raw.lowercase(Locale.ROOT)
+        if (OnlineIdentityRules.isLegacyOnlineKey(lowered)) return lowered
+        return if (OnlineIdentityRules.isValidOnlineKey(raw)) raw else "Not shared yet"
     }
 }
 

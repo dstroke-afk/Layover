@@ -79,14 +79,18 @@ object IncomingCallNotificationPolicy {
     const val DEFAULT_CALLER_NAME = "Layover Peer"
     const val INCOMING_CALL_TIMEOUT_MS = 30_000L
 
+    private val SERVER_HEX_ONLINE_ID_REGEX = Regex("^[0-9A-Fa-f]{12}$")
+
     /**
      * Returns a safe human-readable caller name for notifications and guarantees an internal
-     * `online_key` is never displayed.
+     * `online_key` or server-assigned hex Online ID is never displayed.
      */
     fun sanitizeCallerDisplayName(rawName: String?): String {
         val trimmed = rawName?.trim().orEmpty()
         if (trimmed.isEmpty()) return DEFAULT_CALLER_NAME
-        if (OnlineIdentityRules.isValidOnlineKey(trimmed.lowercase())) {
+        if (OnlineIdentityRules.isLegacyOnlineKey(trimmed.lowercase()) ||
+            SERVER_HEX_ONLINE_ID_REGEX.matches(trimmed)
+        ) {
             return DEFAULT_CALLER_NAME
         }
         return trimmed

@@ -48,7 +48,8 @@ object OnlineIdentityRules {
     const val RANDOM_SUFFIX_DIGITS = 6
     const val RANDOM_SUFFIX_BOUND = 1_000_000
 
-    private val ONLINE_KEY_REGEX = Regex("^[a-z0-9_]+_[0-9]{6}$")
+    private val LEGACY_ONLINE_KEY_REGEX = Regex("^[a-z0-9_]+_[0-9]{6}$")
+    private val SERVER_ONLINE_ID_REGEX = Regex("^[A-Za-z0-9_-]{4,32}$")
     private val NON_ALNUM_UNDERSCORE_REGEX = Regex("[^a-z0-9_]")
     private val MULTI_UNDERSCORE_REGEX = Regex("_+")
 
@@ -84,8 +85,12 @@ object OnlineIdentityRules {
         )
     }
 
+    fun isLegacyOnlineKey(onlineKey: String): Boolean {
+        return LEGACY_ONLINE_KEY_REGEX.matches(onlineKey)
+    }
+
     fun isValidOnlineKey(onlineKey: String): Boolean {
-        return ONLINE_KEY_REGEX.matches(onlineKey)
+        return LEGACY_ONLINE_KEY_REGEX.matches(onlineKey) || SERVER_ONLINE_ID_REGEX.matches(onlineKey)
     }
 
     fun generateOnlineKey(
@@ -120,7 +125,7 @@ object OnlineIdentityRules {
     }
 
     fun extractPrefixFromOnlineKey(onlineKey: String): String? {
-        if (!isValidOnlineKey(onlineKey)) return null
+        if (!LEGACY_ONLINE_KEY_REGEX.matches(onlineKey)) return null
         return onlineKey.substringBeforeLast('_')
     }
 
@@ -128,19 +133,30 @@ object OnlineIdentityRules {
         rawTarget: String,
         selfOnlineKey: String?
     ): DialTargetValidationResult {
-        val candidate = rawTarget.trim().lowercase(Locale.ROOT)
-        if (candidate.isEmpty()) {
+        val trimmed = rawTarget.trim()
+        if (trimmed.isEmpty()) {
             return DialTargetValidationResult.Invalid("Enter a peer's online key to call.")
         }
+        val candidate = trimmed.lowercase(Locale.ROOT)
         if (!isValidOnlineKey(candidate)) {
             return DialTargetValidationResult.Invalid(
-                "Invalid online key format. Expected name_123456."
+                "Invalid Online ID format."
             )
         }
         if (!selfOnlineKey.isNullOrBlank() && candidate.equals(selfOnlineKey.trim(), ignoreCase = true)) {
             return DialTargetValidationResult.Invalid("You cannot dial your own online key.")
         }
         return DialTargetValidationResult.Valid(candidate)
+    }
+
+    fun signalingUrlToHttpBaseUrl(wsUrl: String): String {
+        val trimmed = wsUrl.trim().trimEnd('/')
+        val lower = trimmed.lowercase(Locale.ROOT)
+        return when {
+            lower.startsWith("wss://") -> "https://" + trimmed.substring(6)
+            lower.startsWith("ws://") -> "http://" + trimmed.substring(5)
+            else -> trimmed
+        }
     }
 
     fun isValidSignalingUrl(rawUrl: String): Boolean {
@@ -197,6 +213,7 @@ class OnlineIdentityManager(
         private val KEY_PUBLIC_KEY = stringPreferencesKey("online_public_key_b64")
         private val KEY_PRIVATE_KEY = stringPreferencesKey("online_private_key_b64")
         private val KEY_SIGNALING_URL_OVERRIDE = stringPreferencesKey("signaling_url_override")
+        private val KEY_AUTH_TOKEN = stringPreferencesKey("auth_token")
     }
 
     private val mutex = Mutex()
@@ -210,6 +227,9 @@ class OnlineIdentityManager(
     @Volatile
     private var cachedPrivateKeyBase64: String? = null
 
+    @Volatile
+    private var cachedAuthToken: String? = null
+
     suspend fun loadPersistedState(): OnlineIdentity? = mutex.withLock {
         val prefs = appContext.onlineIdentityDataStore.data.first()
         val storedOverride = prefs[KEY_SIGNALING_URL_OVERRIDE]?.trim().orEmpty()
@@ -220,6 +240,11 @@ class OnlineIdentityManager(
                 mutable.remove(KEY_SIGNALING_URL_OVERRIDE)
             }
             LayoverFileLogger.log("OnlineIdentityManager: cleared stale signaling URL override; using default=$effectiveUrl")
+        }
+
+        val storedToken = prefs[KEY_AUTH_TOKEN]?.trim()?.takeIf { it.isNotEmpty() }
+        if (storedToken != null) {
+            cachedAuthToken = storedToken
         }
 
         val username = prefs[KEY_USERNAME]?.trim().orEmpty()
@@ -241,6 +266,97 @@ class OnlineIdentityManager(
             return loaded
         }
         return _identity.value
+    }
+
+    suspend fun saveAuthToken(token: String) = mutex.withLock {
+        val clean = token.trim()
+        if (clean.isEmpty()) return@withLock
+        appContext.onlineIdentityDataStore.edit { mutable ->
+            mutable[KEY_AUTH_TOKEN] = clean
+        }
+        cachedAuthToken = clean
+    }
+
+    suspend fun getAuthToken(): String? {
+        cachedAuthToken?.takeIf { it.isNotBlank() }?.let { return it }
+        return mutex.withLock {
+            cachedAuthToken?.takeIf { it.isNotBlank() }?.let { return@withLock it }
+            val prefs = appContext.onlineIdentityDataStore.data.first()
+            prefs[KEY_AUTH_TOKEN]?.trim()?.takeIf { it.isNotEmpty() }?.also {
+                cachedAuthToken = it
+            }
+        }
+    }
+
+    suspend fun clearAuthToken() = mutex.withLock {
+        appContext.onlineIdentityDataStore.edit { mutable ->
+            mutable.remove(KEY_AUTH_TOKEN)
+        }
+        cachedAuthToken = null
+    }
+
+    /**
+     * Ensures the persistent EC P-256 identity keypair exists in DataStore and returns its
+     * Base64-encoded X.509 public key (used during server signup/login).
+     */
+    suspend fun ensureKeyPairPublicKeyBase64(): String = mutex.withLock {
+        val prefs = appContext.onlineIdentityDataStore.data.first()
+        var publicKey = prefs[KEY_PUBLIC_KEY]?.trim().orEmpty()
+        var privateKey = prefs[KEY_PRIVATE_KEY]?.trim().orEmpty()
+        if (publicKey.isEmpty() || privateKey.isEmpty()) {
+            val generated = generatePersistedKeyPairBase64()
+            publicKey = generated.first
+            privateKey = generated.second
+            appContext.onlineIdentityDataStore.edit { mutable ->
+                mutable[KEY_PUBLIC_KEY] = publicKey
+                mutable[KEY_PRIVATE_KEY] = privateKey
+            }
+        }
+        cachedPrivateKeyBase64 = privateKey
+        publicKey
+    }
+
+    /**
+     * Persists a server-assigned [onlineKey] and [username] in DataStore while preserving the
+     * existing EC P-256 keypair (or generating one if none exists yet) and updating [identity].
+     */
+    suspend fun setServerAssignedIdentity(username: String, onlineKey: String): OnlineIdentity = mutex.withLock {
+        val cleanUsername = username.trim()
+        val cleanOnlineKey = onlineKey.trim()
+        require(cleanUsername.isNotEmpty()) { "Username cannot be empty." }
+        require(OnlineIdentityRules.isValidOnlineKey(cleanOnlineKey)) {
+            "Invalid server-assigned Online ID format."
+        }
+
+        val prefs = appContext.onlineIdentityDataStore.data.first()
+        val storedOverride = prefs[KEY_SIGNALING_URL_OVERRIDE]?.trim().orEmpty()
+        val effectiveUrl = OnlineIdentityRules.resolveEffectiveSignalingUrl(storedOverride, defaultSignalingUrl)
+        _signalingUrl.value = effectiveUrl
+
+        var publicKey = prefs[KEY_PUBLIC_KEY]?.trim().orEmpty()
+        var privateKey = prefs[KEY_PRIVATE_KEY]?.trim().orEmpty()
+        if (publicKey.isEmpty() || privateKey.isEmpty()) {
+            val generated = generatePersistedKeyPairBase64()
+            publicKey = generated.first
+            privateKey = generated.second
+        }
+
+        appContext.onlineIdentityDataStore.edit { mutable ->
+            mutable[KEY_USERNAME] = cleanUsername
+            mutable[KEY_ONLINE_KEY] = cleanOnlineKey
+            mutable[KEY_PUBLIC_KEY] = publicKey
+            mutable[KEY_PRIVATE_KEY] = privateKey
+        }
+
+        cachedPrivateKeyBase64 = privateKey
+        val result = OnlineIdentity(
+            username = cleanUsername,
+            onlineKey = cleanOnlineKey,
+            publicKeyBase64 = publicKey
+        )
+        _identity.value = result
+        LayoverFileLogger.log("OnlineIdentityManager: persisted server-assigned identity for username=${result.username}")
+        result
     }
 
     /**
@@ -291,10 +407,11 @@ class OnlineIdentityManager(
 
         val existingKey = prefs[KEY_ONLINE_KEY]?.trim().orEmpty()
         val existingPrefix = OnlineIdentityRules.extractPrefixFromOnlineKey(existingKey)
-        val resolvedOnlineKey = if (
-            OnlineIdentityRules.isValidOnlineKey(existingKey) &&
-            existingPrefix == validation.normalizedPrefix
-        ) {
+        val preserveExistingKey = OnlineIdentityRules.isValidOnlineKey(existingKey) && (
+            !OnlineIdentityRules.isLegacyOnlineKey(existingKey) ||
+                existingPrefix == validation.normalizedPrefix
+            )
+        val resolvedOnlineKey = if (preserveExistingKey) {
             existingKey
         } else {
             OnlineIdentityRules.generateOnlineKey(validation.trimmedUsername, random)
@@ -380,3 +497,6 @@ class OnlineIdentityManager(
         return encoder.encodeToString(kp.public.encoded) to encoder.encodeToString(kp.private.encoded)
     }
 }
+
+fun signalingUrlToHttpBaseUrl(wsUrl: String): String =
+    OnlineIdentityRules.signalingUrlToHttpBaseUrl(wsUrl)

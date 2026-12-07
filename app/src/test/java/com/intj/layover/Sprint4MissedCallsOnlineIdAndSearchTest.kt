@@ -226,7 +226,7 @@ class Sprint4MissedCallsOnlineIdAndSearchTest {
         )
         assertNull(
             PeerSearchAndReconnectPolicy.resolveOnlineIdReconnectCandidate(
-                rawQuery = "maya",
+                rawQuery = "abc",
                 selfOnlineKey = selfOnlineKey,
                 existingPeers = emptyList()
             )

@@ -12,17 +12,21 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.intj.layover.audio.ChatSoundPlayer
 import com.intj.layover.audio.ChatSoundPolicy
+import com.intj.layover.backup.LayoverBackupManager
 import com.intj.layover.calling.CallMediaType
 import com.intj.layover.calling.DialTargetValidationResult
+import com.intj.layover.calling.LayoverApiClient
 import com.intj.layover.calling.MissedCallEvent
 import com.intj.layover.calling.MissedCallPolicy
 import com.intj.layover.calling.OnlineChatCrypto
 import com.intj.layover.calling.OnlineChatEnvelopeKind
 import com.intj.layover.calling.OnlineChatPlaintextPayload
 import com.intj.layover.calling.OnlineIdentity
+import com.intj.layover.calling.OnlineIdentityManager
 import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.calling.OnlineVoiceCallController
 import com.intj.layover.calling.PeerSearchAndReconnectPolicy
+import com.intj.layover.calling.RemoteUserLookup
 import com.intj.layover.calling.SignalingEvent
 import com.intj.layover.calling.VoiceCallE2eeHandshake
 import com.intj.layover.calling.VoiceCallPhase
@@ -92,6 +96,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         internal const val CUSTOM_BACKGROUND_FILE_NAME = "app_background.jpg"
         private const val MAX_PERSISTED_MESSAGES_PER_PEER = 200
         private const val PEER_PRESENCE_SWEEP_INTERVAL_MS = 10_000L
+        private const val BACKUP_DEBOUNCE_MS = 15_000L
 
         internal fun customBackgroundFile(filesDir: File): File =
             File(File(filesDir, CUSTOM_BACKGROUND_DIR_NAME), CUSTOM_BACKGROUND_FILE_NAME)
@@ -702,6 +707,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     private val knownPeerDao = database.knownPeerDao()
     private val pendingOutboxDao = database.pendingOutboxDao()
     val wifiPhotoTransferManager: WifiPhotoTransferManager
+    val onlineIdentityManager: OnlineIdentityManager = OnlineIdentityManager(appContext)
+    val apiClient: LayoverApiClient = LayoverApiClient(
+        baseUrlProvider = { onlineIdentityManager.signalingUrl.value }
+    )
+    val backupManager: LayoverBackupManager
     val onlineVoiceCallController: OnlineVoiceCallController
     val notificationEvaluator = NotificationEligibilityEvaluator()
     val unreadTracker = UnreadMessageTracker()
@@ -725,6 +735,10 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     private val peersNotifiedOnline = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var presenceHeartbeatJob: Job? = null
+    @Volatile
+    private var debouncedBackupJob: Job? = null
+    @Volatile
+    private var hasPendingBackupChanges: Boolean = false
 
     private class CachedPeerProfileMeta(
         val displayName: String? = null,
@@ -808,6 +822,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
         onlineVoiceCallController = OnlineVoiceCallController(
             appContext = appContext,
+            identityManager = onlineIdentityManager,
             isAppInForegroundFlow = isAppInForeground,
             peerDisplayNameResolver = { onlineKey -> resolveDisplayNameForOnlineKey(onlineKey) },
             peerAvatarResolver = { onlineKey -> resolveAvatarForOnlineKey(onlineKey) },
@@ -949,6 +964,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 .apply()
         }
 
+        val initialLastBackupAt = prefs.getLong(LayoverBackupManager.KEY_LAST_BACKUP_AT, 0L).takeIf { it > 0L }
+
         _uiState = MutableStateFlow(
             LayoverUiState(
                 userProfile = initialProfile,
@@ -960,11 +977,23 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 isScanning = true,
                 customBackgroundPath = hydratedCustomBgPath,
                 customBackgroundVersion = hydratedCustomBgVersion,
+                lastBackupAtMillis = initialLastBackupAt,
                 transport = bleTransport,
                 diagnostics = bleTransport.diagnosticsTracker.diagnosticsState.value
             )
         )
         uiState = _uiState.asStateFlow()
+
+        backupManager = LayoverBackupManager(
+            appContext = appContext,
+            prefs = prefs,
+            database = database,
+            apiClient = apiClient,
+            onlineIdentityManager = onlineIdentityManager,
+            onLastBackupAtUpdated = { updatedAt ->
+                _uiState.update { it.copy(lastBackupAtMillis = updatedAt) }
+            }
+        )
 
         wifiPhotoTransferManager = WifiPhotoTransferManager(
             context = appContext,
@@ -1159,6 +1188,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             stopPresenceHeartbeatJob()
             if (wasForeground || peersNotifiedOnline.isNotEmpty()) {
                 broadcastForegroundPresenceOffline()
+            }
+            if ((wasForeground || hasPendingBackupChanges) && isSetupComplete() && backupManager.hasBackupKey()) {
+                triggerBestEffortBackgroundBackup(reason = "app_backgrounded")
             }
         } else {
             val restoredPeer = openChatRoutePeerId
@@ -1911,6 +1943,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             runCatching { pendingOutboxDao.upsert(outboxEntry) }
                 .onFailure { LayoverFileLogger.logError("Outbox: failed to persist $resolvedMsgId", it) }
             registerPendingOutboxAliases(routePeerId, peerOnlineKey, matchedPeers)
+            scheduleDebouncedBackup(reason = "send_chat_message")
 
             when (route) {
                 OutboundMessageRoute.BLE_PRIMARY -> {
@@ -3036,6 +3069,125 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         bleTransport.startDiscovery(visible)
     }
 
+    suspend fun generateServerOnlineId(): Result<String> {
+        onlineIdentityManager.loadPersistedState()
+        return apiClient.generateOnlineId()
+    }
+
+    suspend fun checkOnlineIdAvailability(onlineId: String): Result<Boolean> {
+        onlineIdentityManager.loadPersistedState()
+        return apiClient.checkOnlineIdAvailability(onlineId)
+    }
+
+    suspend fun signUpWithServer(
+        onlineId: String,
+        username: String,
+        password: String,
+        age: Int,
+        gender: GenderOption
+    ): Result<Unit> {
+        onlineIdentityManager.loadPersistedState()
+        val localPublicKey = onlineIdentityManager.ensureKeyPairPublicKeyBase64()
+        val response = apiClient.signup(
+            onlineId = onlineId,
+            username = username,
+            password = password,
+            age = age,
+            gender = gender.name,
+            onlinePublicKey = localPublicKey
+        )
+        return response.map { auth ->
+            onlineIdentityManager.saveAuthToken(auth.token)
+            val persistedIdentity = onlineIdentityManager.setServerAssignedIdentity(
+                username = auth.user.username,
+                onlineKey = auth.user.onlineId
+            )
+            handleLocalOnlineIdentityReady(persistedIdentity)
+            confirmInitialProfile(
+                chosenName = auth.user.username,
+                chosenGender = gender,
+                chosenAge = age
+            )
+            backupManager.initializeBackupKeyForSignUp(password)
+        }
+    }
+
+    suspend fun loginWithServer(
+        onlineId: String,
+        password: String
+    ): Result<Unit> {
+        onlineIdentityManager.loadPersistedState()
+        val localPublicKey = onlineIdentityManager.ensureKeyPairPublicKeyBase64()
+        val response = apiClient.login(
+            onlineId = onlineId,
+            password = password,
+            onlinePublicKey = localPublicKey
+        )
+        return response.map { auth ->
+            onlineIdentityManager.saveAuthToken(auth.token)
+            val persistedIdentity = onlineIdentityManager.setServerAssignedIdentity(
+                username = auth.user.username,
+                onlineKey = auth.user.onlineId
+            )
+            handleLocalOnlineIdentityReady(persistedIdentity)
+            val resolvedGender = GenderOption.fromLabelOrName(auth.user.gender)
+            val resolvedAge = auth.user.age?.takeIf { it in 13..120 } ?: 18
+            confirmInitialProfile(
+                chosenName = auth.user.username,
+                chosenGender = resolvedGender,
+                chosenAge = resolvedAge
+            )
+            val restoreOutcome = backupManager.restoreBackupOnLogin(
+                authToken = auth.token,
+                password = password
+            )
+            if (restoreOutcome.restoredFromServer) {
+                hydrateHistoryAndKnownPeersFromRoomNow()
+            }
+        }
+    }
+
+    suspend fun backupChatsAndMediaNow(): Result<Long> {
+        debouncedBackupJob?.cancel()
+        debouncedBackupJob = null
+        syncChatHistoryToRoomNow(_uiState.value.chatMessages)
+        return backupManager.backupChatsAndMediaNow().onSuccess {
+            hasPendingBackupChanges = false
+        }
+    }
+
+    private fun scheduleDebouncedBackup(reason: String) {
+        hasPendingBackupChanges = true
+        if (!backupManager.hasBackupKey()) return
+        debouncedBackupJob?.cancel()
+        debouncedBackupJob = scope.launch(Dispatchers.IO) {
+            delay(BACKUP_DEBOUNCE_MS)
+            LayoverFileLogger.log("BackupManager: running debounced background backup (reason=$reason)")
+            backupChatsAndMediaNow()
+        }
+    }
+
+    private fun triggerBestEffortBackgroundBackup(reason: String) {
+        debouncedBackupJob?.cancel()
+        debouncedBackupJob = null
+        scope.launch(Dispatchers.IO) {
+            LayoverFileLogger.log("BackupManager: running best-effort background backup (reason=$reason)")
+            backupChatsAndMediaNow()
+        }
+    }
+
+    suspend fun lookupRemoteUserByOnlineId(rawOnlineId: String): Result<RemoteUserLookup?> {
+        val trimmed = rawOnlineId.trim()
+        if (!OnlineIdentityRules.isValidOnlineKey(trimmed)) {
+            return Result.success(null)
+        }
+        val token = onlineIdentityManager.getAuthToken()
+        if (token.isNullOrBlank()) {
+            return Result.failure(IllegalStateException("NOT_AUTHENTICATED"))
+        }
+        return apiClient.lookupUserByOnlineId(trimmed, token)
+    }
+
     fun confirmInitialProfile(chosenName: String, chosenGender: GenderOption, chosenAge: Int) {
         val cleanedName = chosenName.trim().take(LayoverBleConstants.MAX_NAME_BYTE_LENGTH)
         val visiblePref = true
@@ -3288,6 +3440,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 unreadCountsByPeerId = unreadTracker.snapshot(),
                 customBackgroundPath = latest.customBackgroundPath,
                 customBackgroundVersion = latest.customBackgroundVersion,
+                lastBackupAtMillis = latest.lastBackupAtMillis,
                 transport = bleTransport,
                 diagnostics = bleTransport.diagnosticsTracker.diagnosticsState.value
             )
@@ -3570,9 +3723,10 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             LayoverFileLogger.logError("Failed to persist chat history", err)
         }
         syncChatHistoryToRoom(chatMessages)
+        scheduleDebouncedBackup(reason = "chat_history_updated")
     }
 
-    private fun syncChatHistoryToRoom(chatMessages: Map<String, List<ChatMessage>>) {
+    private fun buildRoomMessageSnapshot(chatMessages: Map<String, List<ChatMessage>>): List<ChatMessageEntity> {
         val bestById = LinkedHashMap<String, ChatMessageEntity>()
         for ((peerKey, list) in chatMessages) {
             if (peerKey.isBlank()) continue
@@ -3598,7 +3752,23 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 }
             }
         }
-        val snapshot = bestById.values.toList()
+        return bestById.values.toList()
+    }
+
+    private suspend fun syncChatHistoryToRoomNow(chatMessages: Map<String, List<ChatMessage>>) {
+        val snapshot = buildRoomMessageSnapshot(chatMessages)
+        if (snapshot.isEmpty()) return
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching {
+                chatMessageDao.upsertMessages(snapshot)
+            }.onFailure { err ->
+                LayoverFileLogger.logError("Room: failed to upsert chat history", err)
+            }
+        }
+    }
+
+    private fun syncChatHistoryToRoom(chatMessages: Map<String, List<ChatMessage>>) {
+        val snapshot = buildRoomMessageSnapshot(chatMessages)
         if (snapshot.isEmpty()) return
         scope.launch(Dispatchers.IO) {
             runCatching {
@@ -3906,11 +4076,18 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     private fun hydrateHistoryAndKnownPeersFromRoom() {
         scope.launch(Dispatchers.IO) {
+            hydrateHistoryAndKnownPeersFromRoomNow()
+        }
+    }
+
+    private suspend fun hydrateHistoryAndKnownPeersFromRoomNow() {
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
             runCatching {
                 val roomMessages = chatMessageDao.getAllMessages()
                 val roomPeers = knownPeerDao.getAllPeers()
 
                 if (roomMessages.isNotEmpty()) {
+                    var hydratedSnapshot: Map<String, List<ChatMessage>>? = null
                     _uiState.update { current ->
                         val merged = current.chatMessages.mapValues { it.value.toMutableList() }.toMutableMap()
                         var changed = false
@@ -3923,23 +4100,35 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                 changed = true
                             } else {
                                 val existing = bucket[existingIdx]
+                                var updated = existing
                                 val existingRank = deliveryStatusRank(existing.deliveryStatus)
                                 val roomRank = deliveryStatusRank(roomMsg.deliveryStatus)
                                 if (existing.isMissedCall &&
                                     !MissedCallPolicy.isMissedCallSeen(existing) &&
                                     MissedCallPolicy.isMissedCallSeen(roomMsg)
                                 ) {
-                                    bucket[existingIdx] = existing.copy(
+                                    updated = updated.copy(
                                         deliveryStatus = MessageDeliveryStatus.SEEN,
-                                        seenAtMillis = roomMsg.seenAtMillis ?: existing.seenAtMillis
+                                        seenAtMillis = roomMsg.seenAtMillis ?: updated.seenAtMillis
                                     )
-                                    changed = true
                                 } else if (existing.isOutgoing && roomRank > existingRank) {
-                                    bucket[existingIdx] = existing.copy(
+                                    updated = updated.copy(
                                         deliveryStatus = roomMsg.deliveryStatus,
-                                        deliveredAtMillis = existing.deliveredAtMillis ?: roomMsg.deliveredAtMillis,
-                                        seenAtMillis = existing.seenAtMillis ?: roomMsg.seenAtMillis
+                                        deliveredAtMillis = updated.deliveredAtMillis ?: roomMsg.deliveredAtMillis,
+                                        seenAtMillis = updated.seenAtMillis ?: roomMsg.seenAtMillis
                                     )
+                                }
+                                val existingPhoto = updated.photoAttachment
+                                val roomPhoto = roomMsg.photoAttachment
+                                if (roomPhoto != null && !roomPhoto.localFilePath.isNullOrBlank() &&
+                                    (existingPhoto == null || existingPhoto.localFilePath.isNullOrBlank() ||
+                                        (roomPhoto.state == PhotoTransferState.COMPLETED &&
+                                            existingPhoto.state != PhotoTransferState.COMPLETED))
+                                ) {
+                                    updated = updated.copy(photoAttachment = roomPhoto)
+                                }
+                                if (updated != existing) {
+                                    bucket[existingIdx] = updated
                                     changed = true
                                 }
                             }
@@ -3952,28 +4141,54 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                                 },
                                 highestStatusByMsgId = highestDeliveryStatusByMsgId
                             )
+                            hydratedSnapshot = sortedMap
                             current.copy(chatMessages = sortedMap)
                         } else {
                             current
                         }
                     }
+                    hydratedSnapshot?.let { snapshot ->
+                        runCatching {
+                            prefs.edit().putString(KEY_CHAT_HISTORY, serializeChatHistory(snapshot)).apply()
+                        }
+                    }
                 } else {
                     // Backfill Room on first run from any existing SharedPreferences chat history
-                    syncChatHistoryToRoom(_uiState.value.chatMessages)
+                    syncChatHistoryToRoomNow(_uiState.value.chatMessages)
                 }
 
                 if (roomPeers.isNotEmpty()) {
+                    val restoredAcceptedIds = LinkedHashSet(acceptedPeerIds)
+                    var acceptedChanged = false
                     val hydratedPeers = roomPeers.map { entity ->
                         val base = entity.toNearbyPeer()
                         recordKnownPeerLastInteraction(base, entity.lastInteractionMillis)
+                        PeerAliasRegistry.linkAliases(
+                            listOfNotNull(
+                                base.id.takeIf { it.isNotBlank() },
+                                base.handle.takeIf { it.isNotBlank() },
+                                base.onlineKey?.takeIf { it.isNotBlank() }
+                            )
+                        )
                         base.onlineKey?.let { ok ->
                             peerOnlineKeyByAlias[base.id.lowercase()] = ok
                             if (base.handle.isNotBlank()) peerOnlineKeyByAlias[base.handle.lowercase()] = ok
                             if (base.displayName.isNotBlank()) {
                                 peerDisplayNameByOnlineKey[ok] = base.displayName
                             }
+                            base.onlinePublicKey?.takeIf { it.isNotBlank() }?.let { pubKey ->
+                                peerPinnedPublicKeyByOnlineKey[ok] = pubKey
+                            }
+                        }
+                        if (base.status == ConnectionStatus.ACCEPTED) {
+                            if (base.id.isNotBlank() && restoredAcceptedIds.add(base.id)) acceptedChanged = true
+                            if (base.handle.isNotBlank() && restoredAcceptedIds.add(base.handle)) acceptedChanged = true
                         }
                         base
+                    }
+                    if (acceptedChanged) {
+                        acceptedPeerIds = restoredAcceptedIds
+                        prefs.edit().putStringSet(KEY_ACCEPTED_PEER_IDS, HashSet(restoredAcceptedIds)).apply()
                     }
                     _uiState.update { current ->
                         val combined = canonicalDeduplicatePeers(current.nearbyPeers + hydratedPeers)
@@ -4140,6 +4355,67 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         onlineVoiceCallController.reconnectNow()
         LayoverFileLogger.log("Reconnected peer by Online ID: peerId=${reconnectedPeer.id}")
         return reconnectedPeer
+    }
+
+    /**
+     * Upserts a remote user discovered via `/api/users/lookup/:onlineId` into Room and runtime
+     * state (storing their `onlineKey`, `username`, optional `age`/`gender`, and `onlinePublicKey`),
+     * marks them ACCEPTED, refreshes signaling connectivity, and returns the peer for immediate chat.
+     */
+    fun connectOrOpenRemotePeerByOnlineId(remoteUser: RemoteUserLookup): NearbyPeer? {
+        val selfOnlineKey = _uiState.value.userProfile.onlineKey
+        val validation = OnlineIdentityRules.validateDialTarget(remoteUser.onlineId, selfOnlineKey)
+        if (validation !is DialTargetValidationResult.Valid) {
+            LayoverFileLogger.log(
+                "Connect remote peer by Online ID rejected: ${(validation as DialTargetValidationResult.Invalid).reason}"
+            )
+            return null
+        }
+        val normalizedKey = validation.normalizedTargetKey
+        val canonicalPubKey = VoiceCallE2eeHandshake.decodeEcP256PublicKey(remoteUser.onlinePublicKey)?.first
+        val parsedGender = remoteUser.gender?.takeIf { it.isNotBlank() }?.let { GenderOption.fromLabelOrName(it) }
+        val parsedAge = remoteUser.age?.takeIf { it in 13..120 }
+
+        val currentPeers = _uiState.value.nearbyPeers
+        val existingExact = currentPeers.firstOrNull { peer ->
+            peer.onlineKey.equals(normalizedKey, ignoreCase = true)
+        }
+        val basePeer = PeerSearchAndReconnectPolicy.buildReconnectedPeer(
+            normalizedOnlineKey = normalizedKey,
+            existingPeer = existingExact,
+            displayNameOverride = remoteUser.username
+        )
+        val enrichedPeer = basePeer.copy(
+            age = parsedAge ?: basePeer.age,
+            gender = parsedGender ?: basePeer.gender,
+            onlinePublicKey = canonicalPubKey ?: basePeer.onlinePublicKey
+        )
+
+        recordPeerOnlineKey(
+            aliases = listOfNotNull(enrichedPeer.id, enrichedPeer.handle, enrichedPeer.displayName),
+            onlineKey = normalizedKey,
+            displayName = enrichedPeer.displayName,
+            onlinePublicKey = canonicalPubKey
+        )
+        if (!canonicalPubKey.isNullOrBlank()) {
+            pinPeerIdentityPublicKey(normalizedKey, canonicalPubKey)
+        }
+        recordAcceptedPeer(enrichedPeer.id, enrichedPeer.handle, enrichedPeer.displayName)
+        persistKnownPeerToRoom(enrichedPeer)
+
+        _uiState.update { current ->
+            val updatedList = canonicalDeduplicatePeers(
+                current.nearbyPeers.filterNot {
+                    it.id.equals(enrichedPeer.id, ignoreCase = true) ||
+                        it.onlineKey.equals(normalizedKey, ignoreCase = true)
+                } + enrichedPeer
+            )
+            current.copy(nearbyPeers = updatedList)
+        }
+
+        onlineVoiceCallController.reconnectNow()
+        LayoverFileLogger.log("Connected remote peer by Online ID: peerId=${enrichedPeer.id}, name=${enrichedPeer.displayName}")
+        return enrichedPeer
     }
 
     /**
