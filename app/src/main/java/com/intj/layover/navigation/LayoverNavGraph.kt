@@ -49,6 +49,7 @@ import com.intj.layover.ui.screens.ChatScreen
 import com.intj.layover.ui.screens.DEFAULT_LOADING_DISPLAY_MS
 import com.intj.layover.ui.screens.IncomingCallScreen
 import com.intj.layover.ui.screens.LayoverLoadingScreen
+import com.intj.layover.ui.screens.LogoutScreen
 import com.intj.layover.ui.screens.PeopleAroundScreen
 import com.intj.layover.ui.screens.ProfileScreen
 import com.intj.layover.ui.screens.ScanScreen
@@ -66,6 +67,7 @@ sealed class LayoverRoute(val route: String) {
     data object PeopleAround : LayoverRoute("people_around")
     data object Profile : LayoverRoute("profile")
     data object Settings : LayoverRoute("settings")
+    data object Logout : LayoverRoute("logout")
     data class PeerProfile(val peerId: String) : LayoverRoute("peer_profile/$peerId") {
         companion object {
             const val ROUTE_PATTERN = "peer_profile/{peerId}"
@@ -209,11 +211,20 @@ fun LayoverNavGraph(
     onCheckOnlineIdAvailability: suspend (String) -> Result<Boolean> = {
         Result.failure(IllegalStateException("Auth service unavailable"))
     },
-    onLoginWithServer: suspend (onlineId: String, password: String) -> Result<Unit> = { _, _ ->
+    onRequestLoginOtp: suspend (identifier: String) -> Result<String> = {
         Result.failure(IllegalStateException("Auth service unavailable"))
     },
-    onSignUpWithServer: suspend (onlineId: String, username: String, password: String, age: Int, gender: GenderOption) -> Result<Unit> = { _, _, _, _, _ ->
+    onVerifyLoginOtp: suspend (identifier: String, otp: String) -> Result<Unit> = { _, _ ->
         Result.failure(IllegalStateException("Auth service unavailable"))
+    },
+    onRequestSignupOtp: suspend (onlineId: String, username: String, email: String, age: Int, gender: GenderOption) -> Result<Unit> = { _, _, _, _, _ ->
+        Result.failure(IllegalStateException("Auth service unavailable"))
+    },
+    onVerifySignupOtp: suspend (onlineId: String, username: String, email: String, otp: String, age: Int, gender: GenderOption) -> Result<Unit> = { _, _, _, _, _, _ ->
+        Result.failure(IllegalStateException("Auth service unavailable"))
+    },
+    onLogoutCurrentUser: suspend () -> Result<Unit> = {
+        Result.failure(IllegalStateException("Logout service unavailable"))
     },
     peerOnlineKeyResolver: (Collection<String>) -> String? = { null },
     onEnsurePeerOnlineAvatar: (String) -> Unit = {},
@@ -385,8 +396,10 @@ fun LayoverNavGraph(
         composable(LayoverRoute.Auth.route) {
             AuthScreen(
                 onCheckOnlineIdAvailability = onCheckOnlineIdAvailability,
-                onLogin = onLoginWithServer,
-                onSignUp = onSignUpWithServer,
+                onRequestLoginOtp = onRequestLoginOtp,
+                onVerifyLoginOtp = onVerifyLoginOtp,
+                onRequestSignupOtp = onRequestSignupOtp,
+                onVerifySignupOtp = onVerifySignupOtp,
                 onAuthSuccess = {
                     if (navController.currentDestination?.route == LayoverRoute.Auth.route) {
                         navController.navigate(LayoverRoute.PeopleAround.route) {
@@ -501,6 +514,9 @@ fun LayoverNavGraph(
                 onNavigateToSettings = {
                     navController.navigate(LayoverRoute.Settings.route)
                 },
+                onNavigateToLogout = {
+                    navController.navigate(LayoverRoute.Logout.route)
+                },
                 onNavigateBack = {
                     navController.popBackStack()
                 }
@@ -528,7 +544,27 @@ fun LayoverNavGraph(
                     navController.popBackStack()
                 },
                 lastBackupAtMillis = uiState.lastBackupAtMillis,
-                onBackUpNow = onBackUpNow
+                onBackUpNow = onBackUpNow,
+                onNavigateToLogout = {
+                    navController.navigate(LayoverRoute.Logout.route)
+                }
+            )
+        }
+
+        composable(LayoverRoute.Logout.route) {
+            LogoutScreen(
+                username = uiState.userProfile.displayName,
+                onlineId = uiState.userProfile.onlineKey,
+                onConfirmLogout = onLogoutCurrentUser,
+                onLoggedOut = {
+                    navController.navigate(LayoverRoute.Auth.route) {
+                        popUpTo(0) { inclusive = true }
+                        launchSingleTop = true
+                    }
+                },
+                onNavigateBack = {
+                    navController.popBackStack()
+                }
             )
         }
 

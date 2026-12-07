@@ -480,6 +480,12 @@ class OnlineVoiceCallController(
 
     fun isSignalingRegistered(): Boolean = signalingClient.isRegistered()
 
+    fun disconnectSignaling() {
+        signalingClient.disconnect()
+        _uiState.update { it.copy(identity = null) }
+        LayoverFileLogger.log("OnlineVoiceCallController: disconnected signaling WebSocket on logout.")
+    }
+
     fun getLocalOnlineIdentity(): OnlineIdentity? =
         identityManager.identity.value ?: _uiState.value.identity
 

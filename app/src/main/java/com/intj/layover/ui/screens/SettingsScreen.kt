@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
@@ -329,7 +330,8 @@ fun SettingsScreen(
     onClearCustomBackground: () -> Unit,
     onNavigateBack: () -> Unit,
     lastBackupAtMillis: Long? = null,
-    onBackUpNow: (suspend () -> Result<Long>)? = null
+    onBackUpNow: (suspend () -> Result<Long>)? = null,
+    onNavigateToLogout: (() -> Unit)? = null
 ) {
     val colors = LayoverTheme.colors
     val context = LocalContext.current
@@ -690,6 +692,52 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Medium,
                             color = if (backupFeedbackIsError) Color(0xFFFF6B6B) else Color(0xFF4ADE80)
                         )
+                    }
+                }
+            }
+
+            if (onNavigateToLogout != null) {
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = colors.cardSurface.copy(alpha = 0.92f)),
+                    shape = RoundedCornerShape(22.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(18.dp)
+                    ) {
+                        Text(
+                            text = "Account",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.cyanAccent
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = onNavigateToLogout,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = Color(0xFFFF6B6B)
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Logout,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Log Out",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 14.sp
+                            )
+                        }
                     }
                 }
             }

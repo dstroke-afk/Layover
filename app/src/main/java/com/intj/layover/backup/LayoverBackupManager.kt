@@ -359,6 +359,245 @@ class LayoverBackupManager(
     }
 
     /**
+     * Generates a fresh random 256-bit AES backup key (Base64) for passwordless signup.
+     */
+    fun generateRandomBackupKeyB64(): String {
+        val keyBytes = BackupCrypto.generateRandomKeyBytes()
+        return base64Encoder.encodeToString(keyBytes)
+    }
+
+    /**
+     * Persists the client-generated random 256-bit [backupKeyB64] and a random 16-byte salt
+     * locally in SharedPreferences after successful OTP signup.
+     */
+    suspend fun persistBackupKeyForSignUp(backupKeyB64: String) = backupMutex.withLock {
+        val cleanKeyB64 = backupKeyB64.trim()
+        val decoded = runCatching { base64Decoder.decode(cleanKeyB64) }.getOrNull()
+        val effectiveKeyB64 = if (decoded != null && decoded.size == BackupCrypto.KEY_LENGTH_BYTES) {
+            cleanKeyB64
+        } else {
+            generateRandomBackupKeyB64()
+        }
+        val saltB64 = base64Encoder.encodeToString(BackupCrypto.generateSalt())
+        prefs.edit()
+            .putString(KEY_BACKUP_KEY_B64, effectiveKeyB64)
+            .putString(KEY_BACKUP_SALT_B64, saltB64)
+            .putLong(KEY_LAST_BACKUP_AT, 0L)
+            .putStringSet(KEY_UPLOADED_MEDIA_IDS, emptySet())
+            .apply()
+        onLastBackupAtUpdated(null)
+        LayoverFileLogger.log("BackupManager: persisted random 256-bit backup key on OTP signup.")
+    }
+
+    /**
+     * Clears persisted backup key/salt/tracking state on logout.
+     */
+    suspend fun clearLocalBackupCredentials() = backupMutex.withLock {
+        prefs.edit()
+            .remove(KEY_BACKUP_KEY_B64)
+            .remove(KEY_BACKUP_SALT_B64)
+            .remove(KEY_LAST_BACKUP_AT)
+            .remove(KEY_UPLOADED_MEDIA_IDS)
+            .apply()
+        onLastBackupAtUpdated(null)
+        LayoverFileLogger.log("BackupManager: cleared local backup credentials on logout.")
+    }
+
+    /**
+     * Restores the random 256-bit backup key returned by OTP login (`user.backupKeyB64`), downloads
+     * any existing encrypted chat backup + missing photo media, decrypts and upserts them into
+     * Room + `filesDir/layover_photos`, and persists key material for future automatic backups.
+     */
+    suspend fun restoreBackupOnOtpLogin(
+        authToken: String,
+        serverBackupKeyB64: String?
+    ): BackupRestoreOutcome = backupMutex.withLock {
+        val cleanToken = authToken.trim()
+        if (cleanToken.isEmpty()) {
+            return@withLock BackupRestoreOutcome(restoredFromServer = false)
+        }
+
+        val resolvedKeyPair: Pair<String, ByteArray> = run {
+            val serverClean = serverBackupKeyB64?.trim()?.takeIf { it.isNotEmpty() }
+            val serverDecoded = serverClean?.let { runCatching { base64Decoder.decode(it) }.getOrNull() }
+            if (serverClean != null && serverDecoded != null && serverDecoded.size == BackupCrypto.KEY_LENGTH_BYTES) {
+                serverClean to serverDecoded
+            } else {
+                val storedClean = prefs.getString(KEY_BACKUP_KEY_B64, null)?.trim()?.takeIf { it.isNotEmpty() }
+                val storedDecoded = storedClean?.let { runCatching { base64Decoder.decode(it) }.getOrNull() }
+                if (storedClean != null && storedDecoded != null && storedDecoded.size == BackupCrypto.KEY_LENGTH_BYTES) {
+                    storedClean to storedDecoded
+                } else {
+                    val freshBytes = BackupCrypto.generateRandomKeyBytes()
+                    base64Encoder.encodeToString(freshBytes) to freshBytes
+                }
+            }
+        }
+        val (effectiveKeyB64, keyBytes) = resolvedKeyPair
+
+        val downloadResult = apiClient.downloadChatBackup(cleanToken)
+        if (downloadResult.isFailure) {
+            val err = downloadResult.exceptionOrNull()
+            LayoverFileLogger.logError("BackupManager: downloadChatBackup failed on OTP login", err)
+            val fallbackSaltB64 = prefs.getString(KEY_BACKUP_SALT_B64, null)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: base64Encoder.encodeToString(BackupCrypto.generateSalt())
+            prefs.edit()
+                .putString(KEY_BACKUP_KEY_B64, effectiveKeyB64)
+                .putString(KEY_BACKUP_SALT_B64, fallbackSaltB64)
+                .apply()
+            return@withLock BackupRestoreOutcome(
+                restoredFromServer = false,
+                lastBackupAtMillis = getLastBackupAtMillis()
+            )
+        }
+
+        val remoteBackup = downloadResult.getOrNull()
+        if (remoteBackup == null) {
+            LayoverFileLogger.log("BackupManager: no existing server backup found on OTP login; storing backup key.")
+            val freshSaltB64 = base64Encoder.encodeToString(BackupCrypto.generateSalt())
+            prefs.edit()
+                .putString(KEY_BACKUP_KEY_B64, effectiveKeyB64)
+                .putString(KEY_BACKUP_SALT_B64, freshSaltB64)
+                .putLong(KEY_LAST_BACKUP_AT, 0L)
+                .putStringSet(KEY_UPLOADED_MEDIA_IDS, emptySet())
+                .apply()
+            onLastBackupAtUpdated(null)
+            return@withLock BackupRestoreOutcome(restoredFromServer = false, lastBackupAtMillis = null)
+        }
+
+        return@withLock withContext(Dispatchers.IO) {
+            runCatching {
+                val ivBytes = base64Decoder.decode(remoteBackup.iv)
+                val ciphertextBytes = base64Decoder.decode(remoteBackup.encryptedPayload)
+
+                val plainJsonBytes = withContext(Dispatchers.Default) {
+                    BackupCrypto.decrypt(ciphertext = ciphertextBytes, iv = ivBytes, keyBytes = keyBytes)
+                }
+                val snapshot = BackupSnapshotCodec.decode(String(plainJsonBytes, Charsets.UTF_8))
+
+                val uploadedMediaIds = HashSet<String>(
+                    prefs.getStringSet(KEY_UPLOADED_MEDIA_IDS, emptySet()).orEmpty()
+                )
+
+                val peerEntities = snapshot.peers.map { it.toEntity() }
+                if (peerEntities.isNotEmpty()) {
+                    database.knownPeerDao().upsertPeers(peerEntities)
+                }
+
+                val photosDir = File(appContext.filesDir, PHOTOS_DIR_NAME).apply {
+                    if (!exists()) mkdirs()
+                }
+                var mediaRestoredCount = 0
+                val restoredMessages = ArrayList<ChatMessageEntity>(snapshot.messages.size)
+
+                for (record in snapshot.messages) {
+                    val safeFileId = BackupSnapshotCodec.sanitizeMediaFileId(record.mediaFileId)
+                    if (safeFileId != null) {
+                        val targetFile = File(photosDir, "$safeFileId.jpg")
+                        var localPath: String? = null
+                        var resolvedState = record.photoState ?: PhotoTransferState.AVAILABLE.name
+                        var resolvedSize = record.photoFileSizeBytes
+
+                        if (targetFile.exists() && targetFile.isFile && targetFile.length() > 0L) {
+                            localPath = targetFile.absolutePath
+                            resolvedState = PhotoTransferState.COMPLETED.name
+                            resolvedSize = resolvedSize?.takeIf { it > 0L } ?: targetFile.length()
+                            uploadedMediaIds.add(safeFileId)
+                        } else {
+                            val mediaResult = apiClient.downloadMediaBackup(cleanToken, safeFileId)
+                            val encryptedMedia = mediaResult.getOrNull()
+                            if (encryptedMedia != null && encryptedMedia.isNotEmpty()) {
+                                val decryptedMedia = runCatching {
+                                    withContext(Dispatchers.Default) {
+                                        BackupCrypto.decryptMediaBlob(encryptedMedia, keyBytes)
+                                    }
+                                }.onFailure { err ->
+                                    LayoverFileLogger.logError(
+                                        "BackupManager: failed to decrypt restored media fileId=$safeFileId",
+                                        err
+                                    )
+                                }.getOrNull()
+
+                                if (decryptedMedia != null && decryptedMedia.isNotEmpty()) {
+                                    val written = writeFileAtomically(targetFile, decryptedMedia)
+                                    if (written) {
+                                        localPath = targetFile.absolutePath
+                                        resolvedState = PhotoTransferState.COMPLETED.name
+                                        resolvedSize = resolvedSize?.takeIf { it > 0L } ?: decryptedMedia.size.toLong()
+                                        uploadedMediaIds.add(safeFileId)
+                                        mediaRestoredCount++
+                                    } else {
+                                        resolvedState = PhotoTransferState.AVAILABLE.name
+                                    }
+                                } else {
+                                    resolvedState = PhotoTransferState.AVAILABLE.name
+                                }
+                            } else {
+                                if (mediaResult.isFailure) {
+                                    LayoverFileLogger.logError(
+                                        "BackupManager: failed to download media fileId=$safeFileId",
+                                        mediaResult.exceptionOrNull()
+                                    )
+                                }
+                                resolvedState = PhotoTransferState.AVAILABLE.name
+                            }
+                        }
+
+                        restoredMessages.add(
+                            record.toEntity(
+                                resolvedLocalPhotoPath = localPath,
+                                resolvedPhotoState = resolvedState,
+                                resolvedPhotoSizeBytes = resolvedSize
+                            )
+                        )
+                    } else {
+                        restoredMessages.add(record.toEntity())
+                    }
+                }
+
+                if (restoredMessages.isNotEmpty()) {
+                    database.chatMessageDao().upsertMessages(restoredMessages)
+                }
+
+                val restoredBackupAt = remoteBackup.updatedAtMillis ?: System.currentTimeMillis()
+                val saltToPersist = remoteBackup.salt.trim().takeIf { it.isNotEmpty() }
+                    ?: base64Encoder.encodeToString(BackupCrypto.generateSalt())
+                prefs.edit()
+                    .putString(KEY_BACKUP_KEY_B64, effectiveKeyB64)
+                    .putString(KEY_BACKUP_SALT_B64, saltToPersist)
+                    .putLong(KEY_LAST_BACKUP_AT, restoredBackupAt)
+                    .putStringSet(KEY_UPLOADED_MEDIA_IDS, HashSet(uploadedMediaIds))
+                    .apply()
+                onLastBackupAtUpdated(restoredBackupAt)
+
+                LayoverFileLogger.log(
+                    "BackupManager: restored backup on OTP login: peers=${peerEntities.size}, " +
+                        "messages=${restoredMessages.size}, media=$mediaRestoredCount"
+                )
+                BackupRestoreOutcome(
+                    restoredFromServer = true,
+                    peersRestored = peerEntities.size,
+                    messagesRestored = restoredMessages.size,
+                    mediaRestored = mediaRestoredCount,
+                    lastBackupAtMillis = restoredBackupAt
+                )
+            }.getOrElse { err ->
+                LayoverFileLogger.logError("BackupManager: failed to decrypt/restore server backup on OTP login", err)
+                val fallbackSaltB64 = remoteBackup.salt.trim().takeIf { it.isNotEmpty() }
+                    ?: base64Encoder.encodeToString(BackupCrypto.generateSalt())
+                prefs.edit()
+                    .putString(KEY_BACKUP_KEY_B64, effectiveKeyB64)
+                    .putString(KEY_BACKUP_SALT_B64, fallbackSaltB64)
+                    .apply()
+                BackupRestoreOutcome(
+                    restoredFromServer = false,
+                    lastBackupAtMillis = getLastBackupAtMillis()
+                )
+            }
+        }
+    }
+
+    /**
      * Generates a fresh 16-byte salt, derives the 256-bit backup key from [password], and persists
      * both in SharedPreferences so future background backups run without re-prompting.
      */

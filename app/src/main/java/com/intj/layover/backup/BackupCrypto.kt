@@ -40,6 +40,16 @@ object BackupCrypto {
     }
 
     /**
+     * Generates a cryptographically strong random 256-bit (32-byte) AES key for passwordless
+     * end-to-end encrypted chat & media backups.
+     */
+    fun generateRandomKeyBytes(): ByteArray {
+        val key = ByteArray(KEY_LENGTH_BYTES)
+        secureRandom.nextBytes(key)
+        return key
+    }
+
+    /**
      * Derives a 256-bit (32-byte) AES key from [password] and [salt] using
      * PBKDF2WithHmacSHA256 with 100,000 iterations.
      */

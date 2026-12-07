@@ -296,6 +296,21 @@ class OnlineIdentityManager(
     }
 
     /**
+     * Clears the active session auth token and online identity metadata on logout while retaining
+     * the device's EC keypair and signaling URL configuration.
+     */
+    suspend fun clearSession() = mutex.withLock {
+        appContext.onlineIdentityDataStore.edit { mutable ->
+            mutable.remove(KEY_AUTH_TOKEN)
+            mutable.remove(KEY_USERNAME)
+            mutable.remove(KEY_ONLINE_KEY)
+        }
+        cachedAuthToken = null
+        _identity.value = null
+        LayoverFileLogger.log("OnlineIdentityManager: cleared active session on logout.")
+    }
+
+    /**
      * Ensures the persistent EC P-256 identity keypair exists in DataStore and returns its
      * Base64-encoded X.509 public key (used during server signup/login).
      */

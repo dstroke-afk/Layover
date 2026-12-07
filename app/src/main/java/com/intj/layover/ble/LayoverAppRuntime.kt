@@ -723,6 +723,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         baseUrlProvider = { onlineIdentityManager.signalingUrl.value }
     )
     val backupManager: LayoverBackupManager
+    val localDeviceId: String
     val onlineVoiceCallController: OnlineVoiceCallController
     val notificationEvaluator = NotificationEligibilityEvaluator()
     val unreadTracker = UnreadMessageTracker()
@@ -871,6 +872,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             LayoverFileLogger.log("Generated new deviceId=$newId")
             newId
         }
+        localDeviceId = savedDeviceId
         val usernameAlreadySet = prefs.getBoolean("username_set", false)
         val rawSavedName = if (usernameAlreadySet) (prefs.getString("display_name", "") ?: "") else ""
         val savedName = rawSavedName.trim().take(LayoverBleConstants.MAX_NAME_BYTE_LENGTH)
@@ -3230,38 +3232,77 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         return result
     }
 
-    suspend fun signUpWithServer(
+    suspend fun requestSignupOtp(
         onlineId: String,
         username: String,
-        password: String,
+        email: String,
         age: Int,
         gender: GenderOption
     ): Result<Unit> {
         onlineIdentityManager.loadPersistedState()
         val cleanId = onlineId.trim()
         val cleanUsername = username.trim()
+        val cleanEmail = email.trim().lowercase()
         val baseUrl = apiClient.currentHttpBaseUrl()
         LayoverFileLogger.log(
-            "Auth: signup requested for onlineId=$cleanId, username=$cleanUsername, " +
-                "passwordLen=${password.length}, baseUrl=$baseUrl"
+            "Auth: signup/request-otp requested for onlineId=$cleanId, username=$cleanUsername, " +
+                "email=$cleanEmail, baseUrl=$baseUrl"
         )
-        val localPublicKey = onlineIdentityManager.ensureKeyPairPublicKeyBase64()
-        val response = apiClient.signup(
+        val result = apiClient.requestSignupOtp(
             onlineId = cleanId,
             username = cleanUsername,
-            password = password,
+            email = cleanEmail,
+            age = age,
+            gender = gender.name
+        )
+        result.onSuccess {
+            LayoverFileLogger.log("Auth: signup/request-otp succeeded for onlineId=$cleanId, email=$cleanEmail")
+        }.onFailure { err ->
+            val detail = LayoverApiClient.formatThrowableForDiagnostics(err)
+            Log.w(TAG, "Auth: signup/request-otp failed for onlineId=$cleanId -> $detail")
+            LayoverFileLogger.logError("Auth: signup/request-otp failed for onlineId=$cleanId -> $detail")
+        }
+        return result
+    }
+
+    suspend fun verifySignupOtp(
+        onlineId: String,
+        username: String,
+        email: String,
+        otp: String,
+        age: Int,
+        gender: GenderOption
+    ): Result<Unit> {
+        onlineIdentityManager.loadPersistedState()
+        val cleanId = onlineId.trim()
+        val cleanUsername = username.trim()
+        val cleanEmail = email.trim().lowercase()
+        val baseUrl = apiClient.currentHttpBaseUrl()
+        LayoverFileLogger.log(
+            "Auth: signup/verify-otp requested for onlineId=$cleanId, username=$cleanUsername, " +
+                "email=$cleanEmail, baseUrl=$baseUrl"
+        )
+        val localPublicKey = onlineIdentityManager.ensureKeyPairPublicKeyBase64()
+        val generatedBackupKeyB64 = backupManager.generateRandomBackupKeyB64()
+        val response = apiClient.verifySignupOtp(
+            onlineId = cleanId,
+            username = cleanUsername,
+            email = cleanEmail,
+            otp = otp.trim(),
             age = age,
             gender = gender.name,
-            onlinePublicKey = localPublicKey
+            deviceId = localDeviceId,
+            onlinePublicKey = localPublicKey,
+            backupKeyB64 = generatedBackupKeyB64
         )
         response.onFailure { err ->
             val detail = LayoverApiClient.formatThrowableForDiagnostics(err)
-            Log.w(TAG, "Auth: signup failed for onlineId=$cleanId -> $detail")
-            LayoverFileLogger.logError("Auth: signup failed for onlineId=$cleanId -> $detail")
+            Log.w(TAG, "Auth: signup/verify-otp failed for onlineId=$cleanId -> $detail")
+            LayoverFileLogger.logError("Auth: signup/verify-otp failed for onlineId=$cleanId -> $detail")
         }
         return response.map { auth ->
             LayoverFileLogger.log(
-                "Auth: signup succeeded for onlineId=${auth.user.onlineId}, username=${auth.user.username}"
+                "Auth: signup/verify-otp succeeded for onlineId=${auth.user.onlineId}, username=${auth.user.username}"
             )
             onlineIdentityManager.saveAuthToken(auth.token)
             val persistedIdentity = onlineIdentityManager.setServerAssignedIdentity(
@@ -3274,37 +3315,61 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 chosenGender = gender,
                 chosenAge = age
             )
-            backupManager.initializeBackupKeyForSignUp(password)
+            backupManager.persistBackupKeyForSignUp(auth.user.backupKeyB64 ?: generatedBackupKeyB64)
             if (hasLocalOwnAvatar()) {
                 uploadOwnAvatarInBackground(reason = "signup_dp_sync")
             }
         }
     }
 
-    suspend fun loginWithServer(
-        onlineId: String,
-        password: String
-    ): Result<Unit> {
+    suspend fun requestLoginOtp(identifier: String): Result<String> {
         onlineIdentityManager.loadPersistedState()
-        val cleanId = onlineId.trim()
+        val cleanIdentifier = identifier.trim()
         val baseUrl = apiClient.currentHttpBaseUrl()
         LayoverFileLogger.log(
-            "Auth: login requested for onlineId=$cleanId, passwordLen=${password.length}, baseUrl=$baseUrl"
+            "Auth: login/request-otp requested for identifier=$cleanIdentifier, baseUrl=$baseUrl"
+        )
+        val result = apiClient.requestLoginOtp(
+            identifier = cleanIdentifier,
+            deviceId = localDeviceId
+        )
+        result.onSuccess { maskedEmail ->
+            LayoverFileLogger.log(
+                "Auth: login/request-otp succeeded for identifier=$cleanIdentifier -> maskedEmail=$maskedEmail"
+            )
+        }.onFailure { err ->
+            val detail = LayoverApiClient.formatThrowableForDiagnostics(err)
+            Log.w(TAG, "Auth: login/request-otp failed for identifier=$cleanIdentifier -> $detail")
+            LayoverFileLogger.logError("Auth: login/request-otp failed for identifier=$cleanIdentifier -> $detail")
+        }
+        return result
+    }
+
+    suspend fun verifyLoginOtp(
+        identifier: String,
+        otp: String
+    ): Result<Unit> {
+        onlineIdentityManager.loadPersistedState()
+        val cleanIdentifier = identifier.trim()
+        val baseUrl = apiClient.currentHttpBaseUrl()
+        LayoverFileLogger.log(
+            "Auth: login/verify-otp requested for identifier=$cleanIdentifier, baseUrl=$baseUrl"
         )
         val localPublicKey = onlineIdentityManager.ensureKeyPairPublicKeyBase64()
-        val response = apiClient.login(
-            onlineId = cleanId,
-            password = password,
+        val response = apiClient.verifyLoginOtp(
+            identifier = cleanIdentifier,
+            otp = otp.trim(),
+            deviceId = localDeviceId,
             onlinePublicKey = localPublicKey
         )
         response.onFailure { err ->
             val detail = LayoverApiClient.formatThrowableForDiagnostics(err)
-            Log.w(TAG, "Auth: login failed for onlineId=$cleanId -> $detail")
-            LayoverFileLogger.logError("Auth: login failed for onlineId=$cleanId -> $detail")
+            Log.w(TAG, "Auth: login/verify-otp failed for identifier=$cleanIdentifier -> $detail")
+            LayoverFileLogger.logError("Auth: login/verify-otp failed for identifier=$cleanIdentifier -> $detail")
         }
         return response.map { auth ->
             LayoverFileLogger.log(
-                "Auth: login succeeded for onlineId=${auth.user.onlineId}, username=${auth.user.username}"
+                "Auth: login/verify-otp succeeded for onlineId=${auth.user.onlineId}, username=${auth.user.username}"
             )
             onlineIdentityManager.saveAuthToken(auth.token)
             val persistedIdentity = onlineIdentityManager.setServerAssignedIdentity(
@@ -3324,14 +3389,76 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             } else if (auth.user.avatarUpdatedAtMillis != null) {
                 downloadAndApplyOwnAvatarOnLogin(auth.token, auth.user.onlineId)
             }
-            val restoreOutcome = backupManager.restoreBackupOnLogin(
+            val restoreOutcome = backupManager.restoreBackupOnOtpLogin(
                 authToken = auth.token,
-                password = password
+                serverBackupKeyB64 = auth.user.backupKeyB64
             )
             if (restoreOutcome.restoredFromServer) {
                 hydrateHistoryAndKnownPeersFromRoomNow()
             }
         }
+    }
+
+    suspend fun logoutCurrentUser(): Result<Unit> = runCatching {
+        val currentOnlineId = _uiState.value.userProfile.onlineKey
+            ?: onlineIdentityManager.identity.value?.onlineKey
+            ?: "<unknown>"
+        LayoverFileLogger.log("Auth: logout requested for onlineId=$currentOnlineId")
+
+        // 1. Best-effort encrypted backup before disconnecting
+        runCatching { backupChatsAndMediaNow() }
+            .onFailure { err ->
+                LayoverFileLogger.logError("Auth: best-effort pre-logout backup failed", err)
+            }
+
+        // 2. Notify server to release active single-device session
+        val token = onlineIdentityManager.getAuthToken()?.trim().orEmpty()
+        if (token.isNotEmpty()) {
+            val logoutResult = apiClient.logout(token)
+            logoutResult.onSuccess {
+                LayoverFileLogger.log("Auth: server logout succeeded for onlineId=$currentOnlineId")
+            }.onFailure { err ->
+                val detail = LayoverApiClient.formatThrowableForDiagnostics(err)
+                Log.w(TAG, "Auth: server logout failed for onlineId=$currentOnlineId -> $detail")
+                LayoverFileLogger.logError("Auth: server logout failed for onlineId=$currentOnlineId -> $detail")
+            }
+        }
+
+        // 3. Disconnect SignalingWS, stop BLE discovery & foreground service, clear local session & backup keys
+        debouncedBackupJob?.cancel()
+        debouncedBackupJob = null
+        hasPendingBackupChanges = false
+        stopPresenceHeartbeatJob()
+        onlineVoiceCallController.disconnectSignaling()
+        bleTransport.stopDiscovery()
+        gattSessionManager.disconnect()
+        BleProximityService.stop(appContext)
+
+        onlineIdentityManager.clearSession()
+        backupManager.clearLocalBackupCredentials()
+
+        prefs.edit()
+            .putBoolean("username_set", false)
+            .remove("display_name")
+            .apply()
+
+        _hasSetUsername.value = false
+        _activeChatPeerId.value = null
+        openChatRoutePeerId = null
+        _uiState.update { current ->
+            val clearedProfile = current.userProfile.copy(
+                displayName = "",
+                isVisibleToNearby = false,
+                onlineKey = null,
+                onlinePublicKey = null
+            )
+            bleTransport.updateProfile(clearedProfile)
+            current.copy(
+                userProfile = clearedProfile,
+                lastBackupAtMillis = null
+            )
+        }
+        LayoverFileLogger.log("Auth: local logout completed for onlineId=$currentOnlineId")
     }
 
     suspend fun backupChatsAndMediaNow(): Result<Long> {

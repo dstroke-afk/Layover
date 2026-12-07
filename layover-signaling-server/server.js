@@ -8,8 +8,13 @@ const crypto = require("crypto");
 const express = require("express");
 const { WebSocketServer, WebSocket } = require("ws");
 const { MongoClient } = require("mongodb");
-const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
+let nodemailer = null;
+try {
+  nodemailer = require("nodemailer");
+} catch {
+  nodemailer = null;
+}
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -22,7 +27,35 @@ const MEDIA_ROOT = process.env.MEDIA_ROOT || "/home/balaji/layover-media";
 const JWT_SECRET = process.env.JWT_SECRET || "layover-dev-jwt-secret-change-me";
 const JWT_EXPIRES_IN = "30d";
 const WS_HEARTBEAT_INTERVAL_MS = 25_000;
-const BCRYPT_ROUNDS = 10;
+const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const SMTP_HOST = (process.env.SMTP_HOST || "").trim();
+const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
+const SMTP_USER = (process.env.SMTP_USER || "").trim();
+const SMTP_PASS = process.env.SMTP_PASS || "";
+const SMTP_FROM = (process.env.SMTP_FROM || SMTP_USER).trim();
+
+const ONLINE_ID_REGEX = /^[A-Za-z0-9_-]{4,32}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const OTP_REGEX = /^\d{6}$/;
+
+let smtpTransporter = null;
+function getSmtpTransporter() {
+  if (!SMTP_HOST || !SMTP_USER || !SMTP_PASS || !nodemailer) {
+    return null;
+  }
+  if (!smtpTransporter) {
+    smtpTransporter = nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: SMTP_PORT,
+      secure: SMTP_PORT === 465,
+      auth: {
+        user: SMTP_USER,
+        pass: SMTP_PASS,
+      },
+    });
+  }
+  return smtpTransporter;
+}
 
 // ---------------------------------------------------------------------------
 // MongoDB State
@@ -30,6 +63,7 @@ const BCRYPT_ROUNDS = 10;
 let mongoClient = null;
 let db = null;
 let usersCol = null;
+let emailOtpsCol = null;
 let chatBackupsCol = null;
 let mediaMetaCol = null;
 let mongoConnected = false;
@@ -42,11 +76,15 @@ async function connectMongo() {
     await mongoClient.connect();
     db = mongoClient.db(MONGO_DB);
     usersCol = db.collection("users");
+    emailOtpsCol = db.collection("email_otps");
     chatBackupsCol = db.collection("chat_backups");
     mediaMetaCol = db.collection("media_meta");
 
     await Promise.all([
       usersCol.createIndex({ onlineId: 1 }, { unique: true }),
+      usersCol.createIndex({ email: 1 }, { unique: true, sparse: true }),
+      emailOtpsCol.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+      emailOtpsCol.createIndex({ email: 1, purpose: 1 }),
       chatBackupsCol.createIndex({ onlineId: 1 }, { unique: true }),
       mediaMetaCol.createIndex({ onlineId: 1, fileId: 1 }, { unique: true }),
     ]);
@@ -127,10 +165,131 @@ function resolveSafeRelayPath(transferId) {
   return { safeTransferId, relayDir, filePath };
 }
 
-function serializeUser(doc) {
-  return {
+function normalizeEmail(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.trim().toLowerCase();
+}
+
+function isValidEmail(email) {
+  return Boolean(email && email.length <= 254 && EMAIL_REGEX.test(email));
+}
+
+function maskEmail(email) {
+  const clean = normalizeEmail(email);
+  const atIdx = clean.indexOf("@");
+  if (atIdx <= 0 || atIdx >= clean.length - 1) return "***";
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  const maskedLocal =
+    local.length <= 2
+      ? `${local[0]}***`
+      : `${local.slice(0, 2)}***${local.slice(-1)}`;
+  return `${maskedLocal}@${domain}`;
+}
+
+function generateSixDigitOtp() {
+  return String(crypto.randomInt(0, 1_000_000)).padStart(6, "0");
+}
+
+function hashOtpCode(email, purpose, code) {
+  return crypto
+    .createHash("sha256")
+    .update(`${normalizeEmail(email)}|${purpose}|${String(code).trim()}`)
+    .digest("hex");
+}
+
+function otpHashesMatch(expectedHex, actualHex) {
+  if (typeof expectedHex !== "string" || typeof actualHex !== "string") {
+    return false;
+  }
+  const a = Buffer.from(expectedHex, "utf8");
+  const b = Buffer.from(actualHex, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+async function sendOtpEmail({ email, purpose, code }) {
+  const transporter = getSmtpTransporter();
+  if (!transporter) {
+    console.log(
+      `[AUTH OTP FALLBACK] purpose=${purpose} email=${email} code=${code}`
+    );
+    return;
+  }
+  const subject =
+    purpose === "signup"
+      ? "Your Layover Sign Up Verification Code"
+      : "Your Layover Login Verification Code";
+  const text = `Your Layover verification code is ${code}. It expires in 10 minutes.`;
+  const html = `<p>Your Layover verification code is <strong>${code}</strong>.</p><p>This code expires in 10 minutes.</p>`;
+  await transporter.sendMail({
+    from: SMTP_FROM || SMTP_USER,
+    to: email,
+    subject,
+    text,
+    html,
+  });
+}
+
+async function issueAndSendOtp(email, purpose) {
+  const code = generateSixDigitOtp();
+  const codeHash = hashOtpCode(email, purpose, code);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + OTP_TTL_MS);
+
+  await emailOtpsCol.deleteMany({ email, purpose });
+  await emailOtpsCol.insertOne({
+    email,
+    purpose,
+    codeHash,
+    expiresAt,
+    createdAt: now,
+  });
+  await sendOtpEmail({ email, purpose, code });
+}
+
+async function verifyAndConsumeOtp(email, purpose, otp) {
+  if (!OTP_REGEX.test(otp)) {
+    return false;
+  }
+  const otpDoc = await emailOtpsCol.findOne(
+    { email, purpose },
+    { sort: { createdAt: -1 } }
+  );
+  if (!otpDoc || !otpDoc.expiresAt || otpDoc.expiresAt.getTime() <= Date.now()) {
+    return false;
+  }
+  const candidateHash = hashOtpCode(email, purpose, otp);
+  if (!otpHashesMatch(otpDoc.codeHash, candidateHash)) {
+    return false;
+  }
+  await emailOtpsCol.deleteMany({ email, purpose });
+  return true;
+}
+
+async function findUserByIdentifier(rawIdentifier) {
+  const clean = typeof rawIdentifier === "string" ? rawIdentifier.trim() : "";
+  if (!clean) return null;
+  const lowered = clean.toLowerCase();
+  if (clean.includes("@")) {
+    return usersCol.findOne({ email: lowered });
+  }
+  let userDoc = await usersCol.findOne({ onlineId: clean });
+  if (!userDoc) {
+    userDoc = await usersCol.findOne({ onlineIdLower: lowered });
+  }
+  if (!userDoc) {
+    userDoc = await usersCol.findOne({ onlineId: clean.toUpperCase() });
+  }
+  return userDoc;
+}
+
+function serializeUser(doc, { includeBackupKey = false } = {}) {
+  const base = {
     onlineId: doc.onlineId,
     username: doc.username,
+    email: doc.email ?? null,
+    emailVerified: Boolean(doc.emailVerified),
     age: doc.age ?? null,
     gender: doc.gender ?? null,
     onlinePublicKey: doc.onlinePublicKey ?? null,
@@ -138,14 +297,19 @@ function serializeUser(doc) {
     createdAt: doc.createdAt ?? null,
     updatedAt: doc.updatedAt ?? null,
   };
+  if (includeBackupKey) {
+    base.backupKeyB64 = doc.backupKeyB64 ?? null;
+  }
+  return base;
 }
 
-function signAuthToken(userDoc) {
+function signAuthToken(userDoc, sessionId) {
   return jwt.sign(
     {
       sub: userDoc.onlineId,
       onlineId: userDoc.onlineId,
       username: userDoc.username,
+      sessionId,
     },
     JWT_SECRET,
     { expiresIn: JWT_EXPIRES_IN }
@@ -153,7 +317,7 @@ function signAuthToken(userDoc) {
 }
 
 function requireMongo(req, res, next) {
-  if (!mongoConnected || !usersCol || !chatBackupsCol || !mediaMetaCol) {
+  if (!mongoConnected || !usersCol || !emailOtpsCol || !chatBackupsCol || !mediaMetaCol) {
     if (req.path && req.path.startsWith("/api/auth")) {
       console.warn(`[AUTH] ${req.method} ${req.path} status=503 reason=DATABASE_UNAVAILABLE`);
     }
@@ -162,28 +326,52 @@ function requireMongo(req, res, next) {
   return next();
 }
 
-function requireAuth(req, res, next) {
+async function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization || "";
   const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
   if (!match) {
     return res.status(401).json({ error: "UNAUTHORIZED" });
   }
+  let decoded;
   try {
-    const decoded = jwt.verify(match[1], JWT_SECRET);
-    const onlineId =
-      typeof decoded.onlineId === "string" && decoded.onlineId.trim()
-        ? decoded.onlineId.trim()
-        : typeof decoded.sub === "string" && decoded.sub.trim()
-          ? decoded.sub.trim()
-          : "";
-    if (!onlineId) {
-      return res.status(401).json({ error: "UNAUTHORIZED" });
-    }
-    req.onlineId = onlineId;
-    req.authPayload = decoded;
-    return next();
+    decoded = jwt.verify(match[1], JWT_SECRET);
   } catch {
     return res.status(401).json({ error: "UNAUTHORIZED" });
+  }
+
+  const onlineId =
+    typeof decoded.onlineId === "string" && decoded.onlineId.trim()
+      ? decoded.onlineId.trim()
+      : typeof decoded.sub === "string" && decoded.sub.trim()
+        ? decoded.sub.trim()
+        : "";
+  const sessionId =
+    typeof decoded.sessionId === "string" && decoded.sessionId.trim()
+      ? decoded.sessionId.trim()
+      : "";
+  if (!onlineId || !sessionId) {
+    return res.status(401).json({ error: "SESSION_EXPIRED" });
+  }
+
+  if (!mongoConnected || !usersCol) {
+    return res.status(503).json({ error: "DATABASE_UNAVAILABLE" });
+  }
+
+  try {
+    const userDoc = await usersCol.findOne(
+      { onlineId },
+      { projection: { activeSessionId: 1, activeDeviceId: 1 } }
+    );
+    if (!userDoc || !userDoc.activeSessionId || userDoc.activeSessionId !== sessionId) {
+      return res.status(401).json({ error: "SESSION_EXPIRED" });
+    }
+    req.onlineId = onlineId;
+    req.sessionId = sessionId;
+    req.authPayload = decoded;
+    return next();
+  } catch (err) {
+    console.error("[auth] requireAuth session lookup failed:", err);
+    return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
   }
 }
 
@@ -320,54 +508,53 @@ app.get("/api/auth/check-id/:onlineId", async (req, res) => {
   }
 });
 
-// POST /api/auth/signup
-app.post("/api/auth/signup", jsonParser, requireMongo, async (req, res) => {
+// POST /api/auth/signup/request-otp
+app.post("/api/auth/signup/request-otp", jsonParser, requireMongo, async (req, res) => {
   const body = req.body || {};
-  const onlineId =
-    typeof body.onlineId === "string" ? body.onlineId.trim() : "";
-  const username =
-    typeof body.username === "string" ? body.username.trim() : "";
+  const onlineId = typeof body.onlineId === "string" ? body.onlineId.trim() : "";
+  const username = typeof body.username === "string" ? body.username.trim() : "";
+  const email = normalizeEmail(body.email);
+  const age =
+    body.age !== undefined && body.age !== null && body.age !== ""
+      ? Number(body.age)
+      : null;
+  const gender =
+    typeof body.gender === "string" && body.gender.trim()
+      ? body.gender.trim()
+      : null;
   try {
-    const password = typeof body.password === "string" ? body.password : "";
-    const age =
-      body.age !== undefined && body.age !== null && body.age !== ""
-        ? Number(body.age)
-        : null;
-    const gender =
-      typeof body.gender === "string" && body.gender.trim()
-        ? body.gender.trim()
-        : null;
-    const onlinePublicKey =
-      typeof body.onlinePublicKey === "string" && body.onlinePublicKey.trim()
-        ? body.onlinePublicKey.trim()
-        : null;
-
-    if (!onlineId || !/^[A-Za-z0-9_-]{4,32}$/.test(onlineId)) {
+    if (!onlineId || !ONLINE_ID_REGEX.test(onlineId)) {
       console.warn(
-        `[AUTH signup] onlineId=${onlineId || "<empty>"} username=${username || "<empty>"} status=400 reason=INVALID_ONLINE_ID`
+        `[AUTH signup/request-otp] onlineId=${onlineId || "<empty>"} email=${email || "<empty>"} status=400 reason=INVALID_ONLINE_ID`
       );
       return res.status(400).json({ error: "INVALID_ONLINE_ID" });
     }
     if (!username) {
       console.warn(
-        `[AUTH signup] onlineId=${onlineId} username=<empty> status=400 reason=INVALID_USERNAME`
+        `[AUTH signup/request-otp] onlineId=${onlineId} email=${email || "<empty>"} status=400 reason=INVALID_USERNAME`
       );
       return res.status(400).json({ error: "INVALID_USERNAME" });
     }
-    if (!password || password.length < 4) {
+    if (!isValidEmail(email)) {
       console.warn(
-        `[AUTH signup] onlineId=${onlineId} username=${username} status=400 reason=INVALID_PASSWORD`
+        `[AUTH signup/request-otp] onlineId=${onlineId} email=${email || "<empty>"} status=400 reason=INVALID_EMAIL`
       );
-      return res.status(400).json({ error: "INVALID_PASSWORD" });
+      return res.status(400).json({ error: "INVALID_EMAIL" });
     }
-    if (age !== null && (!Number.isFinite(age) || age < 13 || age > 120)) {
+    if (age === null || !Number.isFinite(age) || age < 13 || age > 120) {
       console.warn(
-        `[AUTH signup] onlineId=${onlineId} username=${username} status=400 reason=INVALID_AGE`
+        `[AUTH signup/request-otp] onlineId=${onlineId} email=${email} status=400 reason=INVALID_AGE`
       );
       return res.status(400).json({ error: "INVALID_AGE" });
     }
+    if (!gender) {
+      console.warn(
+        `[AUTH signup/request-otp] onlineId=${onlineId} email=${email} status=400 reason=INVALID_GENDER`
+      );
+      return res.status(400).json({ error: "INVALID_GENDER" });
+    }
 
-    const existingUser = await usersCol.findOne(
+    const existingOnlineId = await usersCol.findOne(
       {
         $or: [
           { onlineId },
@@ -377,24 +564,148 @@ app.post("/api/auth/signup", jsonParser, requireMongo, async (req, res) => {
       },
       { projection: { _id: 1 } }
     );
-    if (existingUser) {
+    if (existingOnlineId) {
       console.warn(
-        `[AUTH signup] onlineId=${onlineId} username=${username} status=409 reason=ONLINE_ID_TAKEN`
+        `[AUTH signup/request-otp] onlineId=${onlineId} email=${email} status=409 reason=ONLINE_ID_TAKEN`
       );
       return res.status(409).json({ error: "ONLINE_ID_TAKEN" });
     }
 
-    const passwordHash = await bcrypt.hash(password, BCRYPT_ROUNDS);
+    const existingEmail = await usersCol.findOne(
+      { email },
+      { projection: { _id: 1 } }
+    );
+    if (existingEmail) {
+      console.warn(
+        `[AUTH signup/request-otp] onlineId=${onlineId} email=${email} status=409 reason=EMAIL_ALREADY_IN_USE`
+      );
+      return res.status(409).json({ error: "EMAIL_ALREADY_IN_USE" });
+    }
+
+    await issueAndSendOtp(email, "signup");
+    console.log(
+      `[AUTH signup/request-otp] onlineId=${onlineId} email=${email} status=200 reason=OK`
+    );
+    return res.status(200).json({ ok: true, email });
+  } catch (err) {
+    console.error(
+      `[AUTH signup/request-otp] onlineId=${onlineId || "<empty>"} email=${email || "<empty>"} status=500 reason=INTERNAL_SERVER_ERROR`,
+      err
+    );
+    return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
+  }
+});
+
+// POST /api/auth/signup/verify-otp
+app.post("/api/auth/signup/verify-otp", jsonParser, requireMongo, async (req, res) => {
+  const body = req.body || {};
+  const onlineId = typeof body.onlineId === "string" ? body.onlineId.trim() : "";
+  const username = typeof body.username === "string" ? body.username.trim() : "";
+  const email = normalizeEmail(body.email);
+  const otp = typeof body.otp === "string" ? body.otp.trim() : "";
+  const age =
+    body.age !== undefined && body.age !== null && body.age !== ""
+      ? Number(body.age)
+      : null;
+  const gender =
+    typeof body.gender === "string" && body.gender.trim()
+      ? body.gender.trim()
+      : null;
+  const deviceId =
+    typeof body.deviceId === "string" && body.deviceId.trim()
+      ? body.deviceId.trim()
+      : null;
+  const onlinePublicKey =
+    typeof body.onlinePublicKey === "string" && body.onlinePublicKey.trim()
+      ? body.onlinePublicKey.trim()
+      : null;
+  const backupKeyB64 =
+    typeof body.backupKeyB64 === "string" && body.backupKeyB64.trim()
+      ? body.backupKeyB64.trim()
+      : null;
+  try {
+    if (!onlineId || !ONLINE_ID_REGEX.test(onlineId)) {
+      console.warn(
+        `[AUTH signup/verify-otp] onlineId=${onlineId || "<empty>"} email=${email || "<empty>"} status=400 reason=INVALID_ONLINE_ID`
+      );
+      return res.status(400).json({ error: "INVALID_ONLINE_ID" });
+    }
+    if (!username) {
+      console.warn(
+        `[AUTH signup/verify-otp] onlineId=${onlineId} email=${email || "<empty>"} status=400 reason=INVALID_USERNAME`
+      );
+      return res.status(400).json({ error: "INVALID_USERNAME" });
+    }
+    if (!isValidEmail(email)) {
+      console.warn(
+        `[AUTH signup/verify-otp] onlineId=${onlineId} email=${email || "<empty>"} status=400 reason=INVALID_EMAIL`
+      );
+      return res.status(400).json({ error: "INVALID_EMAIL" });
+    }
+    if (age === null || !Number.isFinite(age) || age < 13 || age > 120) {
+      console.warn(
+        `[AUTH signup/verify-otp] onlineId=${onlineId} email=${email} status=400 reason=INVALID_AGE`
+      );
+      return res.status(400).json({ error: "INVALID_AGE" });
+    }
+    if (!gender) {
+      console.warn(
+        `[AUTH signup/verify-otp] onlineId=${onlineId} email=${email} status=400 reason=INVALID_GENDER`
+      );
+      return res.status(400).json({ error: "INVALID_GENDER" });
+    }
+
+    const otpValid = await verifyAndConsumeOtp(email, "signup", otp);
+    if (!otpValid) {
+      console.warn(
+        `[AUTH signup/verify-otp] onlineId=${onlineId} email=${email} status=400 reason=INVALID_OR_EXPIRED_OTP`
+      );
+      return res.status(400).json({ error: "INVALID_OR_EXPIRED_OTP" });
+    }
+
+    const existingOnlineId = await usersCol.findOne(
+      {
+        $or: [
+          { onlineId },
+          { onlineId: onlineId.toUpperCase() },
+          { onlineIdLower: onlineId.toLowerCase() },
+        ],
+      },
+      { projection: { _id: 1 } }
+    );
+    if (existingOnlineId) {
+      console.warn(
+        `[AUTH signup/verify-otp] onlineId=${onlineId} email=${email} status=409 reason=ONLINE_ID_TAKEN`
+      );
+      return res.status(409).json({ error: "ONLINE_ID_TAKEN" });
+    }
+
+    const existingEmail = await usersCol.findOne(
+      { email },
+      { projection: { _id: 1 } }
+    );
+    if (existingEmail) {
+      console.warn(
+        `[AUTH signup/verify-otp] onlineId=${onlineId} email=${email} status=409 reason=EMAIL_ALREADY_IN_USE`
+      );
+      return res.status(409).json({ error: "EMAIL_ALREADY_IN_USE" });
+    }
+
+    const sessionId = crypto.randomUUID();
     const now = new Date();
     const userDoc = {
       onlineId,
       onlineIdLower: onlineId.toLowerCase(),
       username,
       usernameLower: username.toLowerCase(),
-      passwordHash,
-      age: age !== null ? Math.trunc(age) : null,
+      email,
+      emailVerified: true,
+      age: Math.trunc(age),
       gender,
       onlinePublicKey,
+      backupKeyB64,
+      activeSessionId: sessionId,
+      activeDeviceId: deviceId,
       createdAt: now,
       updatedAt: now,
     };
@@ -403,101 +714,223 @@ app.post("/api/auth/signup", jsonParser, requireMongo, async (req, res) => {
       await usersCol.insertOne(userDoc);
     } catch (insertErr) {
       if (insertErr && insertErr.code === 11000) {
+        const keyPattern = insertErr.keyPattern || {};
+        const conflictCode = keyPattern.email ? "EMAIL_ALREADY_IN_USE" : "ONLINE_ID_TAKEN";
         console.warn(
-          `[AUTH signup] onlineId=${onlineId} username=${username} status=409 reason=ONLINE_ID_TAKEN`
+          `[AUTH signup/verify-otp] onlineId=${onlineId} email=${email} status=409 reason=${conflictCode}`
         );
-        return res.status(409).json({ error: "ONLINE_ID_TAKEN" });
+        return res.status(409).json({ error: conflictCode });
       }
       throw insertErr;
     }
 
-    const token = signAuthToken(userDoc);
+    const token = signAuthToken(userDoc, sessionId);
     console.log(
-      `[AUTH signup] onlineId=${onlineId} username=${username} status=201 reason=OK`
+      `[AUTH signup/verify-otp] onlineId=${onlineId} username=${username} email=${email} status=201 reason=OK`
     );
     return res.status(201).json({
       token,
-      user: serializeUser(userDoc),
+      user: serializeUser(userDoc, { includeBackupKey: true }),
     });
   } catch (err) {
     console.error(
-      `[AUTH signup] onlineId=${onlineId || "<empty>"} username=${username || "<empty>"} status=500 reason=INTERNAL_SERVER_ERROR`,
+      `[AUTH signup/verify-otp] onlineId=${onlineId || "<empty>"} email=${email || "<empty>"} status=500 reason=INTERNAL_SERVER_ERROR`,
       err
     );
     return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
   }
 });
 
-// POST /api/auth/login
-app.post("/api/auth/login", jsonParser, requireMongo, async (req, res) => {
+// POST /api/auth/login/request-otp
+app.post("/api/auth/login/request-otp", jsonParser, requireMongo, async (req, res) => {
   const body = req.body || {};
-  const rawIdentifier =
-    typeof body.onlineId === "string" && body.onlineId.trim()
-      ? body.onlineId.trim()
-      : typeof body.username === "string" && body.username.trim()
-        ? body.username.trim()
-        : "";
+  const identifier =
+    typeof body.identifier === "string" && body.identifier.trim()
+      ? body.identifier.trim()
+      : typeof body.onlineId === "string" && body.onlineId.trim()
+        ? body.onlineId.trim()
+        : typeof body.email === "string" && body.email.trim()
+          ? body.email.trim()
+          : "";
+  const deviceId =
+    typeof body.deviceId === "string" && body.deviceId.trim()
+      ? body.deviceId.trim()
+      : null;
   try {
-    const password = typeof body.password === "string" ? body.password : "";
-    const onlinePublicKey =
-      typeof body.onlinePublicKey === "string" && body.onlinePublicKey.trim()
-        ? body.onlinePublicKey.trim()
-        : null;
-
-    if (!rawIdentifier || !password) {
+    if (!identifier) {
       console.warn(
-        `[AUTH login] onlineId=${rawIdentifier || "<empty>"} status=401 reason=MISSING_CREDENTIALS`
+        `[AUTH login/request-otp] identifier=<empty> status=400 reason=MISSING_IDENTIFIER`
       );
-      return res.status(401).json({ error: "INVALID_CREDENTIALS" });
+      return res.status(400).json({ error: "INVALID_ONLINE_ID" });
     }
 
-    let userDoc = await usersCol.findOne({ onlineId: rawIdentifier });
+    const userDoc = await findUserByIdentifier(identifier);
     if (!userDoc) {
-      userDoc = await usersCol.findOne({ onlineIdLower: rawIdentifier.toLowerCase() });
-    }
-    if (!userDoc) {
-      userDoc = await usersCol.findOne({ onlineId: rawIdentifier.toUpperCase() });
-    }
-    if (!userDoc) {
-      userDoc = await usersCol.findOne({
-        usernameLower: rawIdentifier.toLowerCase(),
-      });
-    }
-    if (!userDoc || typeof userDoc.passwordHash !== "string") {
       console.warn(
-        `[AUTH login] onlineId=${rawIdentifier} status=401 reason=USER_NOT_FOUND`
+        `[AUTH login/request-otp] identifier=${identifier} status=404 reason=USER_NOT_FOUND`
       );
-      return res.status(401).json({ error: "INVALID_CREDENTIALS" });
+      return res.status(404).json({ error: "USER_NOT_FOUND" });
     }
 
-    const validPassword = await bcrypt.compare(password, userDoc.passwordHash);
-    if (!validPassword) {
+    if (!userDoc.email || !isValidEmail(userDoc.email)) {
       console.warn(
-        `[AUTH login] onlineId=${userDoc.onlineId} status=401 reason=PASSWORD_MISMATCH`
+        `[AUTH login/request-otp] onlineId=${userDoc.onlineId} status=400 reason=EMAIL_NOT_CONFIGURED`
       );
-      return res.status(401).json({ error: "INVALID_CREDENTIALS" });
+      return res.status(400).json({ error: "EMAIL_NOT_CONFIGURED" });
     }
 
-    if (onlinePublicKey && onlinePublicKey !== userDoc.onlinePublicKey) {
-      const updatedAt = new Date();
-      await usersCol.updateOne(
-        { _id: userDoc._id },
-        { $set: { onlinePublicKey, updatedAt } }
+    if (
+      userDoc.activeSessionId &&
+      (!deviceId || userDoc.activeDeviceId !== deviceId)
+    ) {
+      console.warn(
+        `[AUTH login/request-otp] onlineId=${userDoc.onlineId} status=409 reason=ALREADY_LOGGED_IN_ON_ANOTHER_DEVICE`
       );
-      userDoc = { ...userDoc, onlinePublicKey, updatedAt };
+      return res
+        .status(409)
+        .json({ error: "ALREADY_LOGGED_IN_ON_ANOTHER_DEVICE" });
     }
 
-    const token = signAuthToken(userDoc);
+    await issueAndSendOtp(userDoc.email, "login");
+    const maskedEmail = maskEmail(userDoc.email);
     console.log(
-      `[AUTH login] onlineId=${userDoc.onlineId} status=200 reason=OK`
+      `[AUTH login/request-otp] onlineId=${userDoc.onlineId} maskedEmail=${maskedEmail} status=200 reason=OK`
     );
-    return res.json({
+    return res.status(200).json({ ok: true, maskedEmail });
+  } catch (err) {
+    console.error(
+      `[AUTH login/request-otp] identifier=${identifier || "<empty>"} status=500 reason=INTERNAL_SERVER_ERROR`,
+      err
+    );
+    return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
+  }
+});
+
+// POST /api/auth/login/verify-otp
+app.post("/api/auth/login/verify-otp", jsonParser, requireMongo, async (req, res) => {
+  const body = req.body || {};
+  const identifier =
+    typeof body.identifier === "string" && body.identifier.trim()
+      ? body.identifier.trim()
+      : typeof body.onlineId === "string" && body.onlineId.trim()
+        ? body.onlineId.trim()
+        : typeof body.email === "string" && body.email.trim()
+          ? body.email.trim()
+          : "";
+  const otp = typeof body.otp === "string" ? body.otp.trim() : "";
+  const deviceId =
+    typeof body.deviceId === "string" && body.deviceId.trim()
+      ? body.deviceId.trim()
+      : null;
+  const onlinePublicKey =
+    typeof body.onlinePublicKey === "string" && body.onlinePublicKey.trim()
+      ? body.onlinePublicKey.trim()
+      : null;
+  try {
+    if (!identifier) {
+      console.warn(
+        `[AUTH login/verify-otp] identifier=<empty> status=400 reason=MISSING_IDENTIFIER`
+      );
+      return res.status(400).json({ error: "INVALID_ONLINE_ID" });
+    }
+
+    let userDoc = await findUserByIdentifier(identifier);
+    if (!userDoc) {
+      console.warn(
+        `[AUTH login/verify-otp] identifier=${identifier} status=404 reason=USER_NOT_FOUND`
+      );
+      return res.status(404).json({ error: "USER_NOT_FOUND" });
+    }
+
+    if (!userDoc.email || !isValidEmail(userDoc.email)) {
+      console.warn(
+        `[AUTH login/verify-otp] onlineId=${userDoc.onlineId} status=400 reason=EMAIL_NOT_CONFIGURED`
+      );
+      return res.status(400).json({ error: "EMAIL_NOT_CONFIGURED" });
+    }
+
+    if (
+      userDoc.activeSessionId &&
+      (!deviceId || userDoc.activeDeviceId !== deviceId)
+    ) {
+      console.warn(
+        `[AUTH login/verify-otp] onlineId=${userDoc.onlineId} status=409 reason=ALREADY_LOGGED_IN_ON_ANOTHER_DEVICE`
+      );
+      return res
+        .status(409)
+        .json({ error: "ALREADY_LOGGED_IN_ON_ANOTHER_DEVICE" });
+    }
+
+    const otpValid = await verifyAndConsumeOtp(userDoc.email, "login", otp);
+    if (!otpValid) {
+      console.warn(
+        `[AUTH login/verify-otp] onlineId=${userDoc.onlineId} status=400 reason=INVALID_OR_EXPIRED_OTP`
+      );
+      return res.status(400).json({ error: "INVALID_OR_EXPIRED_OTP" });
+    }
+
+    const sessionId = crypto.randomUUID();
+    const updatedAt = new Date();
+    const updateFields = {
+      activeSessionId: sessionId,
+      activeDeviceId: deviceId,
+      emailVerified: true,
+      updatedAt,
+    };
+    if (onlinePublicKey && onlinePublicKey !== userDoc.onlinePublicKey) {
+      updateFields.onlinePublicKey = onlinePublicKey;
+    }
+
+    await usersCol.updateOne({ _id: userDoc._id }, { $set: updateFields });
+    userDoc = { ...userDoc, ...updateFields };
+
+    const token = signAuthToken(userDoc, sessionId);
+    console.log(
+      `[AUTH login/verify-otp] onlineId=${userDoc.onlineId} status=200 reason=OK`
+    );
+    return res.status(200).json({
       token,
-      user: serializeUser(userDoc),
+      user: serializeUser(userDoc, { includeBackupKey: true }),
     });
   } catch (err) {
     console.error(
-      `[AUTH login] onlineId=${rawIdentifier || "<empty>"} status=500 reason=INTERNAL_SERVER_ERROR`,
+      `[AUTH login/verify-otp] identifier=${identifier || "<empty>"} status=500 reason=INTERNAL_SERVER_ERROR`,
+      err
+    );
+    return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
+  }
+});
+
+// POST /api/auth/logout
+app.post("/api/auth/logout", requireAuth, requireMongo, async (req, res) => {
+  try {
+    await usersCol.updateOne(
+      { onlineId: req.onlineId },
+      {
+        $set: {
+          activeSessionId: null,
+          activeDeviceId: null,
+          updatedAt: new Date(),
+        },
+      }
+    );
+
+    const normKey = normalizeWsKey(req.onlineId);
+    const activeWs = clientsByKey.get(normKey);
+    if (activeWs) {
+      clientsByKey.delete(normKey);
+      try {
+        activeWs.close(4001, "Logged out");
+      } catch {
+        // ignore close errors
+      }
+    }
+
+    console.log(`[AUTH logout] onlineId=${req.onlineId} status=200 reason=OK`);
+    return res.status(200).json({ ok: true });
+  } catch (err) {
+    console.error(
+      `[AUTH logout] onlineId=${req.onlineId || "<empty>"} status=500 reason=INTERNAL_SERVER_ERROR`,
       err
     );
     return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });

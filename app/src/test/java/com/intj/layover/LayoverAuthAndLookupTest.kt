@@ -95,16 +95,23 @@ class LayoverAuthAndLookupTest {
     }
 
     @Test
-    fun apiClient_parsesSignupAndLoginAuthResponse() {
+    fun apiClient_parsesLoginOtpRequestAndOtpAuthResponse() {
+        val masked = LayoverApiClient.parseLoginOtpRequestResponse(
+            """{"ok":true,"maskedEmail":"ba***i@example.com"}"""
+        )
+        assertEquals("ba***i@example.com", masked)
+
         val body = """
             {
               "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test.sig",
               "user": {
                 "onlineId": "A1B2C3D4E5F6",
                 "username": "Balaji",
+                "email": "balaji@example.com",
                 "age": 27,
                 "gender": "MALE",
-                "onlinePublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest=="
+                "onlinePublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest==",
+                "backupKeyB64": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
               }
             }
         """.trimIndent()
@@ -113,9 +120,16 @@ class LayoverAuthAndLookupTest {
         assertEquals("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test.sig", result.token)
         assertEquals("A1B2C3D4E5F6", result.user.onlineId)
         assertEquals("Balaji", result.user.username)
+        assertEquals("balaji@example.com", result.user.email)
         assertEquals(27, result.user.age)
         assertEquals("MALE", result.user.gender)
         assertEquals("MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEtest==", result.user.onlinePublicKey)
+        assertEquals("MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=", result.user.backupKeyB64)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun apiClient_rejectsLoginOtpRequestResponseMissingMaskedEmail() {
+        LayoverApiClient.parseLoginOtpRequestResponse("""{"ok":true}""")
     }
 
     @Test
@@ -185,11 +199,30 @@ class LayoverAuthAndLookupTest {
     fun apiClient_mapsServerErrorCodesToFriendlyMessages() {
         val (code1, msg1) = LayoverApiClient.parseErrorCodeAndMessage(401, """{"error":"INVALID_CREDENTIALS"}""")
         assertEquals("INVALID_CREDENTIALS", code1)
-        assertEquals("Invalid Online ID or password.", msg1)
+        assertTrue(msg1.contains("Invalid", ignoreCase = true))
 
         val (code2, msg2) = LayoverApiClient.parseErrorCodeAndMessage(409, """{"error":"ONLINE_ID_TAKEN"}""")
         assertEquals("ONLINE_ID_TAKEN", code2)
         assertTrue(msg2.contains("already taken", ignoreCase = true))
+
+        val (codeEmail, msgEmail) = LayoverApiClient.parseErrorCodeAndMessage(409, """{"error":"EMAIL_ALREADY_IN_USE"}""")
+        assertEquals("EMAIL_ALREADY_IN_USE", codeEmail)
+        assertTrue(msgEmail.contains("email", ignoreCase = true))
+
+        val (codeDevice, msgDevice) = LayoverApiClient.parseErrorCodeAndMessage(
+            409,
+            """{"error":"ALREADY_LOGGED_IN_ON_ANOTHER_DEVICE"}"""
+        )
+        assertEquals("ALREADY_LOGGED_IN_ON_ANOTHER_DEVICE", codeDevice)
+        assertTrue(msgDevice.contains("another device", ignoreCase = true))
+
+        val (codeOtp, msgOtp) = LayoverApiClient.parseErrorCodeAndMessage(400, """{"error":"INVALID_OR_EXPIRED_OTP"}""")
+        assertEquals("INVALID_OR_EXPIRED_OTP", codeOtp)
+        assertTrue(msgOtp.contains("verification code", ignoreCase = true))
+
+        val (codeSession, msgSession) = LayoverApiClient.parseErrorCodeAndMessage(401, """{"error":"SESSION_EXPIRED"}""")
+        assertEquals("SESSION_EXPIRED", codeSession)
+        assertTrue(msgSession.contains("session", ignoreCase = true))
 
         val (code3, msg3) = LayoverApiClient.parseErrorCodeAndMessage(503, """{"error":"DATABASE_UNAVAILABLE"}""")
         assertEquals("DATABASE_UNAVAILABLE", code3)
@@ -199,6 +232,11 @@ class LayoverAuthAndLookupTest {
             LayoverApiException(401, "INVALID_CREDENTIALS", msg1)
         )
         assertTrue(diag401.startsWith("HTTP 401 INVALID_CREDENTIALS"))
+
+        val diag409 = LayoverApiClient.formatThrowableForDiagnostics(
+            LayoverApiException(409, "ALREADY_LOGGED_IN_ON_ANOTHER_DEVICE", msgDevice)
+        )
+        assertTrue(diag409.startsWith("HTTP 409 ALREADY_LOGGED_IN_ON_ANOTHER_DEVICE"))
 
         val diag502 = LayoverApiClient.formatThrowableForDiagnostics(
             LayoverApiException(502, null, "Server error (HTTP 502). Please try again.")

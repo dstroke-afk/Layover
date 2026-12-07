@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.PhoneMissed
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.AccountCircle
@@ -348,6 +349,7 @@ fun PeopleAroundScreen(
     onEnsurePeerOnlineAvatar: (onlineKey: String) -> Unit = {},
     onNavigateToProfile: () -> Unit,
     onNavigateToSettings: () -> Unit = {},
+    onNavigateToLogout: () -> Unit = {},
     onNavigateBack: () -> Unit,
     onOpenAppSettings: (() -> Unit)? = null
 ) {
@@ -724,6 +726,20 @@ fun PeopleAroundScreen(
                                 onClick = {
                                     showMenu = false
                                     showAboutDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Log Out", color = Color(0xFFFF6B6B)) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Logout,
+                                        contentDescription = null,
+                                        tint = Color(0xFFFF6B6B)
+                                    )
+                                },
+                                onClick = {
+                                    showMenu = false
+                                    onNavigateToLogout()
                                 }
                             )
                         }

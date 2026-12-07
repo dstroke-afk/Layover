@@ -15,10 +15,12 @@ import java.util.concurrent.TimeUnit
 data class RemoteAuthUser(
     val onlineId: String,
     val username: String,
+    val email: String? = null,
     val age: Int? = null,
     val gender: String? = null,
     val onlinePublicKey: String? = null,
-    val avatarUpdatedAtMillis: Long? = null
+    val avatarUpdatedAtMillis: Long? = null,
+    val backupKeyB64: String? = null
 )
 
 data class AuthResult(
@@ -95,6 +97,15 @@ class LayoverApiClient(
             return json.getBoolean("available")
         }
 
+        internal fun parseLoginOtpRequestResponse(body: String): String {
+            val json = JSONObject(body)
+            val maskedEmail = json.optString("maskedEmail", "").trim()
+            if (maskedEmail.isEmpty()) {
+                throw IllegalArgumentException("Server response missing maskedEmail")
+            }
+            return maskedEmail
+        }
+
         internal fun parseAuthResponse(body: String): AuthResult {
             val json = JSONObject(body)
             val token = json.optString("token", "").trim()
@@ -105,6 +116,7 @@ class LayoverApiClient(
             if (token.isEmpty() || onlineId.isEmpty() || username.isEmpty()) {
                 throw IllegalArgumentException("Server response missing required auth fields")
             }
+            val email = userObj.optStringOrNull("email")
             val age = if (userObj.has("age") && !userObj.isNull("age")) {
                 userObj.optInt("age", -1).takeIf { it > 0 }
             } else {
@@ -113,15 +125,18 @@ class LayoverApiClient(
             val gender = userObj.optStringOrNull("gender")
             val onlinePublicKey = userObj.optStringOrNull("onlinePublicKey")
             val avatarUpdatedAtMillis = parseTimestampMillis(userObj, "avatarUpdatedAt")
+            val backupKeyB64 = userObj.optStringOrNull("backupKeyB64")
             return AuthResult(
                 token = token,
                 user = RemoteAuthUser(
                     onlineId = onlineId,
                     username = username,
+                    email = email,
                     age = age,
                     gender = gender,
                     onlinePublicKey = onlinePublicKey,
-                    avatarUpdatedAtMillis = avatarUpdatedAtMillis
+                    avatarUpdatedAtMillis = avatarUpdatedAtMillis,
+                    backupKeyB64 = backupKeyB64
                 )
             )
         }
@@ -226,8 +241,15 @@ class LayoverApiClient(
                 if (body.isNullOrBlank()) null else JSONObject(body).optString("error", "").trim().ifEmpty { null }
             }.getOrNull()
             val friendly = when (rawCode) {
-                "INVALID_CREDENTIALS" -> "Invalid Online ID or password."
+                "INVALID_CREDENTIALS" -> "Invalid Online ID or credentials."
                 "ONLINE_ID_TAKEN" -> "That Online ID is already taken. Please choose another one."
+                "EMAIL_ALREADY_IN_USE" -> "That email address is already linked to another account."
+                "ALREADY_LOGGED_IN_ON_ANOTHER_DEVICE" -> "This account is already logged in on another device. Log out on that device first."
+                "INVALID_OR_EXPIRED_OTP" -> "Invalid or expired verification code. Please check the code or request a new one."
+                "SESSION_EXPIRED" -> "Your session has expired. Please log in again."
+                "INVALID_EMAIL" -> "Please enter a valid email address."
+                "INVALID_GENDER" -> "Please select your gender."
+                "EMAIL_NOT_CONFIGURED" -> "No email address is registered for this account."
                 "INVALID_ONLINE_ID" -> "Invalid Online ID format."
                 "INVALID_USERNAME" -> "Please enter a valid username."
                 "INVALID_PASSWORD" -> "Password must be at least 4 characters."
@@ -235,7 +257,7 @@ class LayoverApiClient(
                 "UNAUTHORIZED" -> "Session expired. Please log in again."
                 "DATABASE_UNAVAILABLE" -> "Server database is temporarily unavailable. Please try again."
                 "ID_GENERATION_FAILED" -> "Could not generate an Online ID. Please try again."
-                "USER_NOT_FOUND" -> "No user found for that Online ID."
+                "USER_NOT_FOUND" -> "No account found for that Online ID or email."
                 "INVALID_BACKUP_PAYLOAD" -> "Backup payload is invalid."
                 "NO_BACKUP_FOUND" -> "No backup found on server."
                 "INVALID_FILE_ID" -> "Invalid media file identifier."
@@ -246,9 +268,9 @@ class LayoverApiClient(
                 "INVALID_TRANSFER_ID" -> "Invalid photo transfer identifier."
                 "PAYLOAD_TOO_LARGE" -> "Backup size exceeds server limit."
                 else -> when (statusCode) {
-                    401 -> "Invalid Online ID or password."
+                    401 -> "Session expired or unauthorized. Please log in again."
                     404 -> "Not found."
-                    409 -> "Account already exists."
+                    409 -> "Account conflict. Please check your details."
                     413 -> "Backup size exceeds server limit."
                     503 -> "Server is temporarily unavailable. Please try again."
                     else -> "Server error (HTTP $statusCode). Please try again."
@@ -329,22 +351,122 @@ class LayoverApiClient(
         }
     }
 
-    suspend fun signup(
+    suspend fun requestSignupOtp(
         onlineId: String,
         username: String,
-        password: String,
+        email: String,
         age: Int,
-        gender: String,
-        onlinePublicKey: String?
-    ): Result<AuthResult> = withContext(Dispatchers.IO) {
+        gender: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = "${resolveHttpBaseUrl()}/api/auth/signup"
+            val url = "${resolveHttpBaseUrl()}/api/auth/signup/request-otp"
             val payload = JSONObject().apply {
                 put("onlineId", onlineId.trim())
                 put("username", username.trim())
-                put("password", password)
+                put("email", email.trim().lowercase())
                 put("age", age)
                 put("gender", gender.trim())
+            }
+            val request = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                val body = response.body.string()
+                if (!response.isSuccessful) {
+                    val (code, message) = parseErrorCodeAndMessage(response.code, body)
+                    throw LayoverApiException(response.code, code, message)
+                }
+            }
+        }
+    }
+
+    suspend fun verifySignupOtp(
+        onlineId: String,
+        username: String,
+        email: String,
+        otp: String,
+        age: Int,
+        gender: String,
+        deviceId: String?,
+        onlinePublicKey: String?,
+        backupKeyB64: String?
+    ): Result<AuthResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${resolveHttpBaseUrl()}/api/auth/signup/verify-otp"
+            val payload = JSONObject().apply {
+                put("onlineId", onlineId.trim())
+                put("username", username.trim())
+                put("email", email.trim().lowercase())
+                put("otp", otp.trim())
+                put("age", age)
+                put("gender", gender.trim())
+                if (!deviceId.isNullOrBlank()) {
+                    put("deviceId", deviceId.trim())
+                }
+                if (!onlinePublicKey.isNullOrBlank()) {
+                    put("onlinePublicKey", onlinePublicKey.trim())
+                }
+                if (!backupKeyB64.isNullOrBlank()) {
+                    put("backupKeyB64", backupKeyB64.trim())
+                }
+            }
+            val request = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                val body = response.body.string()
+                if (!response.isSuccessful) {
+                    val (code, message) = parseErrorCodeAndMessage(response.code, body)
+                    throw LayoverApiException(response.code, code, message)
+                }
+                parseAuthResponse(body)
+            }
+        }
+    }
+
+    suspend fun requestLoginOtp(
+        identifier: String,
+        deviceId: String?
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${resolveHttpBaseUrl()}/api/auth/login/request-otp"
+            val payload = JSONObject().apply {
+                put("identifier", identifier.trim())
+                if (!deviceId.isNullOrBlank()) {
+                    put("deviceId", deviceId.trim())
+                }
+            }
+            val request = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            httpClient.newCall(request).execute().use { response ->
+                val body = response.body.string()
+                if (!response.isSuccessful) {
+                    val (code, message) = parseErrorCodeAndMessage(response.code, body)
+                    throw LayoverApiException(response.code, code, message)
+                }
+                parseLoginOtpRequestResponse(body)
+            }
+        }
+    }
+
+    suspend fun verifyLoginOtp(
+        identifier: String,
+        otp: String,
+        deviceId: String?,
+        onlinePublicKey: String?
+    ): Result<AuthResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val url = "${resolveHttpBaseUrl()}/api/auth/login/verify-otp"
+            val payload = JSONObject().apply {
+                put("identifier", identifier.trim())
+                put("otp", otp.trim())
+                if (!deviceId.isNullOrBlank()) {
+                    put("deviceId", deviceId.trim())
+                }
                 if (!onlinePublicKey.isNullOrBlank()) {
                     put("onlinePublicKey", onlinePublicKey.trim())
                 }
@@ -364,23 +486,15 @@ class LayoverApiClient(
         }
     }
 
-    suspend fun login(
-        onlineId: String,
-        password: String,
-        onlinePublicKey: String?
-    ): Result<AuthResult> = withContext(Dispatchers.IO) {
+    suspend fun logout(authToken: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            val url = "${resolveHttpBaseUrl()}/api/auth/login"
-            val payload = JSONObject().apply {
-                put("onlineId", onlineId.trim())
-                put("password", password)
-                if (!onlinePublicKey.isNullOrBlank()) {
-                    put("onlinePublicKey", onlinePublicKey.trim())
-                }
-            }
+            val cleanToken = authToken.trim()
+            require(cleanToken.isNotEmpty()) { "Missing auth token" }
+            val url = "${resolveHttpBaseUrl()}/api/auth/logout"
             val request = Request.Builder()
                 .url(url)
-                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .header("Authorization", "Bearer $cleanToken")
+                .post("{}".toRequestBody(JSON_MEDIA_TYPE))
                 .build()
             httpClient.newCall(request).execute().use { response ->
                 val body = response.body.string()
@@ -388,7 +502,6 @@ class LayoverApiClient(
                     val (code, message) = parseErrorCodeAndMessage(response.code, body)
                     throw LayoverApiException(response.code, code, message)
                 }
-                parseAuthResponse(body)
             }
         }
     }

@@ -1120,11 +1120,20 @@ class MainActivity : ComponentActivity() {
                         onCheckOnlineIdAvailability = { onlineId ->
                             runtime.checkOnlineIdAvailability(onlineId)
                         },
-                        onLoginWithServer = { onlineId, password ->
-                            runtime.loginWithServer(onlineId, password)
+                        onRequestLoginOtp = { identifier ->
+                            runtime.requestLoginOtp(identifier)
                         },
-                        onSignUpWithServer = { onlineId, username, password, age, gender ->
-                            runtime.signUpWithServer(onlineId, username, password, age, gender)
+                        onVerifyLoginOtp = { identifier, otp ->
+                            runtime.verifyLoginOtp(identifier, otp)
+                        },
+                        onRequestSignupOtp = { onlineId, username, email, age, gender ->
+                            runtime.requestSignupOtp(onlineId, username, email, age, gender)
+                        },
+                        onVerifySignupOtp = { onlineId, username, email, otp, age, gender ->
+                            runtime.verifySignupOtp(onlineId, username, email, otp, age, gender)
+                        },
+                        onLogoutCurrentUser = {
+                            runtime.logoutCurrentUser()
                         },
                         peerOnlineKeyResolver = { aliases ->
                             runtime.resolvePeerOnlineKey(aliases)

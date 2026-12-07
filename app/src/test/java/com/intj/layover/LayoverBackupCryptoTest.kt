@@ -26,6 +26,34 @@ import java.util.TimeZone
 class LayoverBackupCryptoTest {
 
     @Test
+    fun backupCrypto_random256BitKey_roundTripForPasswordlessBackupAndMedia() {
+        val key1 = BackupCrypto.generateRandomKeyBytes()
+        val key2 = BackupCrypto.generateRandomKeyBytes()
+        assertEquals(BackupCrypto.KEY_LENGTH_BYTES, key1.size)
+        assertEquals(BackupCrypto.KEY_LENGTH_BYTES, key2.size)
+        assertFalse("Generated 256-bit keys must be unique", key1.contentEquals(key2))
+
+        val keyB64 = java.util.Base64.getEncoder().encodeToString(key1)
+        val restoredKey = java.util.Base64.getDecoder().decode(keyB64)
+
+        val chatJson = """{"version":1,"peers":[{"peerId":"dev_99"}],"messages":[{"id":"m1","text":"OTP login restore"}]}"""
+        val (iv, ciphertext) = BackupCrypto.encrypt(chatJson.toByteArray(Charsets.UTF_8), key1)
+        val decryptedChat = String(BackupCrypto.decrypt(ciphertext, iv, restoredKey), Charsets.UTF_8)
+        assertEquals(chatJson, decryptedChat)
+
+        val mediaPlain = ByteArray(1024) { idx -> ((idx * 13 + 5) and 0xFF).toByte() }
+        val mediaBlob = BackupCrypto.encryptMediaBlob(mediaPlain, key1)
+        assertArrayEquals(mediaPlain, BackupCrypto.decryptMediaBlob(mediaBlob, restoredKey))
+
+        try {
+            BackupCrypto.decrypt(ciphertext, iv, key2)
+            fail("Expected decryption to fail with wrong random key")
+        } catch (_: GeneralSecurityException) {
+            // expected
+        }
+    }
+
+    @Test
     fun backupCrypto_pbkdf2AndAesGcm_roundTripForChatJson() {
         val password = "Correct-Horse-Battery-Staple-42!"
         val salt = BackupCrypto.generateSalt()

@@ -22,20 +22,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MarkEmailRead
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -55,8 +55,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.intj.layover.calling.LayoverApiException
@@ -81,13 +80,16 @@ private enum class OnlineIdAvailabilityState {
 }
 
 private val SIGNUP_ONLINE_ID_REGEX = Regex("^[A-Za-z0-9_-]{4,32}$")
+private val EMAIL_FORMAT_REGEX = Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")
 private const val ONLINE_ID_AVAILABILITY_DEBOUNCE_MS = 400L
 
 @Composable
 fun AuthScreen(
     onCheckOnlineIdAvailability: suspend (onlineId: String) -> Result<Boolean>,
-    onLogin: suspend (onlineId: String, password: String) -> Result<Unit>,
-    onSignUp: suspend (onlineId: String, username: String, password: String, age: Int, gender: GenderOption) -> Result<Unit>,
+    onRequestLoginOtp: suspend (identifier: String) -> Result<String>,
+    onVerifyLoginOtp: suspend (identifier: String, otp: String) -> Result<Unit>,
+    onRequestSignupOtp: suspend (onlineId: String, username: String, email: String, age: Int, gender: GenderOption) -> Result<Unit>,
+    onVerifySignupOtp: suspend (onlineId: String, username: String, email: String, otp: String, age: Int, gender: GenderOption) -> Result<Unit>,
     onAuthSuccess: () -> Unit
 ) {
     val colors = LayoverTheme.colors
@@ -95,28 +97,34 @@ fun AuthScreen(
 
     var selectedTab by remember { mutableStateOf(AuthTab.LOGIN) }
 
-    // Login state
-    var loginOnlineId by remember { mutableStateOf("") }
-    var loginPassword by remember { mutableStateOf("") }
-    var loginPasswordVisible by remember { mutableStateOf(false) }
+    // Login state (Step 1: Identifier -> Step 2: 6-digit OTP)
+    var loginIdentifier by remember { mutableStateOf("") }
+    var loginOtpStep by remember { mutableStateOf(false) }
+    var loginMaskedEmail by remember { mutableStateOf("") }
+    var loginOtpInput by remember { mutableStateOf("") }
     var loginLoading by remember { mutableStateOf(false) }
+    var loginResending by remember { mutableStateOf(false) }
     var loginError by remember { mutableStateOf<String?>(null) }
+    var loginInfo by remember { mutableStateOf<String?>(null) }
 
-    // Sign Up state
+    // Sign Up state (Step 1: Details -> Step 2: 6-digit OTP)
     var usernameInput by remember { mutableStateOf("") }
     var ageInput by remember { mutableStateOf("") }
     var selectedGender by remember { mutableStateOf<GenderOption?>(null) }
     var signupOnlineId by remember { mutableStateOf("") }
+    var signupEmail by remember { mutableStateOf("") }
     var availabilityState by remember { mutableStateOf(OnlineIdAvailabilityState.IDLE) }
     var checkedOnlineId by remember { mutableStateOf<String?>(null) }
     var availabilityRetryTrigger by remember { mutableIntStateOf(0) }
-    var signupPassword by remember { mutableStateOf("") }
-    var signupPasswordVisible by remember { mutableStateOf(false) }
+    var signupOtpStep by remember { mutableStateOf(false) }
+    var signupOtpInput by remember { mutableStateOf("") }
     var signupLoading by remember { mutableStateOf(false) }
+    var signupResending by remember { mutableStateOf(false) }
     var signupError by remember { mutableStateOf<String?>(null) }
+    var signupInfo by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(selectedTab, signupOnlineId, availabilityRetryTrigger) {
-        if (selectedTab != AuthTab.SIGN_UP) return@LaunchedEffect
+    LaunchedEffect(selectedTab, signupOtpStep, signupOnlineId, availabilityRetryTrigger) {
+        if (selectedTab != AuthTab.SIGN_UP || signupOtpStep) return@LaunchedEffect
         val candidate = signupOnlineId.trim()
         if (!SIGNUP_ONLINE_ID_REGEX.matches(candidate)) {
             availabilityState = OnlineIdAvailabilityState.IDLE
@@ -157,6 +165,8 @@ fun AuthScreen(
         disabledPlaceholderColor = colors.mutedText
     )
 
+    val isBusy = loginLoading || loginResending || signupLoading || signupResending
+
     LayoverBackground {
         Column(
             modifier = Modifier
@@ -178,62 +188,68 @@ fun AuthScreen(
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = if (selectedTab == AuthTab.LOGIN) {
-                    "Sign in with your Online ID"
-                } else {
-                    "Create your Layover account"
+                text = when {
+                    selectedTab == AuthTab.LOGIN && loginOtpStep -> "Enter the 6-digit verification code"
+                    selectedTab == AuthTab.SIGN_UP && signupOtpStep -> "Verify your email to finish creating your account"
+                    selectedTab == AuthTab.LOGIN -> "Passwordless sign in with Email OTP"
+                    else -> "Create your Layover account"
                 },
                 fontSize = 14.sp,
-                color = colors.mutedText
+                color = colors.mutedText,
+                textAlign = TextAlign.Center
             )
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            // Mode switcher: Login | Sign Up
-            Surface(
-                color = colors.cardSurface.copy(alpha = 0.92f),
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, colors.incomingBubble),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+            // Mode switcher: Login | Sign Up (hidden while in OTP step)
+            if (!loginOtpStep && !signupOtpStep) {
+                Surface(
+                    color = colors.cardSurface.copy(alpha = 0.92f),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, colors.incomingBubble),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    AuthModeTabButton(
-                        label = "Login",
-                        selected = selectedTab == AuthTab.LOGIN,
-                        onClick = {
-                            if (!loginLoading && !signupLoading) {
-                                if (selectedTab != AuthTab.LOGIN) {
-                                    LayoverFileLogger.log("Auth UI: switched tab to Login")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AuthModeTabButton(
+                            label = "Login",
+                            selected = selectedTab == AuthTab.LOGIN,
+                            onClick = {
+                                if (!isBusy) {
+                                    if (selectedTab != AuthTab.LOGIN) {
+                                        LayoverFileLogger.log("Auth UI: switched tab to Login")
+                                    }
+                                    selectedTab = AuthTab.LOGIN
+                                    loginError = null
+                                    loginInfo = null
                                 }
-                                selectedTab = AuthTab.LOGIN
-                                loginError = null
-                            }
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
-                    AuthModeTabButton(
-                        label = "Sign Up",
-                        selected = selectedTab == AuthTab.SIGN_UP,
-                        onClick = {
-                            if (!loginLoading && !signupLoading) {
-                                if (selectedTab != AuthTab.SIGN_UP) {
-                                    LayoverFileLogger.log("Auth UI: switched tab to Sign Up")
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        AuthModeTabButton(
+                            label = "Sign Up",
+                            selected = selectedTab == AuthTab.SIGN_UP,
+                            onClick = {
+                                if (!isBusy) {
+                                    if (selectedTab != AuthTab.SIGN_UP) {
+                                        LayoverFileLogger.log("Auth UI: switched tab to Sign Up")
+                                    }
+                                    selectedTab = AuthTab.SIGN_UP
+                                    signupError = null
+                                    signupInfo = null
                                 }
-                                selectedTab = AuthTab.SIGN_UP
-                                signupError = null
-                            }
-                        },
-                        modifier = Modifier.weight(1f)
-                    )
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(20.dp))
+            }
 
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -247,130 +263,157 @@ fun AuthScreen(
                         .padding(20.dp)
                 ) {
                     if (selectedTab == AuthTab.LOGIN) {
-                        Text(
-                            text = "Online ID",
-                            color = colors.lightText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = loginOnlineId,
-                            onValueChange = {
-                                loginOnlineId = it
-                                loginError = null
-                            },
-                            singleLine = true,
-                            enabled = !loginLoading,
-                            placeholder = { Text("Enter your Online ID", color = colors.mutedText) },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Default.Person,
-                                    contentDescription = null,
-                                    tint = colors.cyanAccent
-                                )
-                            },
-                            colors = fieldColors,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        Text(
-                            text = "Password",
-                            color = colors.lightText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = loginPassword,
-                            onValueChange = {
-                                loginPassword = it
-                                loginError = null
-                            },
-                            singleLine = true,
-                            enabled = !loginLoading,
-                            placeholder = { Text("Enter your password", color = colors.mutedText) },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Default.Lock,
-                                    contentDescription = null,
-                                    tint = colors.cyanAccent
-                                )
-                            },
-                            trailingIcon = {
-                                IconButton(onClick = { loginPasswordVisible = !loginPasswordVisible }) {
+                        if (!loginOtpStep) {
+                            // Login Step 1: Online ID or Email
+                            Text(
+                                text = "Online ID or Email",
+                                color = colors.lightText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = loginIdentifier,
+                                onValueChange = {
+                                    loginIdentifier = it
+                                    loginError = null
+                                    loginInfo = null
+                                },
+                                singleLine = true,
+                                enabled = !loginLoading,
+                                placeholder = { Text("Enter Online ID or email", color = colors.mutedText) },
+                                leadingIcon = {
                                     Icon(
-                                        imageVector = if (loginPasswordVisible) {
-                                            Icons.Default.VisibilityOff
-                                        } else {
-                                            Icons.Default.Visibility
-                                        },
-                                        contentDescription = if (loginPasswordVisible) "Hide password" else "Show password",
-                                        tint = colors.mutedText
+                                        imageVector = Icons.Default.Person,
+                                        contentDescription = null,
+                                        tint = colors.cyanAccent
                                     )
+                                },
+                                supportingText = {
+                                    Text(
+                                        text = "We will send a 6-digit login code to your registered email.",
+                                        color = colors.mutedText,
+                                        fontSize = 12.sp
+                                    )
+                                },
+                                colors = fieldColors,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            if (loginError != null) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                InlineAuthErrorBanner(message = loginError!!)
+                            }
+
+                            Spacer(modifier = Modifier.height(20.dp))
+
+                            val canRequestLoginOtp = loginIdentifier.trim().isNotEmpty() && !loginLoading
+
+                            Button(
+                                onClick = {
+                                    if (!canRequestLoginOtp) return@Button
+                                    val cleanIdentifier = loginIdentifier.trim()
+                                    loginLoading = true
+                                    loginError = null
+                                    loginInfo = null
+                                    scope.launch {
+                                        val result = onRequestLoginOtp(cleanIdentifier)
+                                        loginLoading = false
+                                        result.onSuccess { masked ->
+                                            loginMaskedEmail = masked
+                                            loginOtpInput = ""
+                                            loginOtpStep = true
+                                            loginError = null
+                                            loginInfo = null
+                                            LayoverFileLogger.log("Auth UI: moved to Login OTP verification step")
+                                        }.onFailure { err ->
+                                            loginError = err.message ?: "Could not send verification code."
+                                        }
+                                    }
+                                },
+                                enabled = canRequestLoginOtp,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.cyanPrimary,
+                                    contentColor = colors.darkBackground
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp)
+                            ) {
+                                if (loginLoading) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.darkBackground
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text("Sending Code...", fontWeight = FontWeight.Bold)
+                                } else {
+                                    Text("Log In", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                                 }
-                            },
-                            visualTransformation = if (loginPasswordVisible) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            colors = fieldColors,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        if (loginError != null) {
-                            Spacer(modifier = Modifier.height(12.dp))
-                            InlineAuthErrorBanner(message = loginError!!)
-                        }
-
-                        Spacer(modifier = Modifier.height(20.dp))
-
-                        val canLogin = loginOnlineId.trim().isNotEmpty() &&
-                            loginPassword.isNotEmpty() &&
-                            !loginLoading
-
-                        Button(
-                            onClick = {
-                                if (!canLogin) return@Button
-                                loginLoading = true
-                                loginError = null
-                                scope.launch {
-                                    val result = onLogin(loginOnlineId.trim(), loginPassword)
-                                    loginLoading = false
-                                    result.onSuccess {
-                                        onAuthSuccess()
-                                    }.onFailure { err ->
-                                        loginError = err.message ?: "Login failed. Please check your credentials."
+                            }
+                        } else {
+                            // Login Step 2: 6-digit OTP verification
+                            OtpVerificationSection(
+                                destinationEmail = loginMaskedEmail,
+                                otpValue = loginOtpInput,
+                                onOtpChange = { raw ->
+                                    loginOtpInput = raw.filter { it.isDigit() }.take(6)
+                                    loginError = null
+                                },
+                                primaryButtonLabel = "Verify & Log In",
+                                primaryLoadingLabel = "Verifying...",
+                                isVerifying = loginLoading,
+                                isResending = loginResending,
+                                errorMessage = loginError,
+                                infoMessage = loginInfo,
+                                fieldColors = fieldColors,
+                                onVerify = {
+                                    val cleanId = loginIdentifier.trim()
+                                    val cleanOtp = loginOtpInput.trim()
+                                    if (cleanOtp.length != 6 || loginLoading || loginResending) return@OtpVerificationSection
+                                    loginLoading = true
+                                    loginError = null
+                                    loginInfo = null
+                                    scope.launch {
+                                        val result = onVerifyLoginOtp(cleanId, cleanOtp)
+                                        loginLoading = false
+                                        result.onSuccess {
+                                            onAuthSuccess()
+                                        }.onFailure { err ->
+                                            loginError = err.message ?: "Verification failed. Please check the code."
+                                        }
+                                    }
+                                },
+                                onResend = {
+                                    val cleanId = loginIdentifier.trim()
+                                    if (loginLoading || loginResending) return@OtpVerificationSection
+                                    loginResending = true
+                                    loginError = null
+                                    loginInfo = null
+                                    scope.launch {
+                                        val result = onRequestLoginOtp(cleanId)
+                                        loginResending = false
+                                        result.onSuccess { masked ->
+                                            loginMaskedEmail = masked
+                                            loginInfo = "A new 6-digit code has been sent."
+                                        }.onFailure { err ->
+                                            loginError = err.message ?: "Failed to resend code."
+                                        }
+                                    }
+                                },
+                                onBack = {
+                                    if (!loginLoading && !loginResending) {
+                                        loginOtpStep = false
+                                        loginOtpInput = ""
+                                        loginError = null
+                                        loginInfo = null
+                                        LayoverFileLogger.log("Auth UI: returned from Login OTP step to identifier step")
                                     }
                                 }
-                            },
-                            enabled = canLogin,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.cyanPrimary,
-                                contentColor = colors.darkBackground
-                            ),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp)
-                        ) {
-                            if (loginLoading) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp,
-                                    color = colors.darkBackground
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text("Logging in...", fontWeight = FontWeight.Bold)
-                            } else {
-                                Text("Login", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                            }
+                            )
                         }
                     } else {
                         // Sign Up mode
@@ -381,6 +424,17 @@ fun AuthScreen(
                         val trimmedAge = ageInput.trim()
                         val parsedAge = trimmedAge.toIntOrNull()
                         val isAgeValid = parsedAge != null && parsedAge in 13..120
+
+                        val trimmedOnlineId = signupOnlineId.trim()
+                        val isOnlineIdFormatValid = SIGNUP_ONLINE_ID_REGEX.matches(trimmedOnlineId)
+                        val showOnlineIdFormatError = trimmedOnlineId.isNotEmpty() && !isOnlineIdFormatValid
+                        val isOnlineIdConfirmedAvailable = isOnlineIdFormatValid &&
+                            availabilityState == OnlineIdAvailabilityState.AVAILABLE &&
+                            checkedOnlineId == trimmedOnlineId
+
+                        val trimmedEmail = signupEmail.trim()
+                        val isEmailValid = trimmedEmail.length <= 254 && EMAIL_FORMAT_REGEX.matches(trimmedEmail)
+                        val showEmailError = trimmedEmail.isNotEmpty() && !isEmailValid
 
                         val usernameError = when {
                             hasSpace -> "Spaces are not allowed in your username."
@@ -393,404 +447,636 @@ fun AuthScreen(
                             parsedAge !in 13..120 -> "Age must be between 13 and 120."
                             else -> null
                         }
-                        val passwordTooShort = signupPassword.isNotEmpty() && signupPassword.length < 4
-                        val isPasswordValid = signupPassword.length >= 4
 
-                        Text(
-                            text = "Username",
-                            color = colors.lightText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = usernameInput,
-                            onValueChange = {
-                                usernameInput = it
-                                signupError = null
-                            },
-                            singleLine = true,
-                            enabled = !signupLoading,
-                            placeholder = { Text("Up to 7 chars, no spaces", color = colors.mutedText) },
-                            supportingText = {
-                                Text(
-                                    text = usernameError ?: "${usernameInput.length}/7 characters • No spaces",
-                                    color = if (usernameError != null) Color(0xFFFF5252) else colors.mutedText,
-                                    fontSize = 12.sp
-                                )
-                            },
-                            isError = usernameError != null,
-                            colors = fieldColors,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        Text(
-                            text = "Your Age",
-                            color = colors.lightText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = ageInput,
-                            onValueChange = {
-                                ageInput = it
-                                signupError = null
-                            },
-                            singleLine = true,
-                            enabled = !signupLoading,
-                            placeholder = { Text("Enter age (e.g. 25)", color = colors.mutedText) },
-                            supportingText = {
-                                Text(
-                                    text = ageError ?: "Required (13–120 years)",
-                                    color = if (ageError != null) Color(0xFFFF5252) else colors.mutedText,
-                                    fontSize = 12.sp
-                                )
-                            },
-                            isError = ageError != null,
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            colors = fieldColors,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        Text(
-                            text = "Select Gender",
-                            color = colors.lightText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            GenderOption.entries.forEach { option ->
-                                val isSelected = selectedGender == option
-                                Surface(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .clickable(enabled = !signupLoading) {
-                                            selectedGender = option
-                                            signupError = null
-                                        },
-                                    color = if (isSelected) {
-                                        colors.cyanPrimary.copy(alpha = 0.18f)
-                                    } else {
-                                        colors.incomingBubble
-                                    },
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(
-                                        width = 1.5.dp,
-                                        color = if (isSelected) colors.cyanPrimary else Color.Transparent
+                        if (!signupOtpStep) {
+                            LaunchedEffect(usernameError, ageError, showOnlineIdFormatError, showEmailError) {
+                                when {
+                                    usernameError != null -> LayoverFileLogger.logThrottled(
+                                        "auth_ui_val_username",
+                                        "Auth UI: signup validation blocked -> username invalid ($usernameError)"
                                     )
-                                ) {
-                                    Box(
-                                        modifier = Modifier.padding(vertical = 10.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = option.label,
-                                            color = if (isSelected) colors.cyanPrimary else colors.lightText,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                            fontSize = 14.sp
-                                        )
-                                    }
+                                    ageError != null -> LayoverFileLogger.logThrottled(
+                                        "auth_ui_val_age",
+                                        "Auth UI: signup validation blocked -> age invalid ($ageError)"
+                                    )
+                                    showOnlineIdFormatError -> LayoverFileLogger.logThrottled(
+                                        "auth_ui_val_online_id",
+                                        "Auth UI: signup validation blocked -> invalid Online ID format (len=${trimmedOnlineId.length})"
+                                    )
+                                    showEmailError -> LayoverFileLogger.logThrottled(
+                                        "auth_ui_val_email",
+                                        "Auth UI: signup validation blocked -> invalid email format"
+                                    )
                                 }
                             }
-                        }
 
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        // Editable user-chosen Online ID field with debounced availability check
-                        val trimmedOnlineId = signupOnlineId.trim()
-                        val isOnlineIdFormatValid = SIGNUP_ONLINE_ID_REGEX.matches(trimmedOnlineId)
-                        val showOnlineIdFormatError = trimmedOnlineId.isNotEmpty() && !isOnlineIdFormatValid
-                        val isOnlineIdConfirmedAvailable = isOnlineIdFormatValid &&
-                            availabilityState == OnlineIdAvailabilityState.AVAILABLE &&
-                            checkedOnlineId == trimmedOnlineId
-
-                        LaunchedEffect(usernameError, ageError, showOnlineIdFormatError, passwordTooShort) {
-                            when {
-                                usernameError != null -> LayoverFileLogger.logThrottled(
-                                    "auth_ui_val_username",
-                                    "Auth UI: signup validation blocked -> username invalid ($usernameError)"
-                                )
-                                ageError != null -> LayoverFileLogger.logThrottled(
-                                    "auth_ui_val_age",
-                                    "Auth UI: signup validation blocked -> age invalid ($ageError)"
-                                )
-                                showOnlineIdFormatError -> LayoverFileLogger.logThrottled(
-                                    "auth_ui_val_online_id",
-                                    "Auth UI: signup validation blocked -> invalid Online ID format (len=${trimmedOnlineId.length})"
-                                )
-                                passwordTooShort -> LayoverFileLogger.logThrottled(
-                                    "auth_ui_val_password",
-                                    "Auth UI: signup validation blocked -> password too short (len=${signupPassword.length})"
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                            // Sign Up Step 1: Details
                             Text(
-                                text = "Online ID",
+                                text = "Username",
                                 color = colors.lightText,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
-                            if (availabilityState == OnlineIdAvailabilityState.ERROR && isOnlineIdFormatValid) {
-                                TextButton(
-                                    onClick = {
-                                        availabilityRetryTrigger += 1
-                                    },
-                                    enabled = !signupLoading
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Refresh,
-                                        contentDescription = "Retry",
-                                        tint = colors.cyanPrimary,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Retry", color = colors.cyanPrimary, fontSize = 12.sp)
-                                }
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = signupOnlineId,
-                            onValueChange = { raw ->
-                                val noSpaces = raw.filterNot { it.isWhitespace() }.take(32)
-                                signupOnlineId = noSpaces
-                                signupError = null
-                            },
-                            enabled = !signupLoading,
-                            singleLine = true,
-                            placeholder = { Text("Choose your Online ID", color = colors.mutedText) },
-                            isError = showOnlineIdFormatError ||
-                                availabilityState == OnlineIdAvailabilityState.TAKEN ||
-                                availabilityState == OnlineIdAvailabilityState.ERROR,
-                            trailingIcon = {
-                                when {
-                                    availabilityState == OnlineIdAvailabilityState.CHECKING -> {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(18.dp),
-                                            strokeWidth = 2.dp,
-                                            color = colors.cyanPrimary
-                                        )
-                                    }
-                                    isOnlineIdConfirmedAvailable -> {
-                                        Icon(
-                                            imageVector = Icons.Default.CheckCircle,
-                                            contentDescription = "Online ID is available",
-                                            tint = Color(0xFF4ADE80),
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                    availabilityState == OnlineIdAvailabilityState.TAKEN ||
-                                        availabilityState == OnlineIdAvailabilityState.ERROR -> {
-                                        Icon(
-                                            imageVector = Icons.Default.ErrorOutline,
-                                            contentDescription = "Online ID unavailable",
-                                            tint = Color(0xFFFF5252),
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                    }
-                                }
-                            },
-                            supportingText = {
-                                Column {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = usernameInput,
+                                onValueChange = {
+                                    usernameInput = it
+                                    signupError = null
+                                },
+                                singleLine = true,
+                                enabled = !signupLoading,
+                                placeholder = { Text("Up to 7 chars, no spaces", color = colors.mutedText) },
+                                supportingText = {
                                     Text(
-                                        text = "4–32 characters: letters, numbers, _ or -",
-                                        color = if (showOnlineIdFormatError) Color(0xFFFF5252) else colors.mutedText,
+                                        text = usernameError ?: "${usernameInput.length}/7 characters • No spaces",
+                                        color = if (usernameError != null) Color(0xFFFF5252) else colors.mutedText,
                                         fontSize = 12.sp
                                     )
-                                    when (availabilityState) {
-                                        OnlineIdAvailabilityState.CHECKING -> {
-                                            Spacer(modifier = Modifier.height(2.dp))
+                                },
+                                isError = usernameError != null,
+                                colors = fieldColors,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            Text(
+                                text = "Your Age",
+                                color = colors.lightText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = ageInput,
+                                onValueChange = {
+                                    ageInput = it
+                                    signupError = null
+                                },
+                                singleLine = true,
+                                enabled = !signupLoading,
+                                placeholder = { Text("Enter age (e.g. 25)", color = colors.mutedText) },
+                                supportingText = {
+                                    Text(
+                                        text = ageError ?: "Required (13–120 years)",
+                                        color = if (ageError != null) Color(0xFFFF5252) else colors.mutedText,
+                                        fontSize = 12.sp
+                                    )
+                                },
+                                isError = ageError != null,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                colors = fieldColors,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            Text(
+                                text = "Select Gender",
+                                color = colors.lightText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                GenderOption.entries.forEach { option ->
+                                    val isSelected = selectedGender == option
+                                    Surface(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable(enabled = !signupLoading) {
+                                                selectedGender = option
+                                                signupError = null
+                                            },
+                                        color = if (isSelected) {
+                                            colors.cyanPrimary.copy(alpha = 0.18f)
+                                        } else {
+                                            colors.incomingBubble
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(
+                                            width = 1.5.dp,
+                                            color = if (isSelected) colors.cyanPrimary else Color.Transparent
+                                        )
+                                    ) {
+                                        Box(
+                                            modifier = Modifier.padding(vertical = 10.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
                                             Text(
-                                                text = "Checking availability...",
-                                                color = colors.mutedText,
-                                                fontSize = 12.sp
+                                                text = option.label,
+                                                color = if (isSelected) colors.cyanPrimary else colors.lightText,
+                                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                                fontSize = 14.sp
                                             )
                                         }
-                                        OnlineIdAvailabilityState.AVAILABLE -> {
-                                            if (checkedOnlineId == trimmedOnlineId) {
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(14.dp))
+
+                            // Editable Online ID with debounced availability check
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Online ID",
+                                    color = colors.lightText,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (availabilityState == OnlineIdAvailabilityState.ERROR && isOnlineIdFormatValid) {
+                                    TextButton(
+                                        onClick = { availabilityRetryTrigger += 1 },
+                                        enabled = !signupLoading
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = "Retry",
+                                            tint = colors.cyanPrimary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Retry", color = colors.cyanPrimary, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = signupOnlineId,
+                                onValueChange = { raw ->
+                                    signupOnlineId = raw.filterNot { it.isWhitespace() }.take(32)
+                                    signupError = null
+                                },
+                                enabled = !signupLoading,
+                                singleLine = true,
+                                placeholder = { Text("Choose your Online ID", color = colors.mutedText) },
+                                isError = showOnlineIdFormatError ||
+                                    availabilityState == OnlineIdAvailabilityState.TAKEN ||
+                                    availabilityState == OnlineIdAvailabilityState.ERROR,
+                                trailingIcon = {
+                                    when {
+                                        availabilityState == OnlineIdAvailabilityState.CHECKING -> {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp,
+                                                color = colors.cyanPrimary
+                                            )
+                                        }
+                                        isOnlineIdConfirmedAvailable -> {
+                                            Icon(
+                                                imageVector = Icons.Default.CheckCircle,
+                                                contentDescription = "Online ID is available",
+                                                tint = Color(0xFF4ADE80),
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                        availabilityState == OnlineIdAvailabilityState.TAKEN ||
+                                            availabilityState == OnlineIdAvailabilityState.ERROR -> {
+                                            Icon(
+                                                imageVector = Icons.Default.ErrorOutline,
+                                                contentDescription = "Online ID unavailable",
+                                                tint = Color(0xFFFF5252),
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
+                                },
+                                supportingText = {
+                                    Column {
+                                        Text(
+                                            text = "4–32 characters: letters, numbers, _ or -",
+                                            color = if (showOnlineIdFormatError) Color(0xFFFF5252) else colors.mutedText,
+                                            fontSize = 12.sp
+                                        )
+                                        when (availabilityState) {
+                                            OnlineIdAvailabilityState.CHECKING -> {
                                                 Spacer(modifier = Modifier.height(2.dp))
                                                 Text(
-                                                    text = "Online ID is available",
-                                                    color = Color(0xFF4ADE80),
+                                                    text = "Checking availability...",
+                                                    color = colors.mutedText,
+                                                    fontSize = 12.sp
+                                                )
+                                            }
+                                            OnlineIdAvailabilityState.AVAILABLE -> {
+                                                if (checkedOnlineId == trimmedOnlineId) {
+                                                    Spacer(modifier = Modifier.height(2.dp))
+                                                    Text(
+                                                        text = "Online ID is available",
+                                                        color = Color(0xFF4ADE80),
+                                                        fontSize = 12.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                            }
+                                            OnlineIdAvailabilityState.TAKEN -> {
+                                                Spacer(modifier = Modifier.height(2.dp))
+                                                Text(
+                                                    text = "Online ID is already taken",
+                                                    color = Color(0xFFFF5252),
                                                     fontSize = 12.sp,
                                                     fontWeight = FontWeight.Medium
                                                 )
                                             }
+                                            OnlineIdAvailabilityState.ERROR -> {
+                                                Spacer(modifier = Modifier.height(2.dp))
+                                                Text(
+                                                    text = "Could not verify availability",
+                                                    color = Color(0xFFFF5252),
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                            OnlineIdAvailabilityState.IDLE -> Unit
                                         }
-                                        OnlineIdAvailabilityState.TAKEN -> {
-                                            Spacer(modifier = Modifier.height(2.dp))
-                                            Text(
-                                                text = "Online ID is already taken",
-                                                color = Color(0xFFFF5252),
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        }
-                                        OnlineIdAvailabilityState.ERROR -> {
-                                            Spacer(modifier = Modifier.height(2.dp))
-                                            Text(
-                                                text = "Could not verify availability",
-                                                color = Color(0xFFFF5252),
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Medium
-                                            )
-                                        }
-                                        OnlineIdAvailabilityState.IDLE -> Unit
                                     }
-                                }
-                            },
-                            colors = fieldColors,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                                },
+                                colors = fieldColors,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
 
-                        Spacer(modifier = Modifier.height(10.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
 
-                        // Password field
-                        Text(
-                            text = "Password",
-                            color = colors.lightText,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        OutlinedTextField(
-                            value = signupPassword,
-                            onValueChange = {
-                                signupPassword = it
-                                signupError = null
-                            },
-                            singleLine = true,
-                            enabled = !signupLoading,
-                            placeholder = { Text("At least 4 characters", color = colors.mutedText) },
-                            trailingIcon = {
-                                IconButton(onClick = { signupPasswordVisible = !signupPasswordVisible }) {
+                            // Email field (replaces Password)
+                            Text(
+                                text = "Email",
+                                color = colors.lightText,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            OutlinedTextField(
+                                value = signupEmail,
+                                onValueChange = { raw ->
+                                    signupEmail = raw.filterNot { it.isWhitespace() }
+                                    signupError = null
+                                },
+                                singleLine = true,
+                                enabled = !signupLoading,
+                                placeholder = { Text("name@example.com", color = colors.mutedText) },
+                                leadingIcon = {
                                     Icon(
-                                        imageVector = if (signupPasswordVisible) {
-                                            Icons.Default.VisibilityOff
+                                        imageVector = Icons.Default.Email,
+                                        contentDescription = null,
+                                        tint = colors.cyanAccent
+                                    )
+                                },
+                                supportingText = {
+                                    Text(
+                                        text = if (showEmailError) {
+                                            "Enter a valid email address."
                                         } else {
-                                            Icons.Default.Visibility
+                                            "Used for 6-digit OTP verification & passwordless login"
                                         },
-                                        contentDescription = if (signupPasswordVisible) "Hide password" else "Show password",
-                                        tint = colors.mutedText
+                                        color = if (showEmailError) Color(0xFFFF5252) else colors.mutedText,
+                                        fontSize = 12.sp
                                     )
-                                }
-                            },
-                            supportingText = {
-                                Text(
-                                    text = if (passwordTooShort) {
-                                        "Password must be at least 4 characters."
-                                    } else {
-                                        "Minimum 4 characters"
-                                    },
-                                    color = if (passwordTooShort) Color(0xFFFF5252) else colors.mutedText,
-                                    fontSize = 12.sp
-                                )
-                            },
-                            isError = passwordTooShort,
-                            visualTransformation = if (signupPasswordVisible) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                            colors = fieldColors,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                                },
+                                isError = showEmailError,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                colors = fieldColors,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
 
-                        if (signupError != null) {
-                            Spacer(modifier = Modifier.height(12.dp))
-                            InlineAuthErrorBanner(message = signupError!!)
-                        }
+                            if (signupError != null) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                InlineAuthErrorBanner(message = signupError!!)
+                            }
 
-                        Spacer(modifier = Modifier.height(20.dp))
+                            Spacer(modifier = Modifier.height(20.dp))
 
-                        val canSignUp = isUsernameValid &&
-                            isAgeValid &&
-                            selectedGender != null &&
-                            isOnlineIdConfirmedAvailable &&
-                            isPasswordValid &&
-                            !signupLoading
+                            val canRequestSignupOtp = isUsernameValid &&
+                                isAgeValid &&
+                                selectedGender != null &&
+                                isOnlineIdConfirmedAvailable &&
+                                isEmailValid &&
+                                !signupLoading
 
-                        Button(
-                            onClick = {
-                                val targetOnlineId = trimmedOnlineId.takeIf { isOnlineIdConfirmedAvailable } ?: return@Button
-                                val chosenGender = selectedGender ?: return@Button
-                                val chosenAge = parsedAge ?: return@Button
-                                if (!canSignUp) return@Button
-                                signupLoading = true
-                                signupError = null
-                                scope.launch {
-                                    val result = onSignUp(
-                                        targetOnlineId,
-                                        usernameInput.trim().take(7),
-                                        signupPassword,
-                                        chosenAge,
-                                        chosenGender
-                                    )
-                                    signupLoading = false
-                                    result.onSuccess {
-                                        onAuthSuccess()
-                                    }.onFailure { err ->
-                                        val isTakenConflict =
-                                            (err is LayoverApiException && (err.statusCode == 409 || err.errorCode == "ONLINE_ID_TAKEN")) ||
-                                                err.message?.contains("already taken", ignoreCase = true) == true
-                                        if (isTakenConflict) {
-                                            availabilityState = OnlineIdAvailabilityState.TAKEN
-                                            checkedOnlineId = targetOnlineId
-                                            signupError = "Online ID is already taken. Please choose another one."
-                                        } else {
-                                            signupError = err.message ?: "Sign up failed. Please try again."
+                            Button(
+                                onClick = {
+                                    val chosenGender = selectedGender ?: return@Button
+                                    val chosenAge = parsedAge ?: return@Button
+                                    if (!canRequestSignupOtp) return@Button
+                                    signupLoading = true
+                                    signupError = null
+                                    signupInfo = null
+                                    scope.launch {
+                                        val result = onRequestSignupOtp(
+                                            trimmedOnlineId,
+                                            usernameInput.trim().take(7),
+                                            trimmedEmail.lowercase(),
+                                            chosenAge,
+                                            chosenGender
+                                        )
+                                        signupLoading = false
+                                        result.onSuccess {
+                                            signupOtpInput = ""
+                                            signupOtpStep = true
+                                            signupError = null
+                                            signupInfo = null
+                                            LayoverFileLogger.log("Auth UI: moved to Sign Up OTP verification step")
+                                        }.onFailure { err ->
+                                            val isTakenConflict =
+                                                (err is LayoverApiException && (err.errorCode == "ONLINE_ID_TAKEN")) ||
+                                                    err.message?.contains("Online ID is already taken", ignoreCase = true) == true
+                                            if (isTakenConflict) {
+                                                availabilityState = OnlineIdAvailabilityState.TAKEN
+                                                checkedOnlineId = trimmedOnlineId
+                                            }
+                                            signupError = err.message ?: "Could not send verification code."
                                         }
                                     }
+                                },
+                                enabled = canRequestSignupOtp,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colors.cyanPrimary,
+                                    contentColor = colors.darkBackground
+                                ),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(50.dp)
+                            ) {
+                                if (signupLoading) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = colors.darkBackground
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text("Sending Code...", fontWeight = FontWeight.Bold)
+                                } else {
+                                    Text("Sign Up", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                                 }
-                            },
-                            enabled = canSignUp,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = colors.cyanPrimary,
-                                contentColor = colors.darkBackground
-                            ),
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(50.dp)
-                        ) {
-                            if (signupLoading) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    strokeWidth = 2.dp,
-                                    color = colors.darkBackground
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text("Creating account...", fontWeight = FontWeight.Bold)
-                            } else {
-                                Text("Sign Up", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                             }
+                        } else {
+                            // Sign Up Step 2: 6-digit OTP verification
+                            OtpVerificationSection(
+                                destinationEmail = trimmedEmail.lowercase(),
+                                otpValue = signupOtpInput,
+                                onOtpChange = { raw ->
+                                    signupOtpInput = raw.filter { it.isDigit() }.take(6)
+                                    signupError = null
+                                },
+                                primaryButtonLabel = "Verify & Create Account",
+                                primaryLoadingLabel = "Creating account...",
+                                isVerifying = signupLoading,
+                                isResending = signupResending,
+                                errorMessage = signupError,
+                                infoMessage = signupInfo,
+                                fieldColors = fieldColors,
+                                onVerify = {
+                                    val chosenGender = selectedGender ?: return@OtpVerificationSection
+                                    val chosenAge = parsedAge ?: return@OtpVerificationSection
+                                    val cleanOtp = signupOtpInput.trim()
+                                    if (cleanOtp.length != 6 || signupLoading || signupResending) return@OtpVerificationSection
+                                    signupLoading = true
+                                    signupError = null
+                                    signupInfo = null
+                                    scope.launch {
+                                        val result = onVerifySignupOtp(
+                                            trimmedOnlineId,
+                                            usernameInput.trim().take(7),
+                                            trimmedEmail.lowercase(),
+                                            cleanOtp,
+                                            chosenAge,
+                                            chosenGender
+                                        )
+                                        signupLoading = false
+                                        result.onSuccess {
+                                            onAuthSuccess()
+                                        }.onFailure { err ->
+                                            val isTakenConflict =
+                                                err is LayoverApiException && err.errorCode == "ONLINE_ID_TAKEN"
+                                            if (isTakenConflict) {
+                                                availabilityState = OnlineIdAvailabilityState.TAKEN
+                                                checkedOnlineId = trimmedOnlineId
+                                            }
+                                            signupError = err.message ?: "Verification failed. Please check the code."
+                                        }
+                                    }
+                                },
+                                onResend = {
+                                    val chosenGender = selectedGender ?: return@OtpVerificationSection
+                                    val chosenAge = parsedAge ?: return@OtpVerificationSection
+                                    if (signupLoading || signupResending) return@OtpVerificationSection
+                                    signupResending = true
+                                    signupError = null
+                                    signupInfo = null
+                                    scope.launch {
+                                        val result = onRequestSignupOtp(
+                                            trimmedOnlineId,
+                                            usernameInput.trim().take(7),
+                                            trimmedEmail.lowercase(),
+                                            chosenAge,
+                                            chosenGender
+                                        )
+                                        signupResending = false
+                                        result.onSuccess {
+                                            signupInfo = "A new 6-digit code has been sent."
+                                        }.onFailure { err ->
+                                            signupError = err.message ?: "Failed to resend code."
+                                        }
+                                    }
+                                },
+                                onBack = {
+                                    if (!signupLoading && !signupResending) {
+                                        signupOtpStep = false
+                                        signupOtpInput = ""
+                                        signupError = null
+                                        signupInfo = null
+                                        LayoverFileLogger.log("Auth UI: returned from Sign Up OTP step to details step")
+                                    }
+                                }
+                            )
                         }
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun OtpVerificationSection(
+    destinationEmail: String,
+    otpValue: String,
+    onOtpChange: (String) -> Unit,
+    primaryButtonLabel: String,
+    primaryLoadingLabel: String,
+    isVerifying: Boolean,
+    isResending: Boolean,
+    errorMessage: String?,
+    infoMessage: String?,
+    fieldColors: androidx.compose.material3.TextFieldColors,
+    onVerify: () -> Unit,
+    onResend: () -> Unit,
+    onBack: () -> Unit
+) {
+    val colors = LayoverTheme.colors
+    val busy = isVerifying || isResending
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            imageVector = Icons.Default.MarkEmailRead,
+            contentDescription = null,
+            tint = colors.cyanPrimary,
+            modifier = Modifier.size(40.dp)
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        Text(
+            text = "Check your email",
+            color = colors.lightText,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "We sent a 6-digit verification code to",
+            color = colors.mutedText,
+            fontSize = 13.sp,
+            textAlign = TextAlign.Center
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = destinationEmail,
+            color = colors.cyanAccent,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center
+        )
+
+        Spacer(modifier = Modifier.height(18.dp))
+
+        OutlinedTextField(
+            value = otpValue,
+            onValueChange = onOtpChange,
+            singleLine = true,
+            enabled = !busy,
+            placeholder = { Text("Enter 6-digit code", color = colors.mutedText) },
+            supportingText = {
+                Text(
+                    text = "${otpValue.length}/6 digits • Expires in 10 minutes",
+                    color = colors.mutedText,
+                    fontSize = 12.sp
+                )
+            },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            colors = fieldColors,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        if (infoMessage != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = infoMessage,
+                color = Color(0xFF4ADE80),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        if (errorMessage != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            InlineAuthErrorBanner(message = errorMessage)
+        }
+
+        Spacer(modifier = Modifier.height(18.dp))
+
+        Button(
+            onClick = onVerify,
+            enabled = otpValue.length == 6 && !busy,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = colors.cyanPrimary,
+                contentColor = colors.darkBackground
+            ),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+        ) {
+            if (isVerifying) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp,
+                    color = colors.darkBackground
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(primaryLoadingLabel, fontWeight = FontWeight.Bold)
+            } else {
+                Text(primaryButtonLabel, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedButton(
+                onClick = onBack,
+                enabled = !busy,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = null,
+                    tint = colors.lightText,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Back", color = colors.lightText, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+            }
+
+            OutlinedButton(
+                onClick = onResend,
+                enabled = !busy,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+            ) {
+                if (isResending) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = colors.cyanPrimary
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = null,
+                        tint = colors.cyanPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Resend Code", color = colors.cyanPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+            }
         }
     }
 }
