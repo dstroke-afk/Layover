@@ -230,6 +230,10 @@ class OnlineIdentityManager(
     @Volatile
     private var cachedAuthToken: String? = null
 
+    fun hasCachedSession(): Boolean {
+        return !cachedAuthToken.isNullOrBlank() || !_identity.value?.onlineKey.isNullOrBlank()
+    }
+
     suspend fun loadPersistedState(): OnlineIdentity? = mutex.withLock {
         val prefs = appContext.onlineIdentityDataStore.data.first()
         val storedOverride = prefs[KEY_SIGNALING_URL_OVERRIDE]?.trim().orEmpty()

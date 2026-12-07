@@ -113,10 +113,10 @@ object LayoverNotificationManager {
 
         val serviceChannel = NotificationChannel(
             CHANNEL_ID_SERVICE,
-            "Nearby Connection Service",
+            "Layover Background Service",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Keeps Layover listening over Bluetooth for incoming messages and connection requests"
+            description = "Keeps Layover connected for incoming online and nearby messages and calls"
             enableVibration(false)
             enableLights(false)
             setShowBadge(false)
@@ -177,7 +177,10 @@ object LayoverNotificationManager {
         return NOTIFICATION_ID_REQUEST_BASE + (canonicalNotificationKey(peerId).hashCode() and 0x7FFF)
     }
 
-    fun buildForegroundServiceNotification(context: Context): Notification {
+    fun buildForegroundServiceNotification(
+        context: Context,
+        bluetoothActive: Boolean = true
+    ): Notification {
         ensureChannelsCreated(context)
 
         val launchIntent = Intent(context, MainActivity::class.java).apply {
@@ -190,10 +193,21 @@ object LayoverNotificationManager {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val title = if (bluetoothActive) {
+            "Layover is active"
+        } else {
+            "Layover is connected online"
+        }
+        val text = if (bluetoothActive) {
+            "Listening for nearby & online messages and calls"
+        } else {
+            "Connected for online messages and calls (Bluetooth off)"
+        }
+
         return NotificationCompat.Builder(context, CHANNEL_ID_SERVICE)
             .setSmallIcon(R.drawable.ic_stat_layover)
-            .setContentTitle("Layover is active nearby")
-            .setContentText("Listening over Bluetooth for messages and connection requests")
+            .setContentTitle(title)
+            .setContentText(text)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)

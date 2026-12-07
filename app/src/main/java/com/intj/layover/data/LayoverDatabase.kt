@@ -32,6 +32,7 @@ data class ChatMessageEntity(
     val senderId: String,
     val text: String,
     val isOutgoing: Boolean,
+    val isFromMe: Boolean = isOutgoing,
     val replyToText: String? = null,
     val timestampMillis: Long,
     val messageType: String = ChatMessageType.TEXT.name,
@@ -45,10 +46,11 @@ data class ChatMessageEntity(
     val seenAtMillis: Long? = null
 ) {
     fun toChatMessage(): ChatMessage {
+        val effectiveIsFromMe = isFromMe || isOutgoing
         val parsedType = runCatching { ChatMessageType.valueOf(messageType) }
             .getOrDefault(ChatMessageType.TEXT)
         val parsedDelivery = runCatching { MessageDeliveryStatus.valueOf(deliveryStatus) }
-            .getOrDefault(if (isOutgoing) MessageDeliveryStatus.SENT else MessageDeliveryStatus.DELIVERED)
+            .getOrDefault(if (effectiveIsFromMe) MessageDeliveryStatus.SENT else MessageDeliveryStatus.DELIVERED)
         val restoredPhoto = if (!photoTransferId.isNullOrBlank()) {
             val parsedState = photoState
                 ?.let { runCatching { PhotoTransferState.valueOf(it) }.getOrNull() }
@@ -78,7 +80,7 @@ data class ChatMessageEntity(
             senderId = senderId,
             text = text,
             timestampLabel = formatMessageBubbleTimestamp(timestampMillis),
-            isOutgoing = isOutgoing,
+            isOutgoing = effectiveIsFromMe,
             replyToText = replyToText,
             timestampMillis = timestampMillis,
             photoAttachment = restoredPhoto,
@@ -98,6 +100,7 @@ data class ChatMessageEntity(
                 senderId = message.senderId,
                 text = message.text,
                 isOutgoing = message.isOutgoing,
+                isFromMe = message.isOutgoing,
                 replyToText = message.replyToText,
                 timestampMillis = if (message.timestampMillis > 0L) message.timestampMillis else System.currentTimeMillis(),
                 messageType = message.messageType.name,
@@ -287,7 +290,7 @@ interface PendingOutboxDao {
 
 @Database(
     entities = [ChatMessageEntity::class, KnownPeerEntity::class, PendingOutboxEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class LayoverDatabase : RoomDatabase() {
@@ -320,6 +323,13 @@ abstract class LayoverDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `chat_messages` ADD COLUMN `isFromMe` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("UPDATE `chat_messages` SET `isFromMe` = `isOutgoing`")
+            }
+        }
+
         @Volatile
         private var instance: LayoverDatabase? = null
 
@@ -330,7 +340,7 @@ abstract class LayoverDatabase : RoomDatabase() {
                     LayoverDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                     .also { instance = it }

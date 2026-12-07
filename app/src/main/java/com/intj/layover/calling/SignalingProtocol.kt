@@ -69,6 +69,8 @@ sealed interface SignalingEvent {
         val code: String?,
         val message: String?
     ) : SignalingEvent
+
+    data object Pong : SignalingEvent
 }
 
 object OnlineChatEnvelopeKind {
@@ -90,6 +92,8 @@ object SignalingTypes {
     const val CHAT_RELAY = "CHAT_RELAY"
     const val SIGNAL_FAILED = "SIGNAL_FAILED"
     const val ERROR = "ERROR"
+    const val PING = "PING"
+    const val PONG = "PONG"
 
     const val REASON_KEY_COLLISION = "KEY_COLLISION"
     const val REASON_PEER_OFFLINE = "PEER_OFFLINE"
@@ -100,6 +104,12 @@ object SignalingTypes {
  * Pure UTF-8 JSON serializer/deserializer for the Layover WebSocket signaling protocol.
  */
 object SignalingJsonCodec {
+
+    fun encodePing(): String {
+        return JSONObject().apply {
+            put("type", SignalingTypes.PING)
+        }.toString()
+    }
 
     fun encodeRegister(
         onlineKey: String,
@@ -328,6 +338,8 @@ object SignalingJsonCodec {
                     message = json.optNonBlankString("message")
                 )
             }
+
+            SignalingTypes.PONG -> SignalingEvent.Pong
 
             else -> null
         }

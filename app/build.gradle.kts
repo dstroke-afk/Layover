@@ -46,7 +46,7 @@ android {
             quoteForBuildConfig(
                 localProp(
                     "layover.signaling.url",
-                    "wss://animals-hawaiian-hosts-usr.trycloudflare.com"
+                    "wss://providers-carbon-crimes-operation.trycloudflare.com"
                 )
             )
         )

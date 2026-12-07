@@ -506,9 +506,13 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(uiState.isScanning, hasCompletedInitialPermissionFlow, hasBlePermissions, hasSetUsername) {
+                if (hasSetUsername && runtime.isBackgroundListeningEligible()) {
+                    BleProximityService.syncServiceState(context)
+                    runtime.ensureOnlineSignalingConnected()
+                }
                 if (!hasCompletedInitialPermissionFlow) {
                     LayoverFileLogger.log(
-                        "Skipping discovery effect while initial permission flow active: done=$hasCompletedInitialPermissionFlow"
+                        "Skipping BLE discovery effect while initial permission flow active: done=$hasCompletedInitialPermissionFlow"
                     )
                     return@LaunchedEffect
                 }
@@ -516,17 +520,19 @@ class MainActivity : ComponentActivity() {
                     val bleGrantedNow = BlePermissionHelper.hasAllRequiredPermissions(context)
                     hasBlePermissions = BlePermissionHelper.hasAllNearbyRecoveryPermissions(context)
                     if (!bleGrantedNow) {
-                        LayoverFileLogger.log("BLE permissions missing after initial flow; keeping discovery idle without looping popups.")
+                        LayoverFileLogger.log("BLE permissions missing after initial flow; keeping BLE discovery idle while online background service stays active.")
                         Log.d(TAG, "BLE permissions missing; skipping automatic popup loop.")
                     } else {
-                        LayoverFileLogger.log("Discovery active; syncing BLE service and transport (visible=${uiState.userProfile.isVisibleToNearby && hasSetUsername}).")
+                        LayoverFileLogger.log("Discovery active; syncing background service and BLE transport (visible=${uiState.userProfile.isVisibleToNearby && hasSetUsername}).")
                         BleProximityService.syncServiceState(context)
                         runtime.startDiscoveryIfEligible()
                     }
                 } else {
-                    LayoverFileLogger.log("isScanning=false; stopping BLE discovery and background service.")
+                    LayoverFileLogger.log("isScanning=false; stopping BLE discovery (keeping background service if online session active).")
                     runtime.bleTransport.stopDiscovery()
-                    BleProximityService.stop(context)
+                    if (!runtime.isBackgroundListeningEligible()) {
+                        BleProximityService.stop(context)
+                    }
                 }
             }
 
@@ -553,7 +559,14 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                             if (runtime.isBackgroundListeningEligible()) {
-                                LayoverFileLogger.log("Lifecycle ON_STOP: keeping BLE background service active for notifications.")
+                                LayoverFileLogger.log(
+                                    "Lifecycle ON_STOP: keeping background service & SignalingWS active for notifications " +
+                                        "(btEnabled=${runtime.isBluetoothEnabled()})."
+                                )
+                                runtime.ensureOnlineSignalingConnected()
+                                if (!BleProximityService.isRunning) {
+                                    BleProximityService.syncServiceState(context)
+                                }
                             } else if (activeCallPhase == VoiceCallPhase.IDLE) {
                                 LayoverFileLogger.log("Lifecycle ON_STOP: not eligible for background listening; stopping BLE discovery.")
                                 runtime.bleTransport.stopDiscovery()
@@ -586,9 +599,12 @@ class MainActivity : ComponentActivity() {
                                     "usernameSet=$hasSetUsername, blePromptLaunched=$blePromptLaunchedInSession"
                             )
 
-                            if (bleGrantedNow && hasSetUsername) {
+                            if (hasSetUsername) {
                                 BleProximityService.syncServiceState(context)
-                                runtime.startDiscoveryIfEligible()
+                                runtime.ensureOnlineSignalingConnected()
+                                if (bleGrantedNow) {
+                                    runtime.startDiscoveryIfEligible()
+                                }
                             }
                         }
                         else -> {}

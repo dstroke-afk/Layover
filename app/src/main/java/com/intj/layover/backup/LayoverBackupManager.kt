@@ -2,6 +2,8 @@ package com.intj.layover.backup
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.intj.layover.ble.LayoverBlePayloadEncoder
+import com.intj.layover.ble.PeerAliasRegistry
 import com.intj.layover.calling.LayoverApiClient
 import com.intj.layover.calling.OnlineIdentityManager
 import com.intj.layover.data.ChatMessageEntity
@@ -65,6 +67,7 @@ data class BackupMessageRecord(
     val senderId: String,
     val text: String,
     val isOutgoing: Boolean,
+    val isFromMe: Boolean = isOutgoing,
     val replyToText: String? = null,
     val timestampMillis: Long,
     val messageType: String = ChatMessageType.TEXT.name,
@@ -81,33 +84,39 @@ data class BackupMessageRecord(
         resolvedLocalPhotoPath: String? = null,
         resolvedPhotoState: String? = photoState,
         resolvedPhotoSizeBytes: Long? = photoFileSizeBytes
-    ): ChatMessageEntity = ChatMessageEntity(
-        id = id,
-        peerKey = peerKey,
-        senderId = senderId,
-        text = text,
-        isOutgoing = isOutgoing,
-        replyToText = replyToText,
-        timestampMillis = timestampMillis,
-        messageType = messageType,
-        photoTransferId = photoTransferId ?: mediaFileId,
-        photoFileSizeBytes = resolvedPhotoSizeBytes,
-        photoLocalFilePath = resolvedLocalPhotoPath,
-        photoState = resolvedPhotoState,
-        photoMimeType = photoMimeType,
-        deliveryStatus = deliveryStatus,
-        deliveredAtMillis = deliveredAtMillis,
-        seenAtMillis = seenAtMillis
-    )
+    ): ChatMessageEntity {
+        val effectiveIsFromMe = isFromMe || isOutgoing
+        return ChatMessageEntity(
+            id = id,
+            peerKey = peerKey,
+            senderId = senderId,
+            text = text,
+            isOutgoing = effectiveIsFromMe,
+            isFromMe = effectiveIsFromMe,
+            replyToText = replyToText,
+            timestampMillis = timestampMillis,
+            messageType = messageType,
+            photoTransferId = photoTransferId ?: mediaFileId,
+            photoFileSizeBytes = resolvedPhotoSizeBytes,
+            photoLocalFilePath = resolvedLocalPhotoPath,
+            photoState = resolvedPhotoState,
+            photoMimeType = photoMimeType,
+            deliveryStatus = deliveryStatus,
+            deliveredAtMillis = deliveredAtMillis,
+            seenAtMillis = seenAtMillis
+        )
+    }
 
     companion object {
-        fun fromEntity(entity: ChatMessageEntity, mediaFileId: String? = null): BackupMessageRecord =
-            BackupMessageRecord(
+        fun fromEntity(entity: ChatMessageEntity, mediaFileId: String? = null): BackupMessageRecord {
+            val effectiveIsFromMe = entity.isFromMe || entity.isOutgoing
+            return BackupMessageRecord(
                 id = entity.id,
                 peerKey = entity.peerKey,
                 senderId = entity.senderId,
                 text = entity.text,
-                isOutgoing = entity.isOutgoing,
+                isOutgoing = effectiveIsFromMe,
+                isFromMe = effectiveIsFromMe,
                 replyToText = entity.replyToText,
                 timestampMillis = entity.timestampMillis,
                 messageType = entity.messageType,
@@ -120,6 +129,7 @@ data class BackupMessageRecord(
                 deliveredAtMillis = entity.deliveredAtMillis,
                 seenAtMillis = entity.seenAtMillis
             )
+        }
     }
 }
 
@@ -175,12 +185,14 @@ object BackupSnapshotCodec {
             })
             put("messages", JSONArray().apply {
                 for (msg in snapshot.messages) {
+                    val effectiveIsFromMe = msg.isFromMe || msg.isOutgoing
                     put(JSONObject().apply {
                         put("id", msg.id)
                         put("peerKey", msg.peerKey)
                         put("senderId", msg.senderId)
                         put("text", msg.text)
-                        put("isOutgoing", msg.isOutgoing)
+                        put("isOutgoing", effectiveIsFromMe)
+                        put("isFromMe", effectiveIsFromMe)
                         putNullableString("replyToText", msg.replyToText)
                         put("timestampMillis", msg.timestampMillis)
                         put("messageType", msg.messageType)
@@ -236,8 +248,12 @@ object BackupSnapshotCodec {
             val id = obj.optString("id", "").trim()
             val peerKey = obj.optString("peerKey", "").trim()
             if (id.isEmpty() || peerKey.isEmpty()) continue
-            val isOutgoing = obj.optBoolean("isOutgoing", false)
-            val defaultDelivery = if (isOutgoing) {
+            val isFromMe = if (obj.has("isFromMe") && !obj.isNull("isFromMe")) {
+                obj.optBoolean("isFromMe", false)
+            } else {
+                obj.optBoolean("isOutgoing", false)
+            }
+            val defaultDelivery = if (isFromMe) {
                 MessageDeliveryStatus.SENT.name
             } else {
                 MessageDeliveryStatus.DELIVERED.name
@@ -248,7 +264,8 @@ object BackupSnapshotCodec {
                     peerKey = peerKey,
                     senderId = obj.optString("senderId", ""),
                     text = obj.optString("text", ""),
-                    isOutgoing = isOutgoing,
+                    isOutgoing = isFromMe,
+                    isFromMe = isFromMe,
                     replyToText = obj.optStringOrNull("replyToText"),
                     timestampMillis = obj.optLong("timestampMillis", 0L),
                     messageType = obj.optString("messageType", ChatMessageType.TEXT.name)
@@ -318,9 +335,359 @@ data class BackupRestoreOutcome(
     val restoredFromServer: Boolean,
     val peersRestored: Int = 0,
     val messagesRestored: Int = 0,
+    val mergedConversations: Int = 0,
     val mediaRestored: Int = 0,
     val lastBackupAtMillis: Long? = null
 )
+
+data class NormalizedBackupData(
+    val peers: List<KnownPeerEntity>,
+    val messages: List<ChatMessageEntity>,
+    val aliasGroups: List<Set<String>>,
+    val mergedConversations: Int,
+    val sentCount: Int = messages.count { it.isFromMe || it.isOutgoing },
+    val receivedCount: Int = messages.size - messages.count { it.isFromMe || it.isOutgoing }
+)
+
+/**
+ * Pure normalizer that merges peers and chat messages sharing the same `onlineKey` (or overlapping
+ * peer aliases such as rotated `deviceId`s, 8-hex BLE instance keys, MAC addresses, and
+ * `peer_online_<onlineId>`) into a single canonical peer and single canonical conversation key so
+ * sent and received messages never split after logout/reinstall/re-login.
+ */
+object BackupSnapshotNormalizer {
+    private val macRegex = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+    private val instanceHexRegex = Regex("^[0-9A-Fa-f]{8}$")
+
+    private fun deliveryRank(raw: String): Int = when (raw.trim().uppercase()) {
+        MessageDeliveryStatus.SENDING.name -> 0
+        MessageDeliveryStatus.SENT.name -> 1
+        MessageDeliveryStatus.DELIVERED.name -> 2
+        MessageDeliveryStatus.SEEN.name -> 3
+        else -> 1
+    }
+
+    private fun statusRank(raw: String): Int = when (raw.trim().uppercase()) {
+        ConnectionStatus.ACCEPTED.name -> 3
+        ConnectionStatus.REQUESTED.name -> 2
+        ConnectionStatus.NONE.name -> 1
+        ConnectionStatus.DECLINED.name -> 0
+        else -> 1
+    }
+
+    private fun extractOnlineKeyFromSyntheticPeerId(raw: String): String? {
+        val trimmed = raw.trim()
+        return when {
+            trimmed.startsWith("peer_online_", ignoreCase = true) ->
+                trimmed.substring("peer_online_".length).trim().lowercase().takeIf { it.isNotEmpty() }
+            trimmed.startsWith("online_", ignoreCase = true) ->
+                trimmed.substring("online_".length).trim().lowercase().takeIf { it.isNotEmpty() }
+            else -> null
+        }
+    }
+
+    fun normalize(
+        peers: List<KnownPeerEntity>,
+        messages: List<ChatMessageEntity>,
+        currentLocalDeviceId: String? = null
+    ): NormalizedBackupData {
+        if (peers.isEmpty() && messages.isEmpty()) {
+            return NormalizedBackupData(emptyList(), emptyList(), emptyList(), 0, 0, 0)
+        }
+
+        val cleanLocalDeviceId = currentLocalDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+
+        // Union-Find over peer indices to merge any peers sharing an onlineKey or overlapping stable IDs
+        val n = peers.size
+        val parent = IntArray(n) { it }
+        fun find(i: Int): Int {
+            var x = i
+            while (parent[x] != x) {
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            }
+            return x
+        }
+        fun union(a: Int, b: Int) {
+            val ra = find(a)
+            val rb = find(b)
+            if (ra != rb) parent[rb] = ra
+        }
+
+        val indexByToken = HashMap<String, Int>()
+        fun registerToken(token: String?, idx: Int) {
+            val norm = token?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return
+            val existing = indexByToken[norm]
+            if (existing == null) {
+                indexByToken[norm] = idx
+            } else {
+                union(existing, idx)
+            }
+        }
+
+        for (i in peers.indices) {
+            val p = peers[i]
+            registerToken(p.peerId, i)
+            registerToken(p.handle, i)
+            if (p.peerId.startsWith("dev_", ignoreCase = true)) {
+                registerToken(LayoverBlePayloadEncoder.getInstanceIdHex(p.peerId), i)
+            }
+            if (p.handle.startsWith("dev_", ignoreCase = true)) {
+                registerToken(LayoverBlePayloadEncoder.getInstanceIdHex(p.handle), i)
+            }
+            val cleanOnline = p.onlineKey?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            if (cleanOnline != null) {
+                registerToken("online:$cleanOnline", i)
+                registerToken(cleanOnline, i)
+                registerToken("peer_online_$cleanOnline", i)
+                registerToken("online_$cleanOnline", i)
+            }
+            // If peerId itself is "peer_online_<key>" or "online_<key>", extract the online key token too
+            extractOnlineKeyFromSyntheticPeerId(p.peerId)?.let { extracted ->
+                registerToken("online:$extracted", i)
+                registerToken(extracted, i)
+                registerToken("peer_online_$extracted", i)
+                registerToken("online_$extracted", i)
+            }
+            // Also link via any already-known PeerAliasRegistry aliases (including live MACs before logout)
+            PeerAliasRegistry.resolveAliases(p.peerId).forEach { alias ->
+                registerToken(alias, i)
+            }
+            PeerAliasRegistry.resolveStableIdentifiers(p.peerId).forEach { alias ->
+                registerToken(alias, i)
+            }
+        }
+
+        val groupsByRoot = LinkedHashMap<Int, MutableList<KnownPeerEntity>>()
+        for (i in peers.indices) {
+            groupsByRoot.getOrPut(find(i)) { mutableListOf() }.add(peers[i])
+        }
+
+        val canonicalPeers = ArrayList<KnownPeerEntity>(groupsByRoot.size)
+        val aliasGroups = ArrayList<Set<String>>(groupsByRoot.size)
+        val canonicalKeyByAliasLower = HashMap<String, String>()
+        val displayNameToCanonicalIds = HashMap<String, MutableSet<String>>()
+
+        for (group in groupsByRoot.values) {
+            // Prefer the peer with latest interaction (tie-break: non-placeholder dev_ ID over peer_online_)
+            val primary = group.maxWithOrNull(
+                compareBy<KnownPeerEntity> { it.lastInteractionMillis }
+                    .thenBy { if (it.peerId.startsWith("dev_", ignoreCase = true)) 1 else 0 }
+                    .thenBy { statusRank(it.status) }
+            ) ?: group.first()
+
+            val bestOnlineKey = group.mapNotNull { it.onlineKey?.trim()?.lowercase()?.takeIf { s -> s.isNotEmpty() } }
+                .firstOrNull()
+                ?: group.firstNotNullOfOrNull { p -> extractOnlineKeyFromSyntheticPeerId(p.peerId) }
+            val bestDisplayName = group
+                .sortedByDescending { it.lastInteractionMillis }
+                .firstNotNullOfOrNull { p ->
+                    p.displayName.trim().takeIf { it.isNotEmpty() && !it.equals("Layover Peer", ignoreCase = true) }
+                } ?: primary.displayName.trim().ifEmpty { "Layover Peer" }
+            val bestPublicKey = group
+                .sortedByDescending { it.lastInteractionMillis }
+                .firstNotNullOfOrNull { it.onlinePublicKey?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            val bestGender = group
+                .sortedByDescending { it.lastInteractionMillis }
+                .firstNotNullOfOrNull { it.gender?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            val bestAge = group
+                .sortedByDescending { it.lastInteractionMillis }
+                .firstNotNullOfOrNull { it.age?.takeIf { a -> a in 1..255 } }
+            val bestStatus = group.maxByOrNull { statusRank(it.status) }?.status ?: primary.status
+            val maxInteraction = group.maxOf { it.lastInteractionMillis }
+
+            val canonicalPeer = KnownPeerEntity(
+                peerId = primary.peerId.trim(),
+                displayName = bestDisplayName,
+                handle = primary.handle.trim().ifEmpty { primary.peerId.trim() },
+                gender = bestGender,
+                age = bestAge,
+                status = bestStatus,
+                onlineKey = bestOnlineKey,
+                onlinePublicKey = bestPublicKey,
+                lastInteractionMillis = maxInteraction
+            )
+            canonicalPeers.add(canonicalPeer)
+
+            val stableAliases = LinkedHashSet<String>()
+            for (member in group) {
+                if (member.peerId.isNotBlank()) {
+                    val cleanId = member.peerId.trim()
+                    stableAliases.add(cleanId)
+                    if (cleanId.startsWith("dev_", ignoreCase = true)) {
+                        stableAliases.add(LayoverBlePayloadEncoder.getInstanceIdHex(cleanId))
+                    }
+                    PeerAliasRegistry.resolveAliases(cleanId).forEach { alias ->
+                        if (PeerAliasRegistry.isStablePeerIdentifier(alias)) {
+                            stableAliases.add(alias.trim())
+                        }
+                    }
+                }
+                if (member.handle.isNotBlank()) {
+                    val cleanHandle = member.handle.trim()
+                    stableAliases.add(cleanHandle)
+                    if (cleanHandle.startsWith("dev_", ignoreCase = true)) {
+                        stableAliases.add(LayoverBlePayloadEncoder.getInstanceIdHex(cleanHandle))
+                    }
+                }
+                member.onlineKey?.trim()?.takeIf { it.isNotEmpty() }?.let { ok ->
+                    stableAliases.add(ok)
+                    stableAliases.add(ok.lowercase())
+                    stableAliases.add("peer_online_${ok.lowercase()}")
+                    stableAliases.add("online_${ok.lowercase()}")
+                }
+                extractOnlineKeyFromSyntheticPeerId(member.peerId)?.let { ok ->
+                    stableAliases.add(ok)
+                    stableAliases.add("peer_online_$ok")
+                    stableAliases.add("online_$ok")
+                }
+                val dn = member.displayName.trim()
+                if (dn.isNotEmpty() && !dn.equals("Layover Peer", ignoreCase = true)) {
+                    displayNameToCanonicalIds.getOrPut(dn.lowercase()) { LinkedHashSet() }.add(canonicalPeer.peerId)
+                }
+            }
+            if (bestOnlineKey != null) {
+                stableAliases.add(bestOnlineKey)
+                stableAliases.add("peer_online_$bestOnlineKey")
+                stableAliases.add("online_$bestOnlineKey")
+            }
+            aliasGroups.add(stableAliases)
+            for (alias in stableAliases) {
+                canonicalKeyByAliasLower[alias.lowercase()] = canonicalPeer.peerId
+            }
+        }
+
+        // Unambiguous displayName -> canonicalPeerId mapping (only if a displayName maps to exactly 1 peer)
+        for ((dnLower, ids) in displayNameToCanonicalIds) {
+            if (ids.size == 1 && !canonicalKeyByAliasLower.containsKey(dnLower)) {
+                canonicalKeyByAliasLower[dnLower] = ids.first()
+            }
+        }
+
+        // Learn rawPeerKey -> canonicalPeerId links from incoming messages sharing an unmapped peerKey
+        // (e.g., MAC or old deviceId bucket where an incoming message's senderId identifies the peer).
+        for (msg in messages) {
+            val effectiveIsFromMe = msg.isFromMe || msg.isOutgoing
+            if (effectiveIsFromMe) continue
+            val rawPeerKeyLower = msg.peerKey.trim().lowercase()
+            if (rawPeerKeyLower.isEmpty() || canonicalKeyByAliasLower.containsKey(rawPeerKeyLower)) continue
+            val senderLower = msg.senderId.trim().lowercase()
+            val mappedFromSender = canonicalKeyByAliasLower[senderLower]
+                ?: extractOnlineKeyFromSyntheticPeerId(msg.senderId)?.let { canonicalKeyByAliasLower[it] }
+                ?: PeerAliasRegistry.resolveAliases(msg.senderId)
+                    .firstNotNullOfOrNull { canonicalKeyByAliasLower[it.trim().lowercase()] }
+            if (mappedFromSender != null) {
+                canonicalKeyByAliasLower[rawPeerKeyLower] = mappedFromSender
+            }
+        }
+
+        // Helper to resolve any raw peerKey (including MACs, 8-hex BLE keys, rotated deviceIds, or synthetic online IDs)
+        fun resolveCanonicalPeerKey(msg: ChatMessageEntity, effectiveIsFromMe: Boolean): String {
+            val rawPeerKey = msg.peerKey.trim()
+            val rawLower = rawPeerKey.lowercase()
+            canonicalKeyByAliasLower[rawLower]?.let { return it }
+
+            extractOnlineKeyFromSyntheticPeerId(rawPeerKey)?.let { extracted ->
+                canonicalKeyByAliasLower[extracted]?.let { return it }
+            }
+
+            if (rawPeerKey.startsWith("dev_", ignoreCase = true)) {
+                val instanceHex = LayoverBlePayloadEncoder.getInstanceIdHex(rawPeerKey).lowercase()
+                canonicalKeyByAliasLower[instanceHex]?.let { return it }
+            }
+
+            // Check live PeerAliasRegistry aliases (resolves MAC addresses & rotated IDs during export or in-session)
+            PeerAliasRegistry.resolveAliases(rawPeerKey)
+                .firstNotNullOfOrNull { alias -> canonicalKeyByAliasLower[alias.trim().lowercase()] }
+                ?.let { return it }
+
+            if (!effectiveIsFromMe && msg.senderId.isNotBlank()) {
+                canonicalKeyByAliasLower[msg.senderId.trim().lowercase()]?.let { return it }
+                extractOnlineKeyFromSyntheticPeerId(msg.senderId)?.let { extracted ->
+                    canonicalKeyByAliasLower[extracted]?.let { return it }
+                }
+                PeerAliasRegistry.resolveAliases(msg.senderId)
+                    .firstNotNullOfOrNull { alias -> canonicalKeyByAliasLower[alias.trim().lowercase()] }
+                    ?.let { return it }
+            }
+
+            // Self-heal legacy backups where only 1 peer exists and sent/received messages were saved
+            // under an orphaned MAC address, 8-hex BLE key, or rotated deviceId alias.
+            if (canonicalPeers.size == 1 && (effectiveIsFromMe || macRegex.matches(rawPeerKey) || instanceHexRegex.matches(rawPeerKey))) {
+                return canonicalPeers.first().peerId
+            }
+
+            return rawPeerKey
+        }
+
+        // Normalize every message's peerKey, explicit isFromMe/isOutgoing, and remapped local senderId
+        val dedupedMessages = LinkedHashMap<String, ChatMessageEntity>(messages.size)
+        for (msg in messages) {
+            val effectiveIsFromMe = msg.isFromMe || msg.isOutgoing
+            val resolvedPeerKey = resolveCanonicalPeerKey(msg, effectiveIsFromMe)
+            val resolvedSenderId = if (effectiveIsFromMe) {
+                val rawSender = msg.senderId.trim()
+                when {
+                    cleanLocalDeviceId != null &&
+                        rawSender.startsWith("dev_", ignoreCase = true) &&
+                        !rawSender.equals(cleanLocalDeviceId, ignoreCase = true) -> cleanLocalDeviceId
+                    rawSender.isEmpty() -> cleanLocalDeviceId ?: "user"
+                    else -> rawSender
+                }
+            } else {
+                msg.senderId.trim().ifEmpty { resolvedPeerKey }
+            }
+
+            val normalizedEntity = msg.copy(
+                peerKey = resolvedPeerKey,
+                senderId = resolvedSenderId,
+                isOutgoing = effectiveIsFromMe,
+                isFromMe = effectiveIsFromMe
+            )
+
+            val existing = dedupedMessages[normalizedEntity.id]
+            if (existing == null) {
+                dedupedMessages[normalizedEntity.id] = normalizedEntity
+            } else {
+                val existingRank = deliveryRank(existing.deliveryStatus)
+                val incomingRank = deliveryRank(normalizedEntity.deliveryStatus)
+                val incomingHasBetterPhoto = !normalizedEntity.photoLocalFilePath.isNullOrBlank() &&
+                    existing.photoLocalFilePath.isNullOrBlank()
+                val base = if (incomingHasBetterPhoto || incomingRank > existingRank) normalizedEntity else existing
+                val mergedIsFromMe = existing.isFromMe || existing.isOutgoing ||
+                    normalizedEntity.isFromMe || normalizedEntity.isOutgoing
+                dedupedMessages[normalizedEntity.id] = base.copy(
+                    peerKey = normalizedEntity.peerKey,
+                    isOutgoing = mergedIsFromMe,
+                    isFromMe = mergedIsFromMe,
+                    deliveryStatus = if (incomingRank > existingRank) normalizedEntity.deliveryStatus else existing.deliveryStatus,
+                    deliveredAtMillis = existing.deliveredAtMillis ?: normalizedEntity.deliveredAtMillis,
+                    seenAtMillis = existing.seenAtMillis ?: normalizedEntity.seenAtMillis,
+                    photoLocalFilePath = existing.photoLocalFilePath?.takeIf { it.isNotBlank() }
+                        ?: normalizedEntity.photoLocalFilePath
+                )
+            }
+        }
+
+        val sortedMessages = dedupedMessages.values.sortedBy { it.timestampMillis }
+        val mergedConversations = sortedMessages
+            .map { it.peerKey.trim().lowercase() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .size
+        val sentCount = sortedMessages.count { it.isFromMe || it.isOutgoing }
+        val receivedCount = sortedMessages.size - sentCount
+
+        return NormalizedBackupData(
+            peers = canonicalPeers.sortedByDescending { it.lastInteractionMillis },
+            messages = sortedMessages,
+            aliasGroups = aliasGroups,
+            mergedConversations = mergedConversations,
+            sentCount = sentCount,
+            receivedCount = receivedCount
+        )
+    }
+}
 
 /**
  * Coordinates end-to-end encrypted chat history & photo media backups to the Layover backend,
@@ -480,15 +847,12 @@ class LayoverBackupManager(
                 )
 
                 val peerEntities = snapshot.peers.map { it.toEntity() }
-                if (peerEntities.isNotEmpty()) {
-                    database.knownPeerDao().upsertPeers(peerEntities)
-                }
 
                 val photosDir = File(appContext.filesDir, PHOTOS_DIR_NAME).apply {
                     if (!exists()) mkdirs()
                 }
                 var mediaRestoredCount = 0
-                val restoredMessages = ArrayList<ChatMessageEntity>(snapshot.messages.size)
+                val rawRestoredMessages = ArrayList<ChatMessageEntity>(snapshot.messages.size)
 
                 for (record in snapshot.messages) {
                     val safeFileId = BackupSnapshotCodec.sanitizeMediaFileId(record.mediaFileId)
@@ -543,7 +907,7 @@ class LayoverBackupManager(
                             }
                         }
 
-                        restoredMessages.add(
+                        rawRestoredMessages.add(
                             record.toEntity(
                                 resolvedLocalPhotoPath = localPath,
                                 resolvedPhotoState = resolvedState,
@@ -551,12 +915,25 @@ class LayoverBackupManager(
                             )
                         )
                     } else {
-                        restoredMessages.add(record.toEntity())
+                        rawRestoredMessages.add(record.toEntity())
                     }
                 }
 
-                if (restoredMessages.isNotEmpty()) {
-                    database.chatMessageDao().upsertMessages(restoredMessages)
+                // Normalize & merge peers/messages sharing the same onlineId or alias into single canonical conversations
+                val currentLocalDeviceId = prefs.getString("device_id", null)?.trim()?.takeIf { it.isNotEmpty() }
+                val normalized = BackupSnapshotNormalizer.normalize(
+                    peers = peerEntities,
+                    messages = rawRestoredMessages,
+                    currentLocalDeviceId = currentLocalDeviceId
+                )
+                normalized.aliasGroups.forEach { group ->
+                    PeerAliasRegistry.linkAliases(group)
+                }
+                if (normalized.peers.isNotEmpty()) {
+                    database.knownPeerDao().upsertPeers(normalized.peers)
+                }
+                if (normalized.messages.isNotEmpty()) {
+                    database.chatMessageDao().upsertMessages(normalized.messages)
                 }
 
                 val restoredBackupAt = remoteBackup.updatedAtMillis ?: System.currentTimeMillis()
@@ -571,13 +948,17 @@ class LayoverBackupManager(
                 onLastBackupAtUpdated(restoredBackupAt)
 
                 LayoverFileLogger.log(
-                    "BackupManager: restored backup on OTP login: peers=${peerEntities.size}, " +
-                        "messages=${restoredMessages.size}, media=$mediaRestoredCount"
+                    "BackupManager: restored backup on OTP login: peers=${normalized.peers.size} " +
+                        "(rawPeers=${peerEntities.size}), restoredMessages=${normalized.messages.size} " +
+                        "(rawMessages=${rawRestoredMessages.size}, sentCount=${normalized.sentCount}, " +
+                        "receivedCount=${normalized.receivedCount}), mergedConversations=${normalized.mergedConversations}, " +
+                        "media=$mediaRestoredCount"
                 )
                 BackupRestoreOutcome(
                     restoredFromServer = true,
-                    peersRestored = peerEntities.size,
-                    messagesRestored = restoredMessages.size,
+                    peersRestored = normalized.peers.size,
+                    messagesRestored = normalized.messages.size,
+                    mergedConversations = normalized.mergedConversations,
                     mediaRestored = mediaRestoredCount,
                     lastBackupAtMillis = restoredBackupAt
                 )
@@ -676,15 +1057,12 @@ class LayoverBackupManager(
                 )
 
                 val peerEntities = snapshot.peers.map { it.toEntity() }
-                if (peerEntities.isNotEmpty()) {
-                    database.knownPeerDao().upsertPeers(peerEntities)
-                }
 
                 val photosDir = File(appContext.filesDir, PHOTOS_DIR_NAME).apply {
                     if (!exists()) mkdirs()
                 }
                 var mediaRestoredCount = 0
-                val restoredMessages = ArrayList<ChatMessageEntity>(snapshot.messages.size)
+                val rawRestoredMessages = ArrayList<ChatMessageEntity>(snapshot.messages.size)
 
                 for (record in snapshot.messages) {
                     val safeFileId = BackupSnapshotCodec.sanitizeMediaFileId(record.mediaFileId)
@@ -739,7 +1117,7 @@ class LayoverBackupManager(
                             }
                         }
 
-                        restoredMessages.add(
+                        rawRestoredMessages.add(
                             record.toEntity(
                                 resolvedLocalPhotoPath = localPath,
                                 resolvedPhotoState = resolvedState,
@@ -747,12 +1125,24 @@ class LayoverBackupManager(
                             )
                         )
                     } else {
-                        restoredMessages.add(record.toEntity())
+                        rawRestoredMessages.add(record.toEntity())
                     }
                 }
 
-                if (restoredMessages.isNotEmpty()) {
-                    database.chatMessageDao().upsertMessages(restoredMessages)
+                val currentLocalDeviceId = prefs.getString("device_id", null)?.trim()?.takeIf { it.isNotEmpty() }
+                val normalized = BackupSnapshotNormalizer.normalize(
+                    peers = peerEntities,
+                    messages = rawRestoredMessages,
+                    currentLocalDeviceId = currentLocalDeviceId
+                )
+                normalized.aliasGroups.forEach { group ->
+                    PeerAliasRegistry.linkAliases(group)
+                }
+                if (normalized.peers.isNotEmpty()) {
+                    database.knownPeerDao().upsertPeers(normalized.peers)
+                }
+                if (normalized.messages.isNotEmpty()) {
+                    database.chatMessageDao().upsertMessages(normalized.messages)
                 }
 
                 val restoredBackupAt = remoteBackup.updatedAtMillis ?: System.currentTimeMillis()
@@ -765,13 +1155,16 @@ class LayoverBackupManager(
                 onLastBackupAtUpdated(restoredBackupAt)
 
                 LayoverFileLogger.log(
-                    "BackupManager: restored backup on login: peers=${peerEntities.size}, " +
-                        "messages=${restoredMessages.size}, media=$mediaRestoredCount"
+                    "BackupManager: restored backup on login: peers=${normalized.peers.size} " +
+                        "(rawPeers=${peerEntities.size}), messages=${normalized.messages.size} " +
+                        "(sentCount=${normalized.sentCount}, receivedCount=${normalized.receivedCount}), " +
+                        "mergedConversations=${normalized.mergedConversations}, media=$mediaRestoredCount"
                 )
                 BackupRestoreOutcome(
                     restoredFromServer = true,
-                    peersRestored = peerEntities.size,
-                    messagesRestored = restoredMessages.size,
+                    peersRestored = normalized.peers.size,
+                    messagesRestored = normalized.messages.size,
+                    mergedConversations = normalized.mergedConversations,
                     mediaRestored = mediaRestoredCount,
                     lastBackupAtMillis = restoredBackupAt
                 )
@@ -809,8 +1202,19 @@ class LayoverBackupManager(
                     "Stored backup encryption key is corrupted."
                 }
 
-                val peers = database.knownPeerDao().getAllPeers()
-                val messages = database.chatMessageDao().getAllMessages()
+                val rawPeers = database.knownPeerDao().getAllPeers()
+                val rawMessages = database.chatMessageDao().getAllMessages()
+                val currentLocalDeviceId = prefs.getString("device_id", null)?.trim()?.takeIf { it.isNotEmpty() }
+                // Canonicalize peers and both sent & received messages BEFORE export (while live
+                // PeerAliasRegistry MAC/deviceId links are still populated in memory) so exported
+                // snapshots never split sent/received messages across alias buckets.
+                val normalizedForExport = BackupSnapshotNormalizer.normalize(
+                    peers = rawPeers,
+                    messages = rawMessages,
+                    currentLocalDeviceId = currentLocalDeviceId
+                )
+                val peers = normalizedForExport.peers
+                val messages = normalizedForExport.messages
 
                 val photosDirCanonical = runCatching {
                     File(appContext.filesDir, PHOTOS_DIR_NAME).canonicalFile
@@ -886,8 +1290,11 @@ class LayoverBackupManager(
                 onLastBackupAtUpdated(updatedAtMillis)
 
                 LayoverFileLogger.log(
-                    "BackupManager: chat & media backup succeeded: peers=${peers.size}, " +
-                        "messages=${messages.size}, newMedia=$newlyUploadedMediaCount, updatedAt=$updatedAtMillis"
+                    "BackupManager: chat & media backup succeeded: peers=${peers.size} " +
+                        "(rawPeers=${rawPeers.size}), conversations=${normalizedForExport.mergedConversations}, " +
+                        "totalRoomMessages=${rawMessages.size}, exportedMessages=${messageRecords.size} " +
+                        "(sentCount=${normalizedForExport.sentCount}, receivedCount=${normalizedForExport.receivedCount}), " +
+                        "newMedia=$newlyUploadedMediaCount, updatedAt=$updatedAtMillis"
                 )
                 updatedAtMillis
             }.onFailure { err ->

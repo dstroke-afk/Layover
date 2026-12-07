@@ -2,7 +2,7 @@
 # sdk.dir=/path/to/Android/Sdk
 
 # WebSocket signaling server endpoint (Cloudflare Quick Tunnel hostname may change on restart)
-layover.signaling.url=wss://animals-hawaiian-hosts-usr.trycloudflare.com
+layover.signaling.url=wss://providers-carbon-crimes-operation.trycloudflare.com
 
 # WebRTC ICE Servers (STUN + Metered Open Relay TURN)
 layover.ice.stun.url=stun:stun.l.google.com:19302

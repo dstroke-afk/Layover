@@ -16,12 +16,12 @@ class LayoverAuthAndLookupTest {
     @Test
     fun signalingUrlToHttpBaseUrl_convertsWssAndWsAndTrimsTrailingSlash() {
         assertEquals(
-            "https://animals-hawaiian-hosts-usr.trycloudflare.com",
-            signalingUrlToHttpBaseUrl("wss://animals-hawaiian-hosts-usr.trycloudflare.com")
+            "https://providers-carbon-crimes-operation.trycloudflare.com",
+            signalingUrlToHttpBaseUrl("wss://providers-carbon-crimes-operation.trycloudflare.com")
         )
         assertEquals(
-            "https://animals-hawaiian-hosts-usr.trycloudflare.com",
-            signalingUrlToHttpBaseUrl("  WSS://animals-hawaiian-hosts-usr.trycloudflare.com///  ")
+            "https://providers-carbon-crimes-operation.trycloudflare.com",
+            signalingUrlToHttpBaseUrl("  WSS://providers-carbon-crimes-operation.trycloudflare.com///  ")
         )
         assertEquals(
             "http://192.168.1.10:8095",

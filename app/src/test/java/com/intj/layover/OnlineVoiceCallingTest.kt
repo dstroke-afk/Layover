@@ -1,5 +1,6 @@
 package com.intj.layover
 
+import com.intj.layover.ble.LayoverAppRuntime
 import com.intj.layover.calling.DialTargetValidationResult
 import com.intj.layover.calling.IceCandidateBuffer
 import com.intj.layover.calling.OnlineIdentity
@@ -172,7 +173,7 @@ class OnlineVoiceCallingTest {
         )
 
         val initialIdentity = OnlineIdentity("BalajiE", "balajie_111111", "PUB_KEY_1")
-        client.connect("wss://animals-hawaiian-hosts-usr.trycloudflare.com", initialIdentity)
+        client.connect("wss://providers-carbon-crimes-operation.trycloudflare.com", initialIdentity)
 
         val socket = fakeFactory.lastSocket
         assertNotNull(socket)
@@ -230,7 +231,7 @@ class OnlineVoiceCallingTest {
             }
         )
 
-        client.connect("wss://animals-hawaiian-hosts-usr.trycloudflare.com", OnlineIdentity("BalajiE", "balajie_100001", "PUB"))
+        client.connect("wss://providers-carbon-crimes-operation.trycloudflare.com", OnlineIdentity("BalajiE", "balajie_100001", "PUB"))
         val socket = fakeFactory.lastSocket!!
         fakeFactory.lastCallbacks!!.onOpen(socket)
 
@@ -261,7 +262,7 @@ class OnlineVoiceCallingTest {
         )
 
         val identity = OnlineIdentity("BalajiE", "balajie_948120", "PUB")
-        client.connect("wss://animals-hawaiian-hosts-usr.trycloudflare.com", identity)
+        client.connect("wss://providers-carbon-crimes-operation.trycloudflare.com", identity)
         val firstSocket = fakeFactory.lastSocket!!
         fakeFactory.lastCallbacks!!.onOpen(firstSocket)
         fakeFactory.lastCallbacks!!.onMessage(
@@ -282,6 +283,130 @@ class OnlineVoiceCallingTest {
         fakeFactory.lastCallbacks!!.onOpen(secondSocket)
         assertEquals(1, secondSocket.sentFrames.size)
         assertEquals("REGISTER", JSONObject(secondSocket.sentFrames[0]).getString("type"))
+    }
+
+    @Test
+    fun websocketNetworkSwitch_forceClosesStaleSocketAndImmediatelyReRegisters() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = TestScope(dispatcher)
+        val fakeFactory = FakeSocketFactory()
+
+        val client = SignalingWebSocketClient(
+            scope = scope,
+            socketFactory = fakeFactory,
+            onKeyCollision = { null }
+        )
+
+        val identity = OnlineIdentity("BalajiE", "balajie_948120", "PUB")
+        client.connect("wss://providers-carbon-crimes-operation.trycloudflare.com", identity)
+        val wifiSocket = fakeFactory.lastSocket!!
+        fakeFactory.lastCallbacks!!.onOpen(wifiSocket)
+        fakeFactory.lastCallbacks!!.onMessage(
+            wifiSocket,
+            """{"type":"REGISTER_RESULT","ok":true,"online_key":"balajie_948120"}"""
+        )
+        assertTrue(client.isRegistered())
+
+        // Record initial Wi-Fi network
+        client.onNetworkEvent(
+            networkHandle = 101L,
+            transportSignature = "WIFI|v=true",
+            reason = "onAvailable",
+            nowMillis = 10_000L
+        )
+        assertEquals(1, fakeFactory.openCount)
+
+        // Switch from Wi-Fi to Mobile Data while old socket still appears Registered
+        client.onNetworkEvent(
+            networkHandle = 202L,
+            transportSignature = "CELLULAR|v=true",
+            reason = "onCapabilitiesChanged",
+            nowMillis = 15_000L
+        )
+        assertTrue("Stale Wi-Fi socket must be force-closed on network switch", wifiSocket.closed)
+        assertEquals(2, fakeFactory.openCount)
+
+        val cellularSocket = fakeFactory.lastSocket!!
+        fakeFactory.lastCallbacks!!.onOpen(cellularSocket)
+        assertEquals(1, cellularSocket.sentFrames.size)
+        assertEquals("REGISTER", JSONObject(cellularSocket.sentFrames[0]).getString("type"))
+    }
+
+    @Test
+    fun backgroundServiceEligibility_staysTrueWithBluetoothOffWhenLoggedIn() {
+        // Logged in with online session -> stays eligible even when Bluetooth is OFF (isBleDiscoveryEligible = false)
+        assertTrue(
+            LayoverAppRuntime.evaluateBackgroundListeningEligibility(
+                isSetupComplete = true,
+                hasValidOnlineSession = true,
+                isBleDiscoveryEligible = false
+            )
+        )
+        // Logged out -> must NOT stay eligible
+        assertFalse(
+            LayoverAppRuntime.evaluateBackgroundListeningEligibility(
+                isSetupComplete = false,
+                hasValidOnlineSession = true,
+                isBleDiscoveryEligible = true
+            )
+        )
+        // Logged in without online session yet, BLE active -> still eligible
+        assertTrue(
+            LayoverAppRuntime.evaluateBackgroundListeningEligibility(
+                isSetupComplete = true,
+                hasValidOnlineSession = false,
+                isBleDiscoveryEligible = true
+            )
+        )
+        // Logged in with neither online session nor BLE -> not eligible
+        assertFalse(
+            LayoverAppRuntime.evaluateBackgroundListeningEligibility(
+                isSetupComplete = true,
+                hasValidOnlineSession = false,
+                isBleDiscoveryEligible = false
+            )
+        )
+    }
+
+    @Test
+    fun websocketKeepalive_sendsPeriodicPingAndReconnectsIfPongMissed() = runTest {
+        val fakeFactory = FakeSocketFactory()
+        val client = SignalingWebSocketClient(
+            scope = backgroundScope,
+            socketFactory = fakeFactory,
+            onKeyCollision = { null },
+            keepaliveIntervalMs = 5_000L
+        )
+
+        val identity = OnlineIdentity("BalajiE", "balajie_948120", "PUB")
+        client.connect("wss://providers-carbon-crimes-operation.trycloudflare.com", identity)
+        val firstSocket = fakeFactory.lastSocket!!
+        fakeFactory.lastCallbacks!!.onOpen(firstSocket)
+        fakeFactory.lastCallbacks!!.onMessage(
+            firstSocket,
+            """{"type":"REGISTER_RESULT","ok":true,"online_key":"balajie_948120"}"""
+        )
+        assertTrue(client.isRegistered())
+        assertEquals(1, firstSocket.sentFrames.size)
+
+        // First keepalive interval sends PING
+        advanceTimeBy(5_001L)
+        assertEquals(2, firstSocket.sentFrames.size)
+        assertEquals("PING", JSONObject(firstSocket.sentFrames[1]).getString("type"))
+
+        // Server responds PONG -> socket remains healthy
+        fakeFactory.lastCallbacks!!.onMessage(firstSocket, """{"type":"PONG"}""")
+        advanceTimeBy(5_000L)
+        assertEquals(3, firstSocket.sentFrames.size)
+        assertEquals("PING", JSONObject(firstSocket.sentFrames[2]).getString("type"))
+        assertEquals(1, fakeFactory.openCount)
+
+        // No PONG arrives before the next keepalive tick -> stale socket is force-closed & reconnected
+        advanceTimeBy(5_000L)
+        assertTrue("Stale socket without PONG must be closed", firstSocket.closed)
+        assertEquals(2, fakeFactory.openCount)
+
+        client.disconnect()
     }
 
     @Test
@@ -363,7 +488,7 @@ class OnlineVoiceCallingTest {
     @Test
     fun buildConfigSignalingUrl_usesActiveWssCloudflareTunnel() {
         assertEquals(
-            "wss://animals-hawaiian-hosts-usr.trycloudflare.com",
+            "wss://providers-carbon-crimes-operation.trycloudflare.com",
             BuildConfig.LAYOVER_SIGNALING_URL
         )
         assertTrue(BuildConfig.LAYOVER_SIGNALING_URL.startsWith("wss://"))

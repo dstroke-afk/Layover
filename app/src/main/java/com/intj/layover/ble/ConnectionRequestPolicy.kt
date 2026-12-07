@@ -156,6 +156,13 @@ class OutgoingConnectionDeclineTracker {
 
     @Synchronized
     fun snapshot(): Map<String, Int> = HashMap(declineCountByAlias)
+
+    @Synchronized
+    fun reset() {
+        declineCountByAlias.clear()
+        pendingOutgoingRequestAliases.clear()
+        lastDeclineMsByAlias.clear()
+    }
 }
 
 /**

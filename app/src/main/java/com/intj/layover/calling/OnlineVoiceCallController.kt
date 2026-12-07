@@ -174,7 +174,8 @@ class OnlineVoiceCallController(
             identityManager.regenerateOnKeyCollision(collidedKey)?.also { updated ->
                 onLocalIdentityReady(updated)
             }
-        }
+        },
+        keepaliveIntervalMs = SignalingWebSocketClient.DEFAULT_KEEPALIVE_INTERVAL_MS
     )
 
     private val _uiState = MutableStateFlow(
@@ -481,9 +482,17 @@ class OnlineVoiceCallController(
     fun isSignalingRegistered(): Boolean = signalingClient.isRegistered()
 
     fun disconnectSignaling() {
+        if (_uiState.value.callPhase != VoiceCallPhase.IDLE) {
+            runCatching { hangUp() }
+        }
         signalingClient.disconnect()
-        _uiState.update { it.copy(identity = null) }
-        LayoverFileLogger.log("OnlineVoiceCallController: disconnected signaling WebSocket on logout.")
+        _uiState.update {
+            VoiceCallUiState(
+                signalingUrl = it.signalingUrl,
+                connectionState = SignalingConnectionState.Disconnected
+            )
+        }
+        LayoverFileLogger.log("OnlineVoiceCallController: cleared active call state and disconnected signaling WebSocket on logout.")
     }
 
     fun getLocalOnlineIdentity(): OnlineIdentity? =
@@ -937,6 +946,8 @@ class OnlineVoiceCallController(
                 onOnlineChatEnvelope(event)
             }
 
+            is SignalingEvent.Pong -> Unit
+
             is SignalingEvent.CallInvite -> {
                 val fromKey = event.from.trim().lowercase(Locale.ROOT)
                 val current = _uiState.value
@@ -1167,6 +1178,15 @@ class OnlineVoiceCallController(
             is SignalingEvent.SignalFailed -> {
                 onOnlineSignalFailed(event)
                 val current = _uiState.value
+                val isNonCallEnvelopeFailure = current.callPhase == VoiceCallPhase.IDLE &&
+                    (event.signalType.equals(SignalingTypes.ICE_CANDIDATE, ignoreCase = true) ||
+                        event.signalType.equals(SignalingTypes.CHAT_RELAY, ignoreCase = true))
+                if (isNonCallEnvelopeFailure) {
+                    LayoverFileLogger.log(
+                        "SignalingWS <- non-call envelope SIGNAL_FAILED to=${event.to} reason=${event.reason}"
+                    )
+                    return
+                }
                 val expectedKey = activeRemotePeerKey
                 val matchesActive = expectedKey.isNullOrBlank() ||
                     event.to.equals(expectedKey, ignoreCase = true)

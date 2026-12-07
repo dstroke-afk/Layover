@@ -115,12 +115,15 @@ class SignalingWebSocketClient(
     private val socketFactory: SignalingSocketFactory = OkHttpSignalingSocketFactory(),
     private val onKeyCollision: suspend (collidedKey: String) -> OnlineIdentity?,
     private val initialBackoffMs: Long = DEFAULT_INITIAL_BACKOFF_MS,
-    private val maxBackoffMs: Long = DEFAULT_MAX_BACKOFF_MS
+    private val maxBackoffMs: Long = DEFAULT_MAX_BACKOFF_MS,
+    private val keepaliveIntervalMs: Long = 0L
 ) {
     companion object {
         const val MAX_COLLISION_RETRIES = 3
         const val DEFAULT_INITIAL_BACKOFF_MS = 1_000L
         const val DEFAULT_MAX_BACKOFF_MS = 30_000L
+        const val DEFAULT_KEEPALIVE_INTERVAL_MS = 25_000L
+        private const val NETWORK_SWITCH_DEBOUNCE_MS = 1_500L
     }
 
     private val stateLock = Any()
@@ -155,8 +158,34 @@ class SignalingWebSocketClient(
     private var collisionRetriesUsed: Int = 0
 
     private var reconnectJob: Job? = null
+    private var keepaliveJob: Job? = null
+
+    @Volatile
+    private var awaitingPong: Boolean = false
+
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var registeredConnectivityManager: ConnectivityManager? = null
+
+    @Volatile
+    private var activeNetworkHandle: Long? = null
+
+    @Volatile
+    private var activeTransportSignature: String? = null
+
+    @Volatile
+    private var lastForcedNetworkReconnectMs: Long = 0L
+
+    private fun buildTransportSignature(caps: NetworkCapabilities?): String? {
+        if (caps == null) return null
+        val transports = buildList {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) add("WIFI")
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) add("CELLULAR")
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) add("ETHERNET")
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) add("VPN")
+        }.joinToString("+").ifEmpty { "OTHER" }
+        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        return "$transports|v=$validated"
+    }
 
     fun attachNetworkMonitor(context: Context) {
         if (networkCallback != null) return
@@ -167,12 +196,42 @@ class SignalingWebSocketClient(
             .build()
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                logInfo("SignalingWS: network available; checking WebSocket state")
-                onNetworkChanged()
+                val handle = network.networkHandle
+                val sig = runCatching { buildTransportSignature(cm.getNetworkCapabilities(network)) }.getOrNull()
+                logInfo("SignalingWS: network available (net=$handle, transport=${sig ?: "unknown"})")
+                onNetworkEvent(networkHandle = handle, transportSignature = sig, reason = "onAvailable")
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                if (!networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
+                val handle = network.networkHandle
+                val sig = buildTransportSignature(networkCapabilities)
+                onNetworkEvent(networkHandle = handle, transportSignature = sig, reason = "onCapabilitiesChanged")
             }
 
             override fun onLost(network: Network) {
-                logInfo("SignalingWS: active network lost")
+                val handle = network.networkHandle
+                logInfo("SignalingWS: active network lost (net=$handle)")
+                val lostActiveNetwork: Boolean
+                synchronized(stateLock) {
+                    lostActiveNetwork = activeNetworkHandle == null || activeNetworkHandle == handle
+                    if (activeNetworkHandle == handle) {
+                        activeNetworkHandle = null
+                        activeTransportSignature = null
+                    }
+                }
+                if (lostActiveNetwork && shouldStayConnected) {
+                    val staleSocket: SignalingSocket?
+                    synchronized(stateLock) {
+                        keepaliveJob?.cancel()
+                        keepaliveJob = null
+                        awaitingPong = false
+                        staleSocket = activeSocket
+                        activeSocket = null
+                    }
+                    runCatching { staleSocket?.cancel() }
+                    scheduleReconnectIfWanted("Active network lost")
+                }
             }
         }
         runCatching {
@@ -269,16 +328,68 @@ class SignalingWebSocketClient(
         }
     }
 
-    fun onNetworkChanged() {
+    internal fun onNetworkEvent(
+        networkHandle: Long?,
+        transportSignature: String?,
+        reason: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        if (!shouldStayConnected) return
+        val urlReady: Boolean
+        val identityReady: Boolean
+        val switchedNetwork: Boolean
+        val needsReconnect: Boolean
+
+        synchronized(stateLock) {
+            urlReady = activeUrl.isNotBlank()
+            identityReady = activeIdentity != null
+            val prevHandle = activeNetworkHandle
+            val prevSig = activeTransportSignature
+            val handleChanged = networkHandle != null && prevHandle != null && networkHandle != prevHandle
+            val sigChanged = transportSignature != null && prevSig != null && transportSignature != prevSig
+            switchedNetwork = handleChanged || sigChanged
+
+            if (networkHandle != null) activeNetworkHandle = networkHandle
+            if (transportSignature != null) activeTransportSignature = transportSignature
+
+            val state = _connectionState.value
+            val isUnhealthy = state is SignalingConnectionState.Reconnecting ||
+                state is SignalingConnectionState.Disconnected ||
+                state is SignalingConnectionState.Error ||
+                activeSocket == null
+
+            val withinDebounce = (nowMillis - lastForcedNetworkReconnectMs) < NETWORK_SWITCH_DEBOUNCE_MS
+            needsReconnect = if (switchedNetwork) {
+                !withinDebounce || isUnhealthy
+            } else {
+                isUnhealthy
+            }
+            if (needsReconnect && urlReady && identityReady) {
+                lastForcedNetworkReconnectMs = nowMillis
+            }
+        }
+
+        if (needsReconnect && urlReady && identityReady) {
+            logInfo(
+                "SignalingWS: network reconnect triggered ($reason, switched=$switchedNetwork, " +
+                    "net=$networkHandle, transport=${transportSignature ?: "unknown"})"
+            )
+            reconnectAttempt = 0
+            openSocketInternal(resetOldSocket = true, forceCancelOldSocket = switchedNetwork)
+        }
+    }
+
+    fun onNetworkChanged(forceResetStaleSocket: Boolean = false) {
         if (!shouldStayConnected) return
         val state = _connectionState.value
-        val shouldRetryNow = state is SignalingConnectionState.Reconnecting ||
+        val shouldRetryNow = forceResetStaleSocket ||
+            state is SignalingConnectionState.Reconnecting ||
             state is SignalingConnectionState.Disconnected ||
             state is SignalingConnectionState.Error ||
             activeSocket == null
         if (shouldRetryNow && activeUrl.isNotBlank() && activeIdentity != null) {
             reconnectAttempt = 0
-            openSocketInternal(resetOldSocket = true)
+            openSocketInternal(resetOldSocket = true, forceCancelOldSocket = forceResetStaleSocket)
         }
     }
 
@@ -288,6 +399,9 @@ class SignalingWebSocketClient(
             shouldStayConnected = false
             reconnectJob?.cancel()
             reconnectJob = null
+            keepaliveJob?.cancel()
+            keepaliveJob = null
+            awaitingPong = false
             socketToClose = activeSocket
             activeSocket = null
         }
@@ -302,7 +416,10 @@ class SignalingWebSocketClient(
 
     fun isRegistered(): Boolean = _connectionState.value is SignalingConnectionState.Registered
 
-    private fun openSocketInternal(resetOldSocket: Boolean) {
+    private fun openSocketInternal(
+        resetOldSocket: Boolean,
+        forceCancelOldSocket: Boolean = false
+    ) {
         val urlSnapshot: String
         val identitySnapshot: OnlineIdentity
         var oldSocket: SignalingSocket? = null
@@ -313,6 +430,9 @@ class SignalingWebSocketClient(
             identitySnapshot = activeIdentity ?: return
             reconnectJob?.cancel()
             reconnectJob = null
+            keepaliveJob?.cancel()
+            keepaliveJob = null
+            awaitingPong = false
             if (resetOldSocket) {
                 oldSocket = activeSocket
                 activeSocket = null
@@ -320,7 +440,13 @@ class SignalingWebSocketClient(
         }
 
         if (oldSocket != null) {
-            runCatching { oldSocket?.close(1000, "Reconnecting") }
+            runCatching {
+                if (forceCancelOldSocket) {
+                    oldSocket?.cancel()
+                } else {
+                    oldSocket?.close(1000, "Reconnecting")
+                }
+            }
         }
 
         _connectionState.value = SignalingConnectionState.Connecting
@@ -350,7 +476,12 @@ class SignalingWebSocketClient(
                     if (activeSocket !== socket) return
                     logInfo("SignalingWS: closed code=$code reason=$reason")
                     synchronized(stateLock) {
-                        if (activeSocket === socket) activeSocket = null
+                        if (activeSocket === socket) {
+                            keepaliveJob?.cancel()
+                            keepaliveJob = null
+                            awaitingPong = false
+                            activeSocket = null
+                        }
                     }
                     scheduleReconnectIfWanted("Connection closed ($code)")
                 }
@@ -359,7 +490,12 @@ class SignalingWebSocketClient(
                     if (activeSocket !== socket) return
                     logInfo("SignalingWS: failure=$errorMessage")
                     synchronized(stateLock) {
-                        if (activeSocket === socket) activeSocket = null
+                        if (activeSocket === socket) {
+                            keepaliveJob?.cancel()
+                            keepaliveJob = null
+                            awaitingPong = false
+                            activeSocket = null
+                        }
                     }
                     scheduleReconnectIfWanted(errorMessage)
                 }
@@ -396,9 +532,15 @@ class SignalingWebSocketClient(
     }
 
     private fun handleIncomingText(socket: SignalingSocket, text: String) {
+        // Any inbound frame proves the socket is alive
+        awaitingPong = false
         val event = SignalingJsonCodec.parseIncoming(text)
         if (event == null) {
             logInfo("SignalingWS <- ignored unrecognized frame: ${text.take(160)}")
+            return
+        }
+
+        if (event is SignalingEvent.Pong) {
             return
         }
 
@@ -409,6 +551,7 @@ class SignalingWebSocketClient(
                     val confirmedKey = event.onlineKey ?: activeIdentity?.onlineKey.orEmpty()
                     _connectionState.value = SignalingConnectionState.Registered(confirmedKey)
                     logInfo("SignalingWS <- REGISTER_RESULT ok=true")
+                    startKeepaliveLoop(socket)
                 } else if (event.isKeyCollision) {
                     handleKeyCollision(socket)
                 } else {
@@ -428,6 +571,33 @@ class SignalingWebSocketClient(
         }
 
         _events.tryEmit(event)
+    }
+
+    private fun startKeepaliveLoop(socket: SignalingSocket) {
+        val intervalMs = keepaliveIntervalMs
+        if (intervalMs <= 0L) return
+        synchronized(stateLock) {
+            keepaliveJob?.cancel()
+            awaitingPong = false
+            keepaliveJob = scope.launch {
+                while (shouldStayConnected && activeSocket === socket && isRegistered()) {
+                    delay(intervalMs)
+                    if (!shouldStayConnected || activeSocket !== socket || !isRegistered()) break
+                    if (awaitingPong) {
+                        logInfo("SignalingWS: keepalive PONG missed; forcing reconnect")
+                        openSocketInternal(resetOldSocket = true, forceCancelOldSocket = true)
+                        break
+                    }
+                    awaitingPong = true
+                    val sent = runCatching { socket.send(SignalingJsonCodec.encodePing()) }.getOrDefault(false)
+                    if (!sent) {
+                        logInfo("SignalingWS: keepalive PING send failed; forcing reconnect")
+                        openSocketInternal(resetOldSocket = true, forceCancelOldSocket = true)
+                        break
+                    }
+                }
+            }
+        }
     }
 
     private fun handleKeyCollision(socket: SignalingSocket) {

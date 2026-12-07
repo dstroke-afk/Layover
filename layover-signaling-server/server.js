@@ -27,6 +27,7 @@ const MEDIA_ROOT = process.env.MEDIA_ROOT || "/home/balaji/layover-media";
 const JWT_SECRET = process.env.JWT_SECRET || "layover-dev-jwt-secret-change-me";
 const JWT_EXPIRES_IN = "30d";
 const WS_HEARTBEAT_INTERVAL_MS = 25_000;
+const PENDING_ENVELOPE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const OTP_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const SMTP_HOST = (process.env.SMTP_HOST || "").trim();
 const SMTP_PORT = Number(process.env.SMTP_PORT || 587);
@@ -64,6 +65,7 @@ let mongoClient = null;
 let db = null;
 let usersCol = null;
 let emailOtpsCol = null;
+let pendingEnvelopesCol = null;
 let chatBackupsCol = null;
 let mediaMetaCol = null;
 let mongoConnected = false;
@@ -77,6 +79,7 @@ async function connectMongo() {
     db = mongoClient.db(MONGO_DB);
     usersCol = db.collection("users");
     emailOtpsCol = db.collection("email_otps");
+    pendingEnvelopesCol = db.collection("pending_envelopes");
     chatBackupsCol = db.collection("chat_backups");
     mediaMetaCol = db.collection("media_meta");
 
@@ -85,6 +88,8 @@ async function connectMongo() {
       usersCol.createIndex({ email: 1 }, { unique: true, sparse: true }),
       emailOtpsCol.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
       emailOtpsCol.createIndex({ email: 1, purpose: 1 }),
+      pendingEnvelopesCol.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
+      pendingEnvelopesCol.createIndex({ toOnlineId: 1, createdAt: 1 }),
       chatBackupsCol.createIndex({ onlineId: 1 }, { unique: true }),
       mediaMetaCol.createIndex({ onlineId: 1, fileId: 1 }, { unique: true }),
     ]);
@@ -1369,6 +1374,118 @@ app.use((err, _req, res, _next) => {
 // ---------------------------------------------------------------------------
 // HTTP Server + WebSocket Signaling Relay
 // ---------------------------------------------------------------------------
+const ONLINE_CHAT_CARRIER_PREFIX = "layover-chat-v1:";
+const ONLINE_CHAT_CARRIER_SDP_MID = "layover-chat-v1";
+
+function extractOnlineChatEnvelopeInfo(msg) {
+  if (!msg || typeof msg !== "object") {
+    return { isChatEnvelope: false, kind: null };
+  }
+  const type = typeof msg.type === "string" ? msg.type.trim().toUpperCase() : "";
+  if (type === "CHAT_RELAY") {
+    const kind =
+      typeof msg.kind === "string" && msg.kind.trim()
+        ? msg.kind.trim().toUpperCase()
+        : "CHAT_RELAY";
+    return { isChatEnvelope: true, kind };
+  }
+  if (type === "ICE_CANDIDATE") {
+    const nested =
+      msg.candidate && typeof msg.candidate === "object" ? msg.candidate : null;
+    const sdpMid =
+      typeof msg.sdpMid === "string"
+        ? msg.sdpMid.trim()
+        : nested && typeof nested.sdpMid === "string"
+          ? nested.sdpMid.trim()
+          : "";
+    const candidateStr =
+      typeof msg.candidate === "string"
+        ? msg.candidate
+        : nested && typeof nested.candidate === "string"
+          ? nested.candidate
+          : "";
+    if (
+      sdpMid === ONLINE_CHAT_CARRIER_SDP_MID ||
+      candidateStr.startsWith(ONLINE_CHAT_CARRIER_PREFIX)
+    ) {
+      let decodedKind = "CHAT_ENVELOPE";
+      if (candidateStr.startsWith(ONLINE_CHAT_CARRIER_PREFIX)) {
+        try {
+          const b64 = candidateStr.slice(ONLINE_CHAT_CARRIER_PREFIX.length);
+          const rawJson = Buffer.from(b64, "base64url").toString("utf8");
+          const parsed = JSON.parse(rawJson);
+          if (parsed && typeof parsed.kind === "string" && parsed.kind.trim()) {
+            decodedKind = parsed.kind.trim().toUpperCase();
+          }
+        } catch {
+          // keep default decodedKind
+        }
+      }
+      return { isChatEnvelope: true, kind: decodedKind };
+    }
+  }
+  return { isChatEnvelope: false, kind: null };
+}
+
+async function queueOfflineOnlineChatEnvelope({ toOnlineId, cleanTarget, fromOnlineId, payload, kind }) {
+  if (!mongoConnected || !pendingEnvelopesCol) {
+    console.warn(
+      `[SIGNALING] cannot queue offline OnlineChatEnvelope (DB unavailable) from=${fromOnlineId} to=${cleanTarget} kind=${kind}`
+    );
+    return;
+  }
+  try {
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + PENDING_ENVELOPE_TTL_MS);
+    await pendingEnvelopesCol.insertOne({
+      toOnlineId,
+      fromOnlineId,
+      payload,
+      createdAt: now,
+      expiresAt,
+    });
+    console.log(
+      `[SIGNALING] queued offline OnlineChatEnvelope from=${fromOnlineId} to=${cleanTarget} kind=${kind}`
+    );
+  } catch (err) {
+    console.error(
+      `[SIGNALING] failed to queue offline OnlineChatEnvelope from=${fromOnlineId} to=${cleanTarget}:`,
+      err
+    );
+  }
+}
+
+async function flushPendingEnvelopesForSocket(ws, normKey, cleanKey) {
+  if (!mongoConnected || !pendingEnvelopesCol) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    const pendingDocs = await pendingEnvelopesCol
+      .find({ toOnlineId: normKey })
+      .sort({ createdAt: 1 })
+      .toArray();
+    if (!pendingDocs.length) return;
+
+    const deliveredIds = [];
+    for (const doc of pendingDocs) {
+      if (ws.readyState !== WebSocket.OPEN) break;
+      if (doc && doc.payload && sendJsonSafe(ws, doc.payload)) {
+        deliveredIds.push(doc._id);
+      }
+    }
+    if (deliveredIds.length > 0) {
+      await pendingEnvelopesCol.deleteMany({ _id: { $in: deliveredIds } });
+      console.log(
+        `[SIGNALING] flushed ${deliveredIds.length} queued OnlineChatEnvelope(s) to=${cleanKey}`
+      );
+    }
+  } catch (err) {
+    console.error(
+      `[SIGNALING] failed to flush queued OnlineChatEnvelopes to=${cleanKey}:`,
+      err
+    );
+  }
+}
+
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server });
 
@@ -1454,6 +1571,7 @@ wss.on("connection", (ws) => {
         online_key: cleanKey,
         onlineKey: cleanKey,
       });
+      void flushPendingEnvelopesForSocket(ws, normKey, cleanKey);
       return;
     }
 
@@ -1476,8 +1594,33 @@ wss.on("connection", (ws) => {
       return;
     }
 
+    const fromKey =
+      typeof msg.from === "string" && msg.from.trim()
+        ? msg.from.trim()
+        : ws.onlineKey || "";
+    const forwarded = {
+      ...msg,
+      from: fromKey,
+    };
+
     const targetWs = clientsByKey.get(normTarget);
     if (!targetWs || targetWs.readyState !== WebSocket.OPEN) {
+      const chatInfo = extractOnlineChatEnvelopeInfo(msg);
+      if (chatInfo.isChatEnvelope) {
+        if (chatInfo.kind === "PEER_PRESENCE") {
+          // Presence heartbeats are ephemeral: drop silently without emitting call SIGNAL_FAILED
+          return;
+        }
+        void queueOfflineOnlineChatEnvelope({
+          toOnlineId: normTarget,
+          cleanTarget,
+          fromOnlineId: fromKey || ws.normalizedKey || "<unknown>",
+          payload: forwarded,
+          kind: chatInfo.kind || "CHAT_ENVELOPE",
+        });
+        return;
+      }
+
       sendJsonSafe(ws, {
         type: "SIGNAL_FAILED",
         to: cleanTarget,
@@ -1487,13 +1630,6 @@ wss.on("connection", (ws) => {
       return;
     }
 
-    const forwarded = {
-      ...msg,
-      from:
-        typeof msg.from === "string" && msg.from.trim()
-          ? msg.from.trim()
-          : ws.onlineKey || "",
-    };
     sendJsonSafe(targetWs, forwarded);
   });
 

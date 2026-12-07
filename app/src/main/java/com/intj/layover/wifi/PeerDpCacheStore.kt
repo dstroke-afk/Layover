@@ -101,6 +101,16 @@ class PeerDpCacheStore(
         }
     }
 
+    fun clearAll() {
+        runCatching {
+            if (cacheDir.exists()) {
+                cacheDir.listFiles()?.forEach { file ->
+                    runCatching { file.deleteRecursively() }
+                }
+            }
+        }
+    }
+
     /**
      * Persists the local user's full-resolution avatar bytes (enforcing the 3 MB cap)
      * and returns `(savedFile, sha256Hex)`.

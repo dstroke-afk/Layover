@@ -5,9 +5,16 @@ import com.intj.layover.backup.BackupMessageRecord
 import com.intj.layover.backup.BackupPeerRecord
 import com.intj.layover.backup.BackupSnapshot
 import com.intj.layover.backup.BackupSnapshotCodec
+import com.intj.layover.backup.BackupSnapshotNormalizer
+import com.intj.layover.ble.LayoverAppRuntime
+import com.intj.layover.ble.LayoverBlePayloadEncoder
+import com.intj.layover.ble.PeerAliasRegistry
 import com.intj.layover.calling.LayoverApiClient
+import com.intj.layover.data.ChatMessageEntity
+import com.intj.layover.data.KnownPeerEntity
 import com.intj.layover.model.ChatMessageType
 import com.intj.layover.model.ConnectionStatus
+import com.intj.layover.model.LayoverUiState
 import com.intj.layover.model.MessageDeliveryStatus
 import com.intj.layover.model.PhotoTransferState
 import com.intj.layover.ui.screens.formatBackupTimestamp
@@ -314,5 +321,402 @@ class LayoverBackupCryptoTest {
             "Last backed up: yesterday at 21:45",
             formatBackupTimestamp(yesterdayBackupCal.timeInMillis, nowMillis = nowCal.timeInMillis, timeZone = tz, locale = Locale.US)
         )
+    }
+
+    @Test
+    fun postLoginRoomRehydration_afterLogoutClear_repopulatesInMemoryMessagesAndPhotos() {
+        // 1. Simulate logout clearing in-memory UI state and alias registry within the same app process
+        PeerAliasRegistry.clear()
+        val loggedOutState = LayoverAppRuntime.buildLoggedOutUiState(
+            current = LayoverUiState(),
+            localDeviceId = "dev_local9999"
+        )
+        assertTrue(loggedOutState.chatMessages.isEmpty())
+        assertTrue(loggedOutState.nearbyPeers.isEmpty())
+
+        // 2. Simulate restored Room entities written by restoreBackupOnOtpLogin()
+        val restoredPeers = listOf(
+            KnownPeerEntity(
+                peerId = "dev_alex1234",
+                displayName = "Alex",
+                handle = "dev_alex1234",
+                gender = "MALE",
+                age = 28,
+                status = ConnectionStatus.ACCEPTED.name,
+                onlineKey = "alex_99",
+                onlinePublicKey = "ALEX_PUB_KEY",
+                lastInteractionMillis = 1_733_560_500_000L
+            ),
+            KnownPeerEntity(
+                peerId = "peer_online_maya_42",
+                displayName = "Maya",
+                handle = "peer_online_maya_42",
+                gender = "FEMALE",
+                age = 25,
+                status = ConnectionStatus.ACCEPTED.name,
+                onlineKey = "maya_42",
+                lastInteractionMillis = 1_733_560_200_000L
+            )
+        )
+        val restoredMessages = listOf(
+            ChatMessageEntity(
+                id = "msg_1",
+                peerKey = "peer_online_alex_99",
+                senderId = "user",
+                text = "Welcome back!",
+                isOutgoing = true,
+                timestampMillis = 1_733_560_100_000L,
+                deliveryStatus = MessageDeliveryStatus.SEEN.name,
+                deliveredAtMillis = 1_733_560_101_000L,
+                seenAtMillis = 1_733_560_102_000L
+            ),
+            ChatMessageEntity(
+                id = "photo_ph_abc123",
+                peerKey = "dev_alex1234",
+                senderId = "dev_alex1234",
+                text = "",
+                isOutgoing = false,
+                timestampMillis = 1_733_560_300_000L,
+                photoTransferId = "ph_abc123",
+                photoFileSizeBytes = 102_400L,
+                photoLocalFilePath = "/data/user/0/com.intj.layover/files/layover_photos/ph_abc123.jpg",
+                photoState = PhotoTransferState.COMPLETED.name,
+                photoMimeType = "image/jpeg",
+                deliveryStatus = MessageDeliveryStatus.DELIVERED.name
+            ),
+            ChatMessageEntity(
+                id = "msg_maya_1",
+                peerKey = "peer_online_maya_42",
+                senderId = "peer_online_maya_42",
+                text = "See you at gate 4!",
+                isOutgoing = false,
+                timestampMillis = 1_733_560_200_000L,
+                deliveryStatus = MessageDeliveryStatus.DELIVERED.name
+            )
+        )
+
+        // 3. Rehydrate in-memory state from restored Room snapshot
+        val rehydrated = LayoverAppRuntime.rehydrateRoomSnapshotIntoMemory(
+            currentChatMessages = loggedOutState.chatMessages,
+            roomPeers = restoredPeers,
+            roomMessages = restoredMessages
+        )
+
+        assertTrue(rehydrated.messagesChanged)
+        assertEquals(2, rehydrated.peerCount)
+        assertEquals(3, rehydrated.messageCount)
+        assertTrue(rehydrated.conversationCount >= 2)
+
+        // Both the message stored under alias "peer_online_alex_99" and the photo stored under "dev_alex1234"
+        // are immediately accessible in the canonical "dev_alex1234" bucket for ChatScreen
+        val alexMessages = rehydrated.mergedChatMessages["dev_alex1234"]
+        assertEquals(2, alexMessages?.size)
+        assertEquals("msg_1", alexMessages?.get(0)?.id)
+        assertEquals(MessageDeliveryStatus.SEEN, alexMessages?.get(0)?.deliveryStatus)
+        assertEquals("photo_ph_abc123", alexMessages?.get(1)?.id)
+        assertEquals(
+            "/data/user/0/com.intj.layover/files/layover_photos/ph_abc123.jpg",
+            alexMessages?.get(1)?.photoAttachment?.localFilePath
+        )
+        assertEquals(PhotoTransferState.COMPLETED, alexMessages?.get(1)?.photoAttachment?.state)
+
+        // Maya's conversation is also populated immediately
+        val mayaMessages = rehydrated.mergedChatMessages["peer_online_maya_42"]
+        assertEquals(1, mayaMessages?.size)
+        assertEquals("See you at gate 4!", mayaMessages?.first()?.text)
+
+        // Aliases were re-linked cleanly after logout cleared PeerAliasRegistry
+        assertTrue(PeerAliasRegistry.resolveAliases("dev_alex1234").contains("peer_online_alex_99"))
+    }
+
+    @Test
+    fun backupRestoreNormalization_mergesSplitDeviceIdConversationsSharingSameOnlineId() {
+        PeerAliasRegistry.clear()
+
+        // Same peer ("alex_99") interacted before reinstall (dev_old1111), over online relay
+        // (peer_online_alex_99), and after reinstall (dev_new2222)
+        val splitPeers = listOf(
+            KnownPeerEntity(
+                peerId = "dev_old1111",
+                displayName = "Alex",
+                handle = "dev_old1111",
+                gender = "MALE",
+                age = 28,
+                status = ConnectionStatus.ACCEPTED.name,
+                onlineKey = "alex_99",
+                lastInteractionMillis = 1_733_550_000_000L
+            ),
+            KnownPeerEntity(
+                peerId = "peer_online_alex_99",
+                displayName = "Alex",
+                handle = "peer_online_alex_99",
+                status = ConnectionStatus.ACCEPTED.name,
+                onlineKey = "ALEX_99",
+                lastInteractionMillis = 1_733_555_000_000L
+            ),
+            KnownPeerEntity(
+                peerId = "dev_new2222",
+                displayName = "Alex",
+                handle = "dev_new2222",
+                gender = "MALE",
+                age = 28,
+                status = ConnectionStatus.ACCEPTED.name,
+                onlineKey = "alex_99",
+                onlinePublicKey = "ALEX_PUB_LATEST",
+                lastInteractionMillis = 1_733_560_000_000L
+            )
+        )
+        val splitMessages = listOf(
+            ChatMessageEntity(
+                id = "msg_before_reinstall",
+                peerKey = "dev_old1111",
+                senderId = "dev_old1111",
+                text = "Message before deviceId changed",
+                isOutgoing = false,
+                timestampMillis = 1_733_550_001_000L,
+                deliveryStatus = MessageDeliveryStatus.DELIVERED.name
+            ),
+            ChatMessageEntity(
+                id = "msg_online_relay",
+                peerKey = "peer_online_alex_99",
+                senderId = "user",
+                text = "Message sent over mobile data",
+                isOutgoing = true,
+                timestampMillis = 1_733_555_001_000L,
+                deliveryStatus = MessageDeliveryStatus.SEEN.name
+            ),
+            ChatMessageEntity(
+                id = "msg_after_reinstall",
+                peerKey = "dev_new2222",
+                senderId = "dev_new2222",
+                text = "Message after deviceId changed",
+                isOutgoing = false,
+                timestampMillis = 1_733_560_001_000L,
+                deliveryStatus = MessageDeliveryStatus.DELIVERED.name
+            )
+        )
+
+        val normalized = BackupSnapshotNormalizer.normalize(splitPeers, splitMessages)
+        assertEquals("Three split peer rows should merge into one canonical peer", 1, normalized.peers.size)
+        assertEquals("dev_new2222", normalized.peers.first().peerId)
+        assertEquals("alex_99", normalized.peers.first().onlineKey)
+        assertEquals("ALEX_PUB_LATEST", normalized.peers.first().onlinePublicKey)
+        assertEquals(1, normalized.mergedConversations)
+        assertEquals(3, normalized.messages.size)
+        assertTrue(normalized.messages.all { it.peerKey == "dev_new2222" })
+
+        // Rehydration should also expose all 3 messages in chronological order under the canonical key
+        val rehydrated = LayoverAppRuntime.rehydrateRoomSnapshotIntoMemory(
+            currentChatMessages = emptyMap(),
+            roomPeers = splitPeers,
+            roomMessages = splitMessages
+        )
+        assertEquals(1, rehydrated.peerCount)
+        assertEquals(1, rehydrated.conversationCount)
+        assertEquals(3, rehydrated.messageCount)
+        val mergedList = rehydrated.mergedChatMessages["dev_new2222"]
+        assertEquals(
+            listOf("msg_before_reinstall", "msg_online_relay", "msg_after_reinstall"),
+            mergedList?.map { it.id }
+        )
+        assertTrue(PeerAliasRegistry.resolveAliases("dev_new2222").contains("dev_old1111"))
+    }
+
+    @Test
+    fun backupExportAndRestore_mixedPeerAliasesAndChangedLocalDeviceId_restoresSentAndReceivedInSingleConversation() {
+        PeerAliasRegistry.clear()
+
+        val oldLocalDeviceId = "dev_local_before_logout"
+        val newLocalDeviceId = "dev_local_after_relogin"
+        val peerDevId = "dev_peer_old"
+        val peerInstanceHex = LayoverBlePayloadEncoder.getInstanceIdHex(peerDevId)
+        val peerMac = "AA:BB:CC:DD:EE:FF"
+
+        // Live BLE session knew the peer's MAC, 8-hex key, dev_ ID, and online alias before logout
+        PeerAliasRegistry.linkAliases(listOf(peerDevId, peerMac, "peer_online_alex_99"))
+
+        val rawPeers = listOf(
+            KnownPeerEntity(
+                peerId = peerDevId,
+                displayName = "Alex",
+                handle = peerDevId,
+                gender = "MALE",
+                age = 28,
+                status = ConnectionStatus.ACCEPTED.name,
+                onlineKey = "alex_99",
+                onlinePublicKey = "ALEX_PUB_KEY",
+                lastInteractionMillis = 1_733_560_500_000L
+            ),
+            KnownPeerEntity(
+                peerId = "peer_online_alex_99",
+                displayName = "Alex",
+                handle = "peer_online_alex_99",
+                status = ConnectionStatus.ACCEPTED.name,
+                onlineKey = "ALEX_99",
+                lastInteractionMillis = 1_733_560_100_000L
+            )
+        )
+
+        val rawMessages = listOf(
+            ChatMessageEntity(
+                id = "msg_sent_mac",
+                peerKey = peerMac,
+                senderId = oldLocalDeviceId,
+                text = "Sent while MAC was active",
+                isOutgoing = true,
+                isFromMe = true,
+                timestampMillis = 1_733_560_001_000L,
+                deliveryStatus = MessageDeliveryStatus.SEEN.name
+            ),
+            ChatMessageEntity(
+                id = "msg_recv_dev",
+                peerKey = peerDevId,
+                senderId = peerDevId,
+                text = "Reply over BLE",
+                isOutgoing = false,
+                isFromMe = false,
+                timestampMillis = 1_733_560_002_000L,
+                deliveryStatus = MessageDeliveryStatus.DELIVERED.name
+            ),
+            ChatMessageEntity(
+                id = "msg_sent_online",
+                peerKey = "peer_online_alex_99",
+                senderId = "user",
+                text = "Sent over online relay",
+                isOutgoing = true,
+                isFromMe = true,
+                timestampMillis = 1_733_560_003_000L,
+                deliveryStatus = MessageDeliveryStatus.DELIVERED.name
+            ),
+            ChatMessageEntity(
+                id = "msg_sent_hex",
+                peerKey = peerInstanceHex,
+                senderId = oldLocalDeviceId,
+                text = "Sent keyed by 8-hex BLE key",
+                isOutgoing = true,
+                isFromMe = true,
+                timestampMillis = 1_733_560_004_000L,
+                deliveryStatus = MessageDeliveryStatus.SENT.name
+            ),
+            ChatMessageEntity(
+                id = "msg_recv_online",
+                peerKey = "peer_online_alex_99",
+                senderId = "peer_online_alex_99",
+                text = "Reply over mobile data",
+                isOutgoing = false,
+                isFromMe = false,
+                timestampMillis = 1_733_560_005_000L,
+                deliveryStatus = MessageDeliveryStatus.DELIVERED.name
+            )
+        )
+
+        // 1. Export: normalize before encoding, verify explicit isFromMe in JSON, encrypt & decrypt
+        val normalizedExport = BackupSnapshotNormalizer.normalize(
+            peers = rawPeers,
+            messages = rawMessages,
+            currentLocalDeviceId = oldLocalDeviceId
+        )
+        assertEquals(1, normalizedExport.peers.size)
+        assertEquals(1, normalizedExport.mergedConversations)
+        assertEquals(3, normalizedExport.sentCount)
+        assertEquals(2, normalizedExport.receivedCount)
+
+        val exportSnapshot = BackupSnapshot(
+            peers = normalizedExport.peers.map { BackupPeerRecord.fromEntity(it) },
+            messages = normalizedExport.messages.map { BackupMessageRecord.fromEntity(it) }
+        )
+        val encodedJson = BackupSnapshotCodec.encode(exportSnapshot)
+        assertTrue("Backup JSON must explicitly serialize isFromMe", encodedJson.contains("\"isFromMe\":true"))
+        assertTrue("Backup JSON must explicitly serialize isFromMe=false", encodedJson.contains("\"isFromMe\":false"))
+
+        val keyBytes = BackupCrypto.generateRandomKeyBytes()
+        val (iv, ciphertext) = BackupCrypto.encrypt(encodedJson.toByteArray(Charsets.UTF_8), keyBytes)
+
+        // 2. Simulate full logout clearing aliases and changing local deviceId on re-login
+        PeerAliasRegistry.clear()
+        val loggedOutState = LayoverAppRuntime.buildLoggedOutUiState(
+            current = LayoverUiState(),
+            localDeviceId = newLocalDeviceId
+        )
+        assertTrue(loggedOutState.chatMessages.isEmpty())
+
+        // 3. Decrypt, decode, normalize on restore, and rehydrate into memory with the NEW local deviceId
+        val decryptedJson = String(BackupCrypto.decrypt(ciphertext, iv, keyBytes), Charsets.UTF_8)
+        val decodedSnapshot = BackupSnapshotCodec.decode(decryptedJson)
+        val restoredNormalized = BackupSnapshotNormalizer.normalize(
+            peers = decodedSnapshot.peers.map { it.toEntity() },
+            messages = decodedSnapshot.messages.map { it.toEntity() },
+            currentLocalDeviceId = newLocalDeviceId
+        )
+        assertEquals(1, restoredNormalized.peers.size)
+        assertEquals(1, restoredNormalized.mergedConversations)
+        assertEquals(5, restoredNormalized.messages.size)
+        assertEquals(3, restoredNormalized.sentCount)
+        assertEquals(2, restoredNormalized.receivedCount)
+
+        val rehydrated = LayoverAppRuntime.rehydrateRoomSnapshotIntoMemory(
+            currentChatMessages = loggedOutState.chatMessages,
+            roomPeers = restoredNormalized.peers,
+            roomMessages = restoredNormalized.messages,
+            currentLocalDeviceId = newLocalDeviceId
+        )
+
+        assertEquals(1, rehydrated.peerCount)
+        assertEquals("Sent and received messages must merge into exactly 1 conversation", 1, rehydrated.conversationCount)
+        assertEquals(5, rehydrated.messageCount)
+        assertEquals(3, rehydrated.sentCount)
+        assertEquals(2, rehydrated.receivedCount)
+
+        val canonicalPeerId = rehydrated.hydratedPeers.first().id
+        val convo = rehydrated.mergedChatMessages[canonicalPeerId]
+        assertEquals(
+            listOf("msg_sent_mac", "msg_recv_dev", "msg_sent_online", "msg_sent_hex", "msg_recv_online"),
+            convo?.map { it.id }
+        )
+        assertEquals(
+            listOf(true, false, true, true, false),
+            convo?.map { it.isOutgoing }
+        )
+        // Sent messages whose old senderId was a rotated local dev_* ID are remapped to the new local deviceId
+        assertEquals(newLocalDeviceId, convo?.get(0)?.senderId)
+        assertEquals("user", convo?.get(2)?.senderId)
+        assertEquals(newLocalDeviceId, convo?.get(3)?.senderId)
+    }
+
+    @Test
+    fun backupRestore_legacySnapshotWithOrphanedMacSentMessages_selfHealsIntoSingleConversation() {
+        PeerAliasRegistry.clear()
+
+        // Legacy backup JSON without isFromMe field, where sent messages were previously written under an orphaned MAC
+        val legacyJson = """
+            {
+              "version": 1,
+              "createdAtMillis": 1733560999000,
+              "peers": [
+                {"peerId":"dev_peer_1","displayName":"Alex","handle":"dev_peer_1","status":"ACCEPTED","onlineKey":"alex_99","lastInteractionMillis":1733560500000},
+                {"peerId":"peer_online_alex_99","displayName":"Alex","handle":"peer_online_alex_99","status":"ACCEPTED","onlineKey":"alex_99","lastInteractionMillis":1733560200000}
+              ],
+              "messages": [
+                {"id":"m_sent_legacy","peerKey":"11:22:33:44:55:66","senderId":"user","text":"Hey!","isOutgoing":true,"timestampMillis":1733560100000,"deliveryStatus":"SEEN"},
+                {"id":"m_recv_legacy","peerKey":"dev_peer_1","senderId":"dev_peer_1","text":"Hi back!","isOutgoing":false,"timestampMillis":1733560200000,"deliveryStatus":"DELIVERED"}
+              ]
+            }
+        """.trimIndent()
+
+        val decoded = BackupSnapshotCodec.decode(legacyJson)
+        val normalized = BackupSnapshotNormalizer.normalize(
+            peers = decoded.peers.map { it.toEntity() },
+            messages = decoded.messages.map { it.toEntity() },
+            currentLocalDeviceId = "dev_new_local_after_reinstall"
+        )
+
+        assertEquals(1, normalized.peers.size)
+        assertEquals(1, normalized.mergedConversations)
+        assertEquals(2, normalized.messages.size)
+        assertEquals(1, normalized.sentCount)
+        assertEquals(1, normalized.receivedCount)
+        assertTrue(normalized.messages.all { it.peerKey == "dev_peer_1" })
+        assertTrue(normalized.messages[0].isFromMe && normalized.messages[0].isOutgoing)
+        assertFalse(normalized.messages[1].isFromMe || normalized.messages[1].isOutgoing)
     }
 }

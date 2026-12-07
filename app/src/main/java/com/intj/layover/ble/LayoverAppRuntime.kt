@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import com.intj.layover.audio.ChatSoundPlayer
 import com.intj.layover.audio.ChatSoundPolicy
 import com.intj.layover.backup.BackupSnapshotCodec
+import com.intj.layover.backup.BackupSnapshotNormalizer
 import com.intj.layover.backup.LayoverBackupManager
 import com.intj.layover.calling.CallMediaType
 import com.intj.layover.calling.DialTargetValidationResult
@@ -149,6 +150,247 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             } else {
                 true
             }
+        }
+
+        internal fun wipeLocalUserStorageDirectories(filesDir: File, cacheDir: File? = null) {
+            val userDirs = listOf(
+                File(filesDir, CUSTOM_BACKGROUND_DIR_NAME),
+                File(filesDir, ONLINE_AVATARS_DIR_NAME),
+                File(filesDir, LayoverBackupManager.PHOTOS_DIR_NAME),
+                File(filesDir, "layover_dp_cache")
+            )
+            userDirs.forEach { dir ->
+                runCatching {
+                    if (dir.exists()) {
+                        dir.deleteRecursively()
+                    }
+                }
+            }
+            if (cacheDir != null && cacheDir.exists()) {
+                cacheDir.listFiles()?.forEach { entry ->
+                    runCatching { entry.deleteRecursively() }
+                }
+            }
+        }
+
+        internal fun evaluateBackgroundListeningEligibility(
+            isSetupComplete: Boolean,
+            hasValidOnlineSession: Boolean,
+            isBleDiscoveryEligible: Boolean
+        ): Boolean {
+            if (!isSetupComplete) return false
+            return hasValidOnlineSession || isBleDiscoveryEligible
+        }
+
+        internal fun clearUserSharedPreferences(
+            prefs: android.content.SharedPreferences,
+            preservedDeviceId: String
+        ) {
+            prefs.edit()
+                .clear()
+                .putString("device_id", preservedDeviceId)
+                .putBoolean("username_set", false)
+                .commit()
+        }
+
+        internal data class RoomRehydrationResult(
+            val mergedChatMessages: Map<String, List<ChatMessage>>,
+            val hydratedPeers: List<NearbyPeer>,
+            val peerCount: Int,
+            val conversationCount: Int,
+            val messageCount: Int,
+            val sentCount: Int = 0,
+            val receivedCount: Int = 0,
+            val messagesChanged: Boolean
+        )
+
+        /**
+         * Pure Room-to-memory rehydration helper used both on app startup and immediately after
+         * post-login backup restore (including logout -> login in the same process).
+         *
+         * Links restored peer aliases, merges all Room [ChatMessageEntity] rows into the in-memory
+         * conversation buckets (preserving monotonic delivery ticks and restored local photo paths),
+         * and returns the updated conversation map plus hydration counts.
+         */
+        internal fun rehydrateRoomSnapshotIntoMemory(
+            currentChatMessages: Map<String, List<ChatMessage>>,
+            roomPeers: List<KnownPeerEntity>,
+            roomMessages: List<ChatMessageEntity>,
+            highestStatusByMsgId: Map<String, Pair<MessageDeliveryStatus, Long>> = emptyMap(),
+            currentLocalDeviceId: String? = null
+        ): RoomRehydrationResult {
+            // Normalize & merge any peers/messages sharing the same onlineId or alias across deviceId changes
+            val normalized = BackupSnapshotNormalizer.normalize(
+                peers = roomPeers,
+                messages = roomMessages,
+                currentLocalDeviceId = currentLocalDeviceId
+            )
+            normalized.aliasGroups.forEach { group ->
+                PeerAliasRegistry.linkAliases(group)
+            }
+
+            val hydratedPeers = normalized.peers.map { it.toNearbyPeer() }
+
+            // Build lookup from any peer alias -> canonical peer keys
+            val peerKeysByAliasLower = HashMap<String, Set<String>>()
+            for (i in normalized.peers.indices) {
+                val peer = hydratedPeers[i]
+                val groupAliases = normalized.aliasGroups.getOrNull(i).orEmpty()
+                val onlinePeerId = peer.onlineKey?.trim()?.takeIf { it.isNotEmpty() }?.let { "peer_online_${it.lowercase()}" }
+                val canonicalBuckets = LinkedHashSet<String>().apply {
+                    if (peer.id.isNotBlank()) add(peer.id.trim())
+                    if (peer.handle.isNotBlank()) add(peer.handle.trim())
+                }
+                val matchAliases = LinkedHashSet<String>().apply {
+                    addAll(groupAliases)
+                    if (peer.id.isNotBlank()) add(peer.id.trim())
+                    if (peer.handle.isNotBlank()) add(peer.handle.trim())
+                    peer.onlineKey?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+                    if (onlinePeerId != null) add(onlinePeerId)
+                    if (peer.displayName.isNotBlank()) add(peer.displayName.trim())
+                }
+                for (alias in matchAliases) {
+                    peerKeysByAliasLower[alias.lowercase()] = canonicalBuckets
+                }
+            }
+
+            val effectiveMessages = normalized.messages
+            if (effectiveMessages.isEmpty()) {
+                return RoomRehydrationResult(
+                    mergedChatMessages = currentChatMessages,
+                    hydratedPeers = hydratedPeers,
+                    peerCount = hydratedPeers.size,
+                    conversationCount = currentChatMessages.count { it.value.isNotEmpty() },
+                    messageCount = 0,
+                    sentCount = 0,
+                    receivedCount = 0,
+                    messagesChanged = false
+                )
+            }
+
+            val merged = currentChatMessages.mapValues { it.value.toMutableList() }.toMutableMap()
+            var changed = false
+
+            for (entity in effectiveMessages) {
+                val cleanPeerKey = entity.peerKey.trim()
+                if (cleanPeerKey.isEmpty()) continue
+                val roomMsg = entity.toChatMessage()
+                val isFromMe = entity.isFromMe || entity.isOutgoing
+                val targetBuckets = LinkedHashSet<String>().apply {
+                    add(cleanPeerKey)
+                    peerKeysByAliasLower[cleanPeerKey.lowercase()]?.let { addAll(it) }
+                    if (!isFromMe && entity.senderId.isNotBlank()) {
+                        peerKeysByAliasLower[entity.senderId.trim().lowercase()]?.let { addAll(it) }
+                    }
+                }
+
+                for (bucketKey in targetBuckets) {
+                    val bucket = merged.getOrPut(bucketKey) { mutableListOf() }
+                    val existingIdx = bucket.indexOfFirst { it.id == entity.id }
+                    if (existingIdx < 0) {
+                        bucket.add(roomMsg)
+                        changed = true
+                    } else {
+                        val existing = bucket[existingIdx]
+                        var updated = existing
+                        val existingRank = deliveryStatusRank(existing.deliveryStatus)
+                        val roomRank = deliveryStatusRank(roomMsg.deliveryStatus)
+                        if (existing.isMissedCall &&
+                            !MissedCallPolicy.isMissedCallSeen(existing) &&
+                            MissedCallPolicy.isMissedCallSeen(roomMsg)
+                        ) {
+                            updated = updated.copy(
+                                deliveryStatus = MessageDeliveryStatus.SEEN,
+                                seenAtMillis = roomMsg.seenAtMillis ?: updated.seenAtMillis
+                            )
+                        } else if (existing.isOutgoing && roomRank > existingRank) {
+                            updated = updated.copy(
+                                deliveryStatus = roomMsg.deliveryStatus,
+                                deliveredAtMillis = updated.deliveredAtMillis ?: roomMsg.deliveredAtMillis,
+                                seenAtMillis = updated.seenAtMillis ?: roomMsg.seenAtMillis
+                            )
+                        }
+                        val existingPhoto = updated.photoAttachment
+                        val roomPhoto = roomMsg.photoAttachment
+                        if (roomPhoto != null && !roomPhoto.localFilePath.isNullOrBlank() &&
+                            (existingPhoto == null || existingPhoto.localFilePath.isNullOrBlank() ||
+                                (roomPhoto.state == PhotoTransferState.COMPLETED &&
+                                    existingPhoto.state != PhotoTransferState.COMPLETED))
+                        ) {
+                            updated = updated.copy(photoAttachment = roomPhoto)
+                        }
+                        if (updated != existing) {
+                            bucket[existingIdx] = updated
+                            changed = true
+                        }
+                    }
+                }
+            }
+
+            val finalChatMessages = if (changed) {
+                preserveHighestDeliveryStatuses(
+                    currentChatMessages = currentChatMessages,
+                    incomingChatMessages = merged.mapValues { (_, list) ->
+                        list.sortedBy { it.timestampMillis }
+                    },
+                    highestStatusByMsgId = highestStatusByMsgId
+                )
+            } else {
+                currentChatMessages
+            }
+
+            return RoomRehydrationResult(
+                mergedChatMessages = finalChatMessages,
+                hydratedPeers = hydratedPeers,
+                peerCount = hydratedPeers.size,
+                conversationCount = normalized.mergedConversations,
+                messageCount = effectiveMessages.size,
+                sentCount = normalized.sentCount,
+                receivedCount = normalized.receivedCount,
+                messagesChanged = changed
+            )
+        }
+
+        internal fun buildLoggedOutUiState(
+            current: LayoverUiState,
+            localDeviceId: String
+        ): LayoverUiState {
+            return LayoverUiState(
+                userProfile = UserProfile(
+                    displayName = "",
+                    handle = localDeviceId,
+                    gender = GenderOption.MALE,
+                    age = null,
+                    avatarBytes = null,
+                    compactTransferAvatarBytes = null,
+                    croppedResolutionLabel = null,
+                    fullResAvatarFilePath = null,
+                    fullResAvatarSha256 = null,
+                    pendingFullResAvatarBytes = null,
+                    isVisibleToNearby = false,
+                    onlineKey = null,
+                    onlinePublicKey = null
+                ),
+                nearbyPeers = emptyList(),
+                peerPresence = emptyMap(),
+                chatMessages = emptyMap(),
+                unreadCountsByPeerId = emptyMap(),
+                outgoingDeclineCountsByPeerKey = emptyMap(),
+                photoErrorsByPeerId = emptyMap(),
+                peerDpDownloadsByKey = emptyMap(),
+                blockedPeerIds = emptySet(),
+                blockedByPeerIds = emptySet(),
+                mutedPeerIds = emptySet(),
+                rateLimitedPeerIds = emptySet(),
+                isScanning = false,
+                searchQuery = "",
+                isSearchActive = false,
+                customBackgroundPath = null,
+                customBackgroundVersion = 0L,
+                lastBackupAtMillis = null,
+                transport = current.transport,
+                diagnostics = current.diagnostics
+            )
         }
         internal const val PRESENCE_ONLINE_TTL_MS = 35_000L
         internal const val PRESENCE_HEARTBEAT_INTERVAL_MS = 20_000L
@@ -819,15 +1061,24 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
             when (state) {
                 BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
-                    LayoverFileLogger.log("Bluetooth turned off; stopping BLE discovery, GATT, and background service.")
+                    LayoverFileLogger.log(
+                        "Bluetooth turned off; stopping BLE discovery and GATT cleanly while keeping online background service & SignalingWS alive."
+                    )
                     bleTransport.stopDiscovery()
                     gattSessionManager.disconnect()
-                    BleProximityService.stop(appContext)
+                    if (isBackgroundListeningEligible()) {
+                        ensureOnlineSignalingConnected()
+                        if (BleProximityService.isRunning || _isAppInForeground.value) {
+                            BleProximityService.syncServiceState(appContext)
+                        }
+                    } else {
+                        BleProximityService.stop(appContext)
+                    }
                 }
                 BluetoothAdapter.STATE_ON -> {
                     LayoverFileLogger.log("Bluetooth turned on; re-evaluating BLE discovery and background service.")
                     if (isBackgroundListeningEligible()) {
-                        if (_isAppInForeground.value) {
+                        if (_isAppInForeground.value || BleProximityService.isRunning) {
                             BleProximityService.syncServiceState(appContext)
                         }
                         startDiscoveryIfEligible()
@@ -1182,11 +1433,31 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         return _hasSetUsername.value && _uiState.value.userProfile.displayName.isNotBlank()
     }
 
-    fun isBackgroundListeningEligible(): Boolean {
+    fun hasValidOnlineSession(): Boolean {
+        return onlineIdentityManager.hasCachedSession() ||
+            !_uiState.value.userProfile.onlineKey.isNullOrBlank() ||
+            isSetupComplete()
+    }
+
+    fun isBleDiscoveryEligible(): Boolean {
         return isSetupComplete() &&
             isBluetoothEnabled() &&
             BlePermissionHelper.hasAllRequiredPermissions(appContext) &&
             _uiState.value.isScanning
+    }
+
+    fun isBackgroundListeningEligible(): Boolean {
+        return evaluateBackgroundListeningEligibility(
+            isSetupComplete = isSetupComplete(),
+            hasValidOnlineSession = hasValidOnlineSession(),
+            isBleDiscoveryEligible = isBleDiscoveryEligible()
+        )
+    }
+
+    fun ensureOnlineSignalingConnected() {
+        if (!isSetupComplete()) return
+        if (!hasValidOnlineSession()) return
+        onlineVoiceCallController.reconnectNow()
     }
 
     fun setAppInForeground(inForeground: Boolean) {
@@ -1239,9 +1510,76 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             val updatedUnread = unreadTracker.markChatRead(unreadKeys)
             _uiState.update { it.copy(unreadCountsByPeerId = updatedUnread) }
             clearMissedCallsForPeer(clean)
+            ensureChatMessagesLoadedFromRoomIfEmpty(clean, matchedPeers)
             if (_isAppInForeground.value) {
                 sendPendingSeenAcksForChat(clean)
                 sendPresenceUpdateToPeer(peerId = clean, isOnline = true)
+            }
+        }
+    }
+
+    private fun ensureChatMessagesLoadedFromRoomIfEmpty(
+        peerId: String,
+        matchedPeers: List<NearbyPeer>
+    ) {
+        val aliases = expandAllKnownAliasesForPeer(peerId, matchedPeers) + listOfNotNull(
+            peerId.trim().takeIf { it.isNotEmpty() },
+            resolvePeerOnlineKeyForPeer(peerId, matchedPeers),
+            resolvePeerOnlineKeyForPeer(peerId, matchedPeers)?.let { "peer_online_${it.lowercase()}" }
+        ) + matchedPeers.mapNotNull { it.displayName.trim().takeIf { s -> s.isNotEmpty() } }
+        val normalizedAliases = aliases.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        val currentMap = _uiState.value.chatMessages
+        val hasInMemoryMessages = currentMap.entries.any { (bucketKey, list) ->
+            list.isNotEmpty() && bucketKey.trim().lowercase() in normalizedAliases
+        }
+        if (hasInMemoryMessages) return
+
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val roomPeers = knownPeerDao.getAllPeers()
+                val roomMessages = chatMessageDao.getAllMessages()
+                val matchingRoomMessages = roomMessages.filter { entity ->
+                    entity.peerKey.trim().lowercase() in normalizedAliases ||
+                        (!entity.isOutgoing && entity.senderId.trim().lowercase() in normalizedAliases)
+                }
+                if (matchingRoomMessages.isEmpty()) return@runCatching
+
+                var recoveredCount = 0
+                _uiState.update { current ->
+                    val rehydrated = rehydrateRoomSnapshotIntoMemory(
+                        currentChatMessages = current.chatMessages,
+                        roomPeers = roomPeers,
+                        roomMessages = matchingRoomMessages,
+                        highestStatusByMsgId = highestDeliveryStatusByMsgId,
+                        currentLocalDeviceId = localDeviceId
+                    )
+                    // Also mirror under the active route peerId so ChatScreen observes them immediately
+                    val patched = rehydrated.mergedChatMessages.toMutableMap()
+                    val combinedForRoute = LinkedHashMap<String, ChatMessage>()
+                    for ((k, list) in patched) {
+                        if (k.trim().lowercase() in normalizedAliases) {
+                            list.forEach { combinedForRoute[it.id] = it }
+                        }
+                    }
+                    if (combinedForRoute.isNotEmpty()) {
+                        val sorted = combinedForRoute.values.sortedBy { it.timestampMillis }
+                        recoveredCount = sorted.size
+                        patched[peerId] = sorted
+                        current.copy(chatMessages = patched)
+                    } else if (rehydrated.messagesChanged) {
+                        recoveredCount = rehydrated.messageCount
+                        current.copy(chatMessages = rehydrated.mergedChatMessages)
+                    } else {
+                        current
+                    }
+                }
+                if (recoveredCount > 0) {
+                    LayoverFileLogger.log(
+                        "Room: loaded $recoveredCount messages on chat open for peerId=$peerId"
+                    )
+                }
+            }.onFailure { err ->
+                LayoverFileLogger.logError("Room: failed lazy-loading chat messages for peerId=$peerId", err)
             }
         }
     }
@@ -2749,6 +3087,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
      * outbox messages for peers currently in proximity immediately initiate GATT connect & flush.
      */
     fun onProximityServiceActive() {
+        ensureOnlineSignalingConnected()
         scheduleOutboxFlush(reason = "proximity_service_active", immediate = true)
     }
 
@@ -3393,9 +3732,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 authToken = auth.token,
                 serverBackupKeyB64 = auth.user.backupKeyB64
             )
-            if (restoreOutcome.restoredFromServer) {
-                hydrateHistoryAndKnownPeersFromRoomNow()
-            }
+            hydrateHistoryAndKnownPeersFromRoomNow(
+                logAsRestoreRehydration = restoreOutcome.restoredFromServer ||
+                    restoreOutcome.messagesRestored > 0 ||
+                    restoreOutcome.peersRestored > 0
+            )
         }
     }
 
@@ -3424,41 +3765,77 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             }
         }
 
-        // 3. Disconnect SignalingWS, stop BLE discovery & foreground service, clear local session & backup keys
+        // 3. Cancel background tasks, disconnect SignalingWS / active call / BLE & clear all local storage
         debouncedBackupJob?.cancel()
         debouncedBackupJob = null
+        outboxSweepJob?.cancel()
+        outboxSweepJob = null
         hasPendingBackupChanges = false
         stopPresenceHeartbeatJob()
+
         onlineVoiceCallController.disconnectSignaling()
         bleTransport.stopDiscovery()
         gattSessionManager.disconnect()
         BleProximityService.stop(appContext)
+        bleDiscoveryManager.clearDiscoveredPeers()
+        bleTransport.updateSafetySettings(blocked = emptySet(), muted = emptySet())
+        bleTransport.resetDiagnosticsCounters()
+        PeerAliasRegistry.clear()
 
         onlineIdentityManager.clearSession()
         backupManager.clearLocalBackupCredentials()
 
-        prefs.edit()
-            .putBoolean("username_set", false)
-            .remove("display_name")
-            .apply()
+        kotlinx.coroutines.withContext(Dispatchers.IO) {
+            runCatching { database.clearAllTables() }
+                .onFailure { err ->
+                    LayoverFileLogger.logError("Auth: failed clearing Room tables on logout", err)
+                }
+            runCatching { clearUserSharedPreferences(prefs, localDeviceId) }
+                .onFailure { err ->
+                    LayoverFileLogger.logError("Auth: failed clearing SharedPreferences on logout", err)
+                }
+            peerDpCacheStore.clearAll()
+            wipeLocalUserStorageDirectories(appContext.filesDir, appContext.cacheDir)
+        }
 
-        _hasSetUsername.value = false
+        // 4. Reset all in-memory trackers, caches, and StateFlows
+        unreadTracker.reset()
+        outgoingDeclineTracker.reset()
+        acceptedPeerIds = emptySet()
+        peerOnlineKeyByAlias.clear()
+        peerDisplayNameByOnlineKey.clear()
+        peerPinnedPublicKeyByOnlineKey.clear()
+        knownPeerLastInteractionByAlias.clear()
+        explicitPeerPresenceByAlias.clear()
+        peersNotifiedOnline.clear()
+        cachedPeerMetaByAlias.clear()
+        inFlightOnlineAvatarKeys.clear()
+        lastOnlineAvatarAttemptMillis.clear()
+        lastOnlineAvatarSucceededKeys.clear()
+        pendingOnlinePhotoFallbacksByPeerKey.clear()
+        pendingOutboxPeerAliasesCache.clear()
+        recentlySentOnlineAcks.clear()
+        sentSeenAckMsgIds.clear()
+        highestDeliveryStatusByMsgId.clear()
+        lastAcceptedDialogMsByPeerKey.clear()
+
+        _incomingRequestPeer.value = null
+        _acceptedRequestPeer.value = null
         _activeChatPeerId.value = null
         openChatRoutePeerId = null
+        _hasSetUsername.value = false
+
         _uiState.update { current ->
-            val clearedProfile = current.userProfile.copy(
-                displayName = "",
-                isVisibleToNearby = false,
-                onlineKey = null,
-                onlinePublicKey = null
+            val resetState = buildLoggedOutUiState(
+                current = current.copy(
+                    diagnostics = bleTransport.diagnosticsTracker.diagnosticsState.value
+                ),
+                localDeviceId = localDeviceId
             )
-            bleTransport.updateProfile(clearedProfile)
-            current.copy(
-                userProfile = clearedProfile,
-                lastBackupAtMillis = null
-            )
+            bleTransport.updateProfile(resetState.userProfile)
+            resetState
         }
-        LayoverFileLogger.log("Auth: local logout completed for onlineId=$currentOnlineId")
+        LayoverFileLogger.log("Auth: logout completed; all local data and media cleared.")
     }
 
     suspend fun backupChatsAndMediaNow(): Result<Long> {
@@ -4004,13 +4381,15 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
         bleTransport.updateProfile(updatedProfile)
         _hasSetUsername.value = true
-        _uiState.update { it.copy(userProfile = updatedProfile) }
+        _uiState.update { it.copy(userProfile = updatedProfile, isScanning = true) }
 
         // Generate/persist online_key and register on signaling server
         onlineVoiceCallController.syncUsernameAndConnect(cleanedName)
 
         if (isBackgroundListeningEligible()) {
             BleProximityService.syncServiceState(appContext)
+        }
+        if (isBleDiscoveryEligible()) {
             if (updatedProfile.isVisibleToNearby) {
                 bleDiscoveryManager.startAdvertising(updatedProfile)
             }
@@ -4274,11 +4653,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             if (newState.isScanning) {
                 if (isBackgroundListeningEligible()) {
                     BleProximityService.syncServiceState(appContext)
-                    startDiscoveryIfEligible()
                 }
+                startDiscoveryIfEligible()
             } else {
                 bleTransport.stopDiscovery()
-                BleProximityService.stop(appContext)
+                if (!isBackgroundListeningEligible()) {
+                    BleProximityService.stop(appContext)
+                }
             }
         }
     }
@@ -4527,12 +4908,41 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         scheduleDebouncedBackup(reason = "chat_history_updated")
     }
 
+    private fun roomPeerKeyPriority(peerKey: String): Int {
+        val trimmed = peerKey.trim()
+        return when {
+            trimmed.startsWith("dev_", ignoreCase = true) -> 4
+            trimmed.startsWith("peer_online_", ignoreCase = true) ||
+                trimmed.startsWith("online_", ignoreCase = true) -> 3
+            trimmed.matches(Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")) -> 0
+            trimmed.matches(Regex("^[0-9A-Fa-f]{8}$")) -> 1
+            else -> 2
+        }
+    }
+
+    private fun resolveCanonicalRoomPeerKey(rawPeerKey: String, knownPeers: List<NearbyPeer>): String {
+        val trimmed = rawPeerKey.trim()
+        if (trimmed.isEmpty()) return ""
+        val matched = findAllMatchingPeers(knownPeers, trimmed)
+        val bestPeerId = matched.firstOrNull { it.id.startsWith("dev_", ignoreCase = true) }?.id?.trim()
+            ?: matched.firstOrNull { it.id.isNotBlank() }?.id?.trim()
+        if (!bestPeerId.isNullOrEmpty()) return bestPeerId
+
+        val stableAliases = PeerAliasRegistry.resolveStableIdentifiers(trimmed)
+        return stableAliases.firstOrNull { it.startsWith("dev_", ignoreCase = true) }?.trim()
+            ?: stableAliases.firstOrNull { it.startsWith("peer_online_", ignoreCase = true) }?.trim()
+            ?: trimmed
+    }
+
     private fun buildRoomMessageSnapshot(chatMessages: Map<String, List<ChatMessage>>): List<ChatMessageEntity> {
+        val knownPeers = _uiState.value.nearbyPeers
         val bestById = LinkedHashMap<String, ChatMessageEntity>()
-        for ((peerKey, list) in chatMessages) {
-            if (peerKey.isBlank()) continue
+        for ((rawPeerKey, list) in chatMessages) {
+            if (rawPeerKey.isBlank()) continue
+            val canonicalPeerKey = resolveCanonicalRoomPeerKey(rawPeerKey, knownPeers)
+            if (canonicalPeerKey.isBlank()) continue
             for (msg in list) {
-                val candidate = ChatMessageEntity.fromChatMessage(peerKey, msg)
+                val candidate = ChatMessageEntity.fromChatMessage(canonicalPeerKey, msg)
                 val existing = bestById[msg.id]
                 if (existing == null) {
                     bestById[msg.id] = candidate
@@ -4545,10 +4955,24 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     val winningStatus = if (candRank > existingRank) candidate.deliveryStatus else existing.deliveryStatus
                     val winningDeliveredAt = existing.deliveredAtMillis ?: candidate.deliveredAtMillis
                     val winningSeenAt = existing.seenAtMillis ?: candidate.seenAtMillis
-                    bestById[msg.id] = (if (candRank >= existingRank) candidate else existing).copy(
+                    val winningPeerKey = if (roomPeerKeyPriority(candidate.peerKey) > roomPeerKeyPriority(existing.peerKey)) {
+                        candidate.peerKey
+                    } else {
+                        existing.peerKey
+                    }
+                    val winningPhotoPath = existing.photoLocalFilePath?.takeIf { it.isNotBlank() }
+                        ?: candidate.photoLocalFilePath
+                    val winningIsFromMe = existing.isFromMe || existing.isOutgoing ||
+                        candidate.isFromMe || candidate.isOutgoing
+                    val base = if (candRank > existingRank) candidate else existing
+                    bestById[msg.id] = base.copy(
+                        peerKey = winningPeerKey,
+                        isOutgoing = winningIsFromMe,
+                        isFromMe = winningIsFromMe,
                         deliveryStatus = winningStatus,
                         deliveredAtMillis = winningDeliveredAt,
-                        seenAtMillis = winningSeenAt
+                        seenAtMillis = winningSeenAt,
+                        photoLocalFilePath = winningPhotoPath
                     )
                 }
             }
@@ -4877,137 +5301,117 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     private fun hydrateHistoryAndKnownPeersFromRoom() {
         scope.launch(Dispatchers.IO) {
-            hydrateHistoryAndKnownPeersFromRoomNow()
+            hydrateHistoryAndKnownPeersFromRoomNow(logAsRestoreRehydration = false)
         }
     }
 
-    private suspend fun hydrateHistoryAndKnownPeersFromRoomNow() {
+    private suspend fun hydrateHistoryAndKnownPeersFromRoomNow(
+        logAsRestoreRehydration: Boolean = false
+    ) {
         kotlinx.coroutines.withContext(Dispatchers.IO) {
             runCatching {
                 val roomMessages = chatMessageDao.getAllMessages()
                 val roomPeers = knownPeerDao.getAllPeers()
 
-                if (roomMessages.isNotEmpty()) {
-                    var hydratedSnapshot: Map<String, List<ChatMessage>>? = null
-                    _uiState.update { current ->
-                        val merged = current.chatMessages.mapValues { it.value.toMutableList() }.toMutableMap()
-                        var changed = false
-                        for (entity in roomMessages) {
-                            val bucket = merged.getOrPut(entity.peerKey) { mutableListOf() }
-                            val roomMsg = entity.toChatMessage()
-                            val existingIdx = bucket.indexOfFirst { it.id == entity.id }
-                            if (existingIdx < 0) {
-                                bucket.add(roomMsg)
-                                changed = true
-                            } else {
-                                val existing = bucket[existingIdx]
-                                var updated = existing
-                                val existingRank = deliveryStatusRank(existing.deliveryStatus)
-                                val roomRank = deliveryStatusRank(roomMsg.deliveryStatus)
-                                if (existing.isMissedCall &&
-                                    !MissedCallPolicy.isMissedCallSeen(existing) &&
-                                    MissedCallPolicy.isMissedCallSeen(roomMsg)
-                                ) {
-                                    updated = updated.copy(
-                                        deliveryStatus = MessageDeliveryStatus.SEEN,
-                                        seenAtMillis = roomMsg.seenAtMillis ?: updated.seenAtMillis
-                                    )
-                                } else if (existing.isOutgoing && roomRank > existingRank) {
-                                    updated = updated.copy(
-                                        deliveryStatus = roomMsg.deliveryStatus,
-                                        deliveredAtMillis = updated.deliveredAtMillis ?: roomMsg.deliveredAtMillis,
-                                        seenAtMillis = updated.seenAtMillis ?: roomMsg.seenAtMillis
-                                    )
-                                }
-                                val existingPhoto = updated.photoAttachment
-                                val roomPhoto = roomMsg.photoAttachment
-                                if (roomPhoto != null && !roomPhoto.localFilePath.isNullOrBlank() &&
-                                    (existingPhoto == null || existingPhoto.localFilePath.isNullOrBlank() ||
-                                        (roomPhoto.state == PhotoTransferState.COMPLETED &&
-                                            existingPhoto.state != PhotoTransferState.COMPLETED))
-                                ) {
-                                    updated = updated.copy(photoAttachment = roomPhoto)
-                                }
-                                if (updated != existing) {
-                                    bucket[existingIdx] = updated
-                                    changed = true
-                                }
-                            }
+                val restoredAcceptedIds = LinkedHashSet(acceptedPeerIds)
+                var acceptedChanged = false
+                var onlineKeyMetaChanged = false
+
+                // 1. Register peer metadata, online keys, pinned public keys, and accepted state
+                for (entity in roomPeers) {
+                    val base = entity.toNearbyPeer()
+                    recordKnownPeerLastInteraction(base, entity.lastInteractionMillis)
+                    val onlinePeerId = base.onlineKey?.trim()?.takeIf { it.isNotEmpty() }
+                        ?.let { "peer_online_${it.lowercase()}" }
+                    PeerAliasRegistry.linkAliases(
+                        listOfNotNull(
+                            base.id.takeIf { it.isNotBlank() },
+                            base.handle.takeIf { it.isNotBlank() },
+                            base.onlineKey?.takeIf { it.isNotBlank() },
+                            onlinePeerId
+                        )
+                    )
+                    base.onlineKey?.let { ok ->
+                        val normOk = ok.trim().lowercase()
+                        peerOnlineKeyByAlias[base.id.lowercase()] = normOk
+                        if (base.handle.isNotBlank()) peerOnlineKeyByAlias[base.handle.lowercase()] = normOk
+                        if (base.displayName.isNotBlank()) {
+                            peerDisplayNameByOnlineKey[normOk] = base.displayName
                         }
-                        if (changed) {
-                            val sortedMap = preserveHighestDeliveryStatuses(
-                                currentChatMessages = current.chatMessages,
-                                incomingChatMessages = merged.mapValues { (_, list) ->
-                                    list.sortedBy { it.timestampMillis }
-                                },
-                                highestStatusByMsgId = highestDeliveryStatusByMsgId
-                            )
-                            hydratedSnapshot = sortedMap
-                            current.copy(chatMessages = sortedMap)
-                        } else {
-                            current
+                        base.onlinePublicKey?.takeIf { it.isNotBlank() }?.let { pubKey ->
+                            peerPinnedPublicKeyByOnlineKey[normOk] = pubKey
                         }
+                        onlineKeyMetaChanged = true
                     }
-                    hydratedSnapshot?.let { snapshot ->
-                        runCatching {
-                            prefs.edit().putString(KEY_CHAT_HISTORY, serializeChatHistory(snapshot)).apply()
-                        }
+                    if (base.status == ConnectionStatus.ACCEPTED) {
+                        if (base.id.isNotBlank() && restoredAcceptedIds.add(base.id)) acceptedChanged = true
+                        if (base.handle.isNotBlank() && restoredAcceptedIds.add(base.handle)) acceptedChanged = true
                     }
-                } else {
+                }
+                if (onlineKeyMetaChanged) {
+                    persistPeerOnlineKeys()
+                }
+                if (acceptedChanged) {
+                    acceptedPeerIds = restoredAcceptedIds
+                    prefs.edit().putStringSet(KEY_ACCEPTED_PEER_IDS, HashSet(restoredAcceptedIds)).apply()
+                }
+
+                // 2. Atomically rehydrate messages, peers, presence, unread snapshot, and backup timestamp into _uiState
+                var rehydrationResult: RoomRehydrationResult? = null
+                _uiState.update { current ->
+                    val rehydrated = rehydrateRoomSnapshotIntoMemory(
+                        currentChatMessages = current.chatMessages,
+                        roomPeers = roomPeers,
+                        roomMessages = roomMessages,
+                        highestStatusByMsgId = highestDeliveryStatusByMsgId,
+                        currentLocalDeviceId = localDeviceId
+                    )
+                    rehydrationResult = rehydrated
+                    val combinedPeers = if (rehydrated.hydratedPeers.isNotEmpty()) {
+                        canonicalDeduplicatePeers(current.nearbyPeers + rehydrated.hydratedPeers)
+                    } else {
+                        current.nearbyPeers
+                    }
+                    val updatedPresence = computePeerPresenceMap(
+                        peers = combinedPeers,
+                        existingPresence = current.peerPresence,
+                        mutedPeerIds = current.mutedPeerIds,
+                        blockedPeerIds = current.blockedPeerIds,
+                        blockedByPeerIds = current.blockedByPeerIds
+                    )
+                    current.copy(
+                        nearbyPeers = combinedPeers,
+                        chatMessages = rehydrated.mergedChatMessages,
+                        peerPresence = updatedPresence,
+                        unreadCountsByPeerId = unreadTracker.snapshot(),
+                        lastBackupAtMillis = backupManager.getLastBackupAtMillis() ?: current.lastBackupAtMillis
+                    )
+                }
+
+                val result = rehydrationResult
+                if (result != null && result.messagesChanged && roomMessages.isNotEmpty()) {
+                    runCatching {
+                        prefs.edit()
+                            .putString(KEY_CHAT_HISTORY, serializeChatHistory(result.mergedChatMessages))
+                            .apply()
+                    }
+                } else if (roomMessages.isEmpty() && !logAsRestoreRehydration) {
                     // Backfill Room on first run from any existing SharedPreferences chat history
                     syncChatHistoryToRoomNow(_uiState.value.chatMessages)
                 }
 
-                if (roomPeers.isNotEmpty()) {
-                    val restoredAcceptedIds = LinkedHashSet(acceptedPeerIds)
-                    var acceptedChanged = false
-                    val hydratedPeers = roomPeers.map { entity ->
-                        val base = entity.toNearbyPeer()
-                        recordKnownPeerLastInteraction(base, entity.lastInteractionMillis)
-                        PeerAliasRegistry.linkAliases(
-                            listOfNotNull(
-                                base.id.takeIf { it.isNotBlank() },
-                                base.handle.takeIf { it.isNotBlank() },
-                                base.onlineKey?.takeIf { it.isNotBlank() }
-                            )
-                        )
-                        base.onlineKey?.let { ok ->
-                            peerOnlineKeyByAlias[base.id.lowercase()] = ok
-                            if (base.handle.isNotBlank()) peerOnlineKeyByAlias[base.handle.lowercase()] = ok
-                            if (base.displayName.isNotBlank()) {
-                                peerDisplayNameByOnlineKey[ok] = base.displayName
-                            }
-                            base.onlinePublicKey?.takeIf { it.isNotBlank() }?.let { pubKey ->
-                                peerPinnedPublicKeyByOnlineKey[ok] = pubKey
-                            }
-                        }
-                        if (base.status == ConnectionStatus.ACCEPTED) {
-                            if (base.id.isNotBlank() && restoredAcceptedIds.add(base.id)) acceptedChanged = true
-                            if (base.handle.isNotBlank() && restoredAcceptedIds.add(base.handle)) acceptedChanged = true
-                        }
-                        base
-                    }
-                    if (acceptedChanged) {
-                        acceptedPeerIds = restoredAcceptedIds
-                        prefs.edit().putStringSet(KEY_ACCEPTED_PEER_IDS, HashSet(restoredAcceptedIds)).apply()
-                    }
-                    _uiState.update { current ->
-                        val combined = canonicalDeduplicatePeers(current.nearbyPeers + hydratedPeers)
-                        val updatedPresence = computePeerPresenceMap(
-                            peers = combined,
-                            existingPresence = current.peerPresence,
-                            mutedPeerIds = current.mutedPeerIds,
-                            blockedPeerIds = current.blockedPeerIds,
-                            blockedByPeerIds = current.blockedByPeerIds
-                        )
-                        current.copy(
-                            nearbyPeers = combined,
-                            peerPresence = updatedPresence
-                        )
-                    }
-                    hydratedPeers.forEach { peer ->
-                        peer.onlineKey?.let { ensurePeerOnlineAvatarLoaded(it) }
-                    }
+                // 3. Kick off online-first DP hydration for all restored peers
+                result?.hydratedPeers?.forEach { peer ->
+                    peer.onlineKey?.let { ensurePeerOnlineAvatarLoaded(it) }
+                }
+
+                if (logAsRestoreRehydration && result != null) {
+                    LayoverFileLogger.log(
+                        "BackupManager: rehydrated in-memory state after restore " +
+                            "(peers=${result.peerCount}, conversations=${result.conversationCount}, " +
+                            "messages=${result.messageCount}, sentCount=${result.sentCount}, " +
+                            "receivedCount=${result.receivedCount})"
+                    )
                 }
             }.onFailure { err ->
                 LayoverFileLogger.logError("Room: failed to hydrate chat history / known peers", err)

@@ -81,6 +81,18 @@ class BleDiscoveryManager(
         activeGattIdentifiers = activeSessionIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
     }
 
+    fun clearDiscoveredPeers() {
+        peerMap.clear()
+        fetchedAvatarKeys.clear()
+        inFlightAvatarKeys.clear()
+        cachedAvatarsByKey.clear()
+        avatarVersionByKey.clear()
+        lastAvatarFetchTimeByKey.clear()
+        protectedIdentifiers = emptySet()
+        activeGattIdentifiers = emptySet()
+        _discoveredPeers.value = emptyList()
+    }
+
     private fun isPeerProtected(peer: NearbyPeer): Boolean {
         val stableCandidates = listOfNotNull(
             peer.id.takeIf { it.isNotBlank() },
