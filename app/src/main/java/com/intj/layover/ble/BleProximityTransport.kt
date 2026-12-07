@@ -681,6 +681,9 @@ class BleProximityTransport(
     private val _incomingPeerBlockStateFlow = MutableSharedFlow<Pair<String, Boolean>>(extraBufferCapacity = 16)
     val incomingPeerBlockStateFlow: SharedFlow<Pair<String, Boolean>> = _incomingPeerBlockStateFlow.asSharedFlow()
 
+    private val _incomingPeerPresenceFlow = MutableSharedFlow<Triple<String, Boolean, Long>>(extraBufferCapacity = 32)
+    val incomingPeerPresenceFlow: SharedFlow<Triple<String, Boolean, Long>> = _incomingPeerPresenceFlow.asSharedFlow()
+
     private val _incomingProfileSyncFlow = MutableSharedFlow<WireFrame.ProfileSync>(extraBufferCapacity = 16)
     val incomingProfileSyncFlow: SharedFlow<WireFrame.ProfileSync> = _incomingProfileSyncFlow.asSharedFlow()
 
@@ -1445,6 +1448,7 @@ class BleProximityTransport(
                     is WireFrame.ConnectionDecline -> frame.senderId
                     is WireFrame.ProfileSync -> frame.senderId
                     is WireFrame.PeerBlockState -> frame.senderId
+                    is WireFrame.PeerPresence -> frame.senderId
                     is WireFrame.ChatEncrypted -> frame.senderId
                     is WireFrame.DeleteMessage -> frame.senderId
                     is WireFrame.MessageDelivered -> frame.senderId
@@ -1513,6 +1517,7 @@ class BleProximityTransport(
                         frame is WireFrame.ConnectionDecline ||
                         frame is WireFrame.ProfileSync ||
                         frame is WireFrame.PeerBlockState ||
+                        frame is WireFrame.PeerPresence ||
                         frame is WireFrame.DeleteMessage ||
                         frame is WireFrame.MessageDelivered ||
                         frame is WireFrame.MessageSeen ||
@@ -1621,6 +1626,13 @@ class BleProximityTransport(
                         }
                         LayoverFileLogger.log("Received PeerBlockState from $effectivePeerId: blocked=${frame.blocked}")
                         _incomingPeerBlockStateFlow.emit(Pair(effectivePeerId, frame.blocked))
+                    }
+
+                    is WireFrame.PeerPresence -> {
+                        LayoverFileLogger.log(
+                            "Received PeerPresence from $effectivePeerId: isOnline=${frame.isOnline}, ts=${frame.timestampMillis}"
+                        )
+                        _incomingPeerPresenceFlow.emit(Triple(effectivePeerId, frame.isOnline, frame.timestampMillis))
                     }
 
                     is WireFrame.ChatEncrypted -> {
@@ -2054,6 +2066,32 @@ class BleProximityTransport(
         if (sent) {
             diagnosticsTracker.incrementMessagesSent()
         }
+    }
+
+    fun sendPeerPresence(
+        peerId: String,
+        isOnline: Boolean,
+        timestampMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (peerId.isBlank()) return false
+        if (isPeerIdentifierBlocked(peerId, activePeerId, lastGattMac)) return false
+        if (isOnline && isPeerIdentifierMuted(peerId)) return false
+        linkOutboundPeerAliases(peerId)
+        val peerAliases = collectPeerAliases(peerId, activePeerId, lastGattMac)
+        if (!gattSessionManager.isReadyForPeer(peerAliases)) {
+            return false
+        }
+        val localId = currentUserProfile.handle.ifEmpty { "user" }
+        val frame = WireFrameCodec.encodePeerPresence(
+            senderId = localId,
+            isOnline = isOnline,
+            timestampMillis = timestampMillis
+        )
+        return gattSessionManager.sendFrame(
+            text = frame,
+            targetAliases = peerAliases,
+            routePreference = GattRoutePreference.BOTH_IF_AVAILABLE
+        )
     }
 
     private fun initiateE2eeHandshake(isReset: Boolean = false) {

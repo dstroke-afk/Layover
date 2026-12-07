@@ -494,7 +494,9 @@ class OnlineVoiceCallController(
         senderIdentityPublicKey: String? = null,
         iv: String? = null,
         ciphertext: String? = null,
-        requestReply: Boolean = false
+        requestReply: Boolean = false,
+        isOnline: Boolean? = null,
+        timestampMillis: Long? = null
     ): Boolean {
         val cleanTo = toOnlineKey.trim().lowercase(Locale.ROOT)
         if (!OnlineIdentityRules.isValidOnlineKey(cleanTo) || !signalingClient.isRegistered()) {
@@ -508,7 +510,9 @@ class OnlineVoiceCallController(
             senderIdentityPublicKey = senderIdentityPublicKey,
             iv = iv,
             ciphertext = ciphertext,
-            requestReply = requestReply
+            requestReply = requestReply,
+            isOnline = isOnline,
+            timestampMillis = timestampMillis
         )
         return signalingClient.sendJson(frame)
     }

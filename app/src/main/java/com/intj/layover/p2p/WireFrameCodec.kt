@@ -43,6 +43,12 @@ sealed class WireFrame {
         val blocked: Boolean
     ) : WireFrame()
 
+    data class PeerPresence(
+        val senderId: String,
+        val isOnline: Boolean,
+        val timestampMillis: Long
+    ) : WireFrame()
+
     data class ChatEncrypted(
         val msgId: String,
         val senderId: String,
@@ -113,6 +119,7 @@ object WireFrameCodec {
         "CONNECTION_DECLINE",
         "PROFILE_SYNC",
         "PEER_BLOCK_STATE",
+        "PEER_PRESENCE",
         "CHAT_ENCRYPTED",
         "DELETE_MESSAGE",
         "MESSAGE_DELIVERED",
@@ -199,6 +206,11 @@ object WireFrameCodec {
     fun encodePeerBlockState(senderId: String, blocked: Boolean): String {
         val flag = if (blocked) "1" else "0"
         return "PEER_BLOCK_STATE|$senderId|$flag"
+    }
+
+    fun encodePeerPresence(senderId: String, isOnline: Boolean, timestampMillis: Long): String {
+        val flag = if (isOnline) "1" else "0"
+        return "PEER_PRESENCE|$senderId|$flag|$timestampMillis"
     }
 
     fun encodeChatEncrypted(
@@ -365,6 +377,18 @@ object WireFrameCodec {
                     WireFrame.PeerBlockState(
                         senderId = parts[1],
                         blocked = blocked
+                    )
+                } else null
+            }
+
+            "PEER_PRESENCE" -> {
+                if (parts.size >= 4 && parts[1].isNotBlank()) {
+                    val isOnline = parts[2] == "1" || parts[2].equals("true", ignoreCase = true)
+                    val timestampMillis = parts[3].toLongOrNull() ?: System.currentTimeMillis()
+                    WireFrame.PeerPresence(
+                        senderId = parts[1],
+                        isOnline = isOnline,
+                        timestampMillis = timestampMillis
                     )
                 } else null
             }

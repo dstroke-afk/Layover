@@ -12,12 +12,19 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -34,6 +41,7 @@ import com.intj.layover.model.ChatMessage
 import com.intj.layover.model.ConnectionStatus
 import com.intj.layover.model.LayoverUiState
 import com.intj.layover.model.MessageDeliveryStatus
+import com.intj.layover.ui.components.decodeSampledBitmapFromFile
 import com.intj.layover.ui.screens.ChatScreen
 import com.intj.layover.ui.screens.DEFAULT_LOADING_DISPLAY_MS
 import com.intj.layover.ui.screens.IncomingCallScreen
@@ -41,15 +49,19 @@ import com.intj.layover.ui.screens.LayoverLoadingScreen
 import com.intj.layover.ui.screens.PeopleAroundScreen
 import com.intj.layover.ui.screens.ProfileScreen
 import com.intj.layover.ui.screens.ScanScreen
+import com.intj.layover.ui.screens.SettingsScreen
 import com.intj.layover.ui.screens.canonicalDeduplicatePeers
 import com.intj.layover.ui.screens.formatMessageBubbleTimestamp
 import com.intj.layover.ui.theme.LayoverTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 sealed class LayoverRoute(val route: String) {
     data object Splash : LayoverRoute("splash")
     data object Scan : LayoverRoute("scan")
     data object PeopleAround : LayoverRoute("people_around")
     data object Profile : LayoverRoute("profile")
+    data object Settings : LayoverRoute("settings")
     data class PeerProfile(val peerId: String) : LayoverRoute("peer_profile/$peerId") {
         companion object {
             const val ROUTE_PATTERN = "peer_profile/{peerId}"
@@ -111,40 +123,64 @@ internal fun resolveChatMessagesForPeer(
     return mergedById.values.toList()
 }
 
+val LocalCustomBackgroundBitmap = compositionLocalOf<ImageBitmap?> { null }
+
 @Composable
 fun LayoverBackground(
     modifier: Modifier = Modifier,
+    scrimAlpha: Float = 0.14f,
     content: @Composable () -> Unit
 ) {
     val colors = LayoverTheme.colors
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        colors.gradientStart,
-                        colors.gradientMid,
-                        colors.gradientEnd
-                    )
-                )
-            )
-    ) {
-        val context = LocalContext.current
-        val drawableId = remember(context) {
-            context.resources.getIdentifier("bg_layover", "drawable", context.packageName)
-        }
-        if (drawableId != 0) {
+    val customBackground = LocalCustomBackgroundBitmap.current
+
+    if (customBackground != null) {
+        Box(modifier = modifier.fillMaxSize()) {
             Image(
-                painter = painterResource(id = drawableId),
+                bitmap = customBackground,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .alpha(colors.overlayAlpha)
+                modifier = Modifier.fillMaxSize()
             )
+            if (scrimAlpha > 0f) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = scrimAlpha))
+                )
+            }
+            content()
         }
-        content()
+    } else {
+        Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            colors.gradientStart,
+                            colors.gradientMid,
+                            colors.gradientEnd
+                        )
+                    )
+                )
+        ) {
+            val context = LocalContext.current
+            val drawableId = remember(context) {
+                context.resources.getIdentifier("bg_layover", "drawable", context.packageName)
+            }
+            if (drawableId != 0) {
+                Image(
+                    painter = painterResource(id = drawableId),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(colors.overlayAlpha)
+                )
+            }
+            content()
+        }
     }
 }
 
@@ -168,6 +204,8 @@ fun LayoverNavGraph(
     onOpenChatPeer: (String) -> Unit = {},
     onSendChatMessage: ((peerId: String, text: String, msgId: String, replyToText: String?) -> Unit)? = null,
     onPlayOutgoingChatChime: (String) -> Unit = {},
+    onSaveCustomBackground: (ByteArray) -> Unit = {},
+    onClearCustomBackground: () -> Unit = {},
     hasBlePermissionsState: Boolean? = null,
     hasNotificationsEnabledState: Boolean? = null,
     isBlePermissionPromptOpen: Boolean = false,
@@ -178,6 +216,17 @@ fun LayoverNavGraph(
     onRequestBlePermissions: (() -> Unit)? = null,
     onRequestNotificationsPermission: (() -> Unit)? = null
 ) {
+    var customBackgroundBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(uiState.customBackgroundPath, uiState.customBackgroundVersion) {
+        val path = uiState.customBackgroundPath
+        customBackgroundBitmap = if (path.isNullOrBlank()) {
+            null
+        } else {
+            withContext(Dispatchers.IO) {
+                decodeSampledBitmapFromFile(path)?.asImageBitmap()
+            }
+        }
+    }
     val toggleBlockPeer = { rawPeerId: String ->
         val queryAliases = PeerAliasRegistry.resolveStableIdentifiers(rawPeerId).ifEmpty { setOf(rawPeerId.trim()) }
         val targetPeer = uiState.nearbyPeers.find { peer ->
@@ -286,11 +335,12 @@ fun LayoverNavGraph(
         if (skipSplash) LayoverRoute.PeopleAround.route else LayoverRoute.Splash.route
     }
 
-    NavHost(
-        navController = navController,
-        startDestination = startDestination,
-        modifier = modifier.fillMaxSize()
-    ) {
+    CompositionLocalProvider(LocalCustomBackgroundBitmap provides customBackgroundBitmap) {
+        NavHost(
+            navController = navController,
+            startDestination = startDestination,
+            modifier = modifier.fillMaxSize()
+        ) {
         composable(LayoverRoute.Splash.route) {
             LayoverLoadingScreen(
                 autoFinishDelayMs = DEFAULT_LOADING_DISPLAY_MS,
@@ -318,6 +368,9 @@ fun LayoverNavGraph(
                 },
                 onNavigateToProfile = {
                     navController.navigate(LayoverRoute.Profile.route)
+                },
+                onNavigateToSettings = {
+                    navController.navigate(LayoverRoute.Settings.route)
                 }
             )
         }
@@ -394,6 +447,9 @@ fun LayoverNavGraph(
                 onNavigateToProfile = {
                     navController.navigate(LayoverRoute.Profile.route)
                 },
+                onNavigateToSettings = {
+                    navController.navigate(LayoverRoute.Settings.route)
+                },
                 onNavigateBack = {
                     navController.popBackStack()
                 }
@@ -406,6 +462,17 @@ fun LayoverNavGraph(
                 onSaveProfile = { updatedProfile ->
                     onUpdateUiState(uiState.copy(userProfile = updatedProfile))
                 },
+                onNavigateBack = {
+                    navController.popBackStack()
+                }
+            )
+        }
+
+        composable(LayoverRoute.Settings.route) {
+            SettingsScreen(
+                customBackgroundPath = uiState.customBackgroundPath,
+                onSaveCustomBackground = onSaveCustomBackground,
+                onClearCustomBackground = onClearCustomBackground,
                 onNavigateBack = {
                     navController.popBackStack()
                 }
@@ -472,9 +539,18 @@ fun LayoverNavGraph(
                     chatAliases.any { alias -> key.equals(alias, ignoreCase = true) }
                 }?.value
 
+            val peerPresence = peer?.id?.let { uiState.peerPresence[it] }
+                ?: uiState.peerPresence[peerId]
+                ?: chatAliases.firstNotNullOfOrNull { alias ->
+                    uiState.peerPresence.entries.firstOrNull { (k, _) ->
+                        k.equals(alias, ignoreCase = true)
+                    }?.value
+                }
+
             ChatScreen(
                 peer = peer,
                 messages = messages,
+                presence = peerPresence,
                 isBlocked = isBlocked,
                 isBlockedByPeer = isBlockedByPeer,
                 isMuted = isMuted,
@@ -689,6 +765,7 @@ fun LayoverNavGraph(
                     navController.popBackStack()
                 }
             )
+        }
         }
     }
 }

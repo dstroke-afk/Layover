@@ -40,6 +40,7 @@ import com.intj.layover.model.MessageDeliveryStatus
 import com.intj.layover.model.NearbyPeer
 import com.intj.layover.model.PeerAvatar
 import com.intj.layover.model.PeerDpDownloadState
+import com.intj.layover.model.PeerPresence
 import com.intj.layover.model.PhotoAttachment
 import com.intj.layover.model.PhotoTransferState
 import com.intj.layover.model.UserProfile
@@ -60,6 +61,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import java.io.File
@@ -84,7 +86,99 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         private const val KEY_PEER_ONLINE_KEYS = "peer_online_keys_v1"
         private const val KEY_PEER_ONLINE_NAMES = "peer_online_names_v1"
         private const val KEY_PEER_ONLINE_PUBLIC_KEYS = "peer_online_public_keys_v1"
+        internal const val KEY_CUSTOM_BACKGROUND_PATH = "custom_background_path"
+        internal const val KEY_CUSTOM_BACKGROUND_UPDATED_AT = "custom_background_updated_at"
+        internal const val CUSTOM_BACKGROUND_DIR_NAME = "layover_background"
+        internal const val CUSTOM_BACKGROUND_FILE_NAME = "app_background.jpg"
         private const val MAX_PERSISTED_MESSAGES_PER_PEER = 200
+        private const val PEER_PRESENCE_SWEEP_INTERVAL_MS = 10_000L
+
+        internal fun customBackgroundFile(filesDir: File): File =
+            File(File(filesDir, CUSTOM_BACKGROUND_DIR_NAME), CUSTOM_BACKGROUND_FILE_NAME)
+
+        internal fun resolveHydratedCustomBackground(
+            storedPath: String?,
+            storedVersion: Long,
+            fileExists: (String) -> Boolean = { path -> File(path).let { it.exists() && it.isFile } }
+        ): Pair<String?, Long> {
+            val clean = storedPath?.trim()?.takeIf { it.isNotEmpty() } ?: return null to 0L
+            return if (fileExists(clean)) {
+                clean to storedVersion.coerceAtLeast(1L)
+            } else {
+                null to 0L
+            }
+        }
+
+        internal fun writeCustomBackgroundBytes(filesDir: File, jpegBytes: ByteArray): File? {
+            if (jpegBytes.isEmpty()) return null
+            return runCatching {
+                val targetFile = customBackgroundFile(filesDir)
+                targetFile.parentFile?.let { parent ->
+                    if (!parent.exists()) parent.mkdirs()
+                }
+                val tempFile = File(targetFile.parentFile, "$CUSTOM_BACKGROUND_FILE_NAME.tmp")
+                tempFile.writeBytes(jpegBytes)
+                if (!tempFile.renameTo(targetFile)) {
+                    targetFile.writeBytes(jpegBytes)
+                    tempFile.delete()
+                }
+                targetFile
+            }.getOrNull()
+        }
+
+        internal fun deleteCustomBackgroundFile(filesDir: File): Boolean {
+            val targetFile = customBackgroundFile(filesDir)
+            return if (targetFile.exists()) {
+                runCatching { targetFile.delete() }.getOrDefault(false)
+            } else {
+                true
+            }
+        }
+        internal const val PRESENCE_ONLINE_TTL_MS = 35_000L
+        internal const val PRESENCE_HEARTBEAT_INTERVAL_MS = 20_000L
+
+        internal data class ExplicitPeerPresenceState(
+            val isExplicitlyOnline: Boolean,
+            val lastForegroundOnlineMillis: Long?,
+            val lastPresenceUpdateMillis: Long
+        )
+
+        internal fun shouldSendPresenceUpdate(
+            isOnline: Boolean,
+            isPeerMuted: Boolean,
+            isPeerBlockedOrBlockedBy: Boolean
+        ): Boolean {
+            if (isPeerBlockedOrBlockedBy) return false
+            if (isOnline && isPeerMuted) return false
+            return true
+        }
+
+        internal fun resolvePeerPresence(
+            explicitState: ExplicitPeerPresenceState?,
+            previousPresence: PeerPresence?,
+            knownPeerLastInteractionMillis: Long?,
+            nowMillis: Long,
+            isPeerMuted: Boolean = false,
+            isPeerBlockedOrBlockedBy: Boolean = false,
+            onlineTtlMs: Long = PRESENCE_ONLINE_TTL_MS
+        ): PeerPresence {
+            val isFreshExplicitOnline = explicitState != null &&
+                explicitState.isExplicitlyOnline &&
+                explicitState.lastPresenceUpdateMillis > 0L &&
+                (nowMillis - explicitState.lastPresenceUpdateMillis) <= onlineTtlMs
+            val isOnline = !isPeerMuted && !isPeerBlockedOrBlockedBy && isFreshExplicitOnline
+
+            val bestLastSeen = listOfNotNull(
+                explicitState?.lastForegroundOnlineMillis?.takeIf { it > 0L },
+                previousPresence?.lastSeenMillis?.takeIf { it > 0L },
+                knownPeerLastInteractionMillis?.takeIf { it > 0L }
+            ).maxOrNull()
+
+            return PeerPresence(
+                isOnline = isOnline,
+                lastSeenMillis = bestLastSeen
+            )
+        }
 
         internal fun serializeChatHistory(chatMessages: Map<String, List<ChatMessage>>): String {
             val encoder = java.util.Base64.getEncoder()
@@ -626,6 +720,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     private val peerOnlineKeyByAlias = ConcurrentHashMap<String, String>()
     private val peerDisplayNameByOnlineKey = ConcurrentHashMap<String, String>()
     private val peerPinnedPublicKeyByOnlineKey = ConcurrentHashMap<String, String>()
+    private val knownPeerLastInteractionByAlias = ConcurrentHashMap<String, Long>()
+    private val explicitPeerPresenceByAlias = ConcurrentHashMap<String, ExplicitPeerPresenceState>()
+    private val peersNotifiedOnline = ConcurrentHashMap.newKeySet<String>()
+    @Volatile
+    private var presenceHeartbeatJob: Job? = null
 
     private class CachedPeerProfileMeta(
         val displayName: String? = null,
@@ -721,6 +820,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             onOnlineChatEnvelope = { envelope -> handleIncomingOnlineChatEnvelope(envelope) },
             onOnlineSignalFailed = { failed -> handleOnlineSignalFailed(failed) },
             onSignalingRegistered = { _ ->
+                if (_isAppInForeground.value) {
+                    broadcastForegroundPresenceOnline()
+                }
                 scheduleOutboxFlush(reason = "signaling_registered", immediate = true)
             }
         )
@@ -834,6 +936,18 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         hasSetUsername = _hasSetUsername.asStateFlow()
 
         val savedChatHistory = deserializeChatHistory(prefs.getString(KEY_CHAT_HISTORY, null))
+        val rawCustomBgPath = prefs.getString(KEY_CUSTOM_BACKGROUND_PATH, null)
+        val rawCustomBgUpdatedAt = prefs.getLong(KEY_CUSTOM_BACKGROUND_UPDATED_AT, 0L)
+        val (hydratedCustomBgPath, hydratedCustomBgVersion) = resolveHydratedCustomBackground(
+            storedPath = rawCustomBgPath,
+            storedVersion = rawCustomBgUpdatedAt
+        )
+        if (rawCustomBgPath != null && hydratedCustomBgPath == null) {
+            prefs.edit()
+                .remove(KEY_CUSTOM_BACKGROUND_PATH)
+                .remove(KEY_CUSTOM_BACKGROUND_UPDATED_AT)
+                .apply()
+        }
 
         _uiState = MutableStateFlow(
             LayoverUiState(
@@ -844,6 +958,8 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 blockedByPeerIds = savedBlockedBy,
                 mutedPeerIds = savedMuted,
                 isScanning = true,
+                customBackgroundPath = hydratedCustomBgPath,
+                customBackgroundVersion = hydratedCustomBgVersion,
                 transport = bleTransport,
                 diagnostics = bleTransport.diagnosticsTracker.diagnosticsState.value
             )
@@ -960,7 +1076,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         bleTransport.onBleSessionReadyForPeer = { peerId ->
             if (!peerId.isNullOrBlank()) {
                 outboxInFlightTracker.clearProactiveConnectCooldown(canonicalOutboxPeerKey(peerId))
+                if (_isAppInForeground.value) {
+                    sendPresenceUpdateToPeer(peerId = peerId, isOnline = true)
+                }
             }
+            refreshAllPeerPresence()
             scheduleOutboxFlush(reason = "ble_session_ready_${peerId ?: "any"}", immediate = true)
         }
         bleTransport.onClientConnectFailedForOutbox = { peerId, failedMac, status ->
@@ -1029,17 +1149,26 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
     }
 
     fun setAppInForeground(inForeground: Boolean) {
+        val wasForeground = _isAppInForeground.value
         _isAppInForeground.value = inForeground
         onlineVoiceCallController.onAppForegroundStateChanged(inForeground)
         if (!inForeground) {
             // Clear foreground activeChatPeerId so background notifications fire, while preserving
             // openChatRoutePeerId so returning to the same ChatScreen restores activeChat immediately.
             _activeChatPeerId.value = null
+            stopPresenceHeartbeatJob()
+            if (wasForeground || peersNotifiedOnline.isNotEmpty()) {
+                broadcastForegroundPresenceOffline()
+            }
         } else {
             val restoredPeer = openChatRoutePeerId
             _activeChatPeerId.value = restoredPeer
             if (restoredPeer != null) {
                 onActiveChatViewed(restoredPeer)
+            }
+            if (!wasForeground || presenceHeartbeatJob?.isActive != true) {
+                broadcastForegroundPresenceOnline()
+                startPresenceHeartbeatJob()
             }
         }
         LayoverFileLogger.log(
@@ -1068,6 +1197,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             clearMissedCallsForPeer(clean)
             if (_isAppInForeground.value) {
                 sendPendingSeenAcksForChat(clean)
+                sendPresenceUpdateToPeer(peerId = clean, isOnline = true)
             }
         }
     }
@@ -1087,6 +1217,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         _uiState.update { it.copy(unreadCountsByPeerId = updatedUnread) }
         clearMissedCallsForPeer(peerId)
         sendPendingSeenAcksForChat(peerId)
+        sendPresenceUpdateToPeer(peerId = peerId, isOnline = true)
     }
 
     /**
@@ -2127,6 +2258,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         if (!event.isPeerOffline) return
         val targetOnlineKey = event.to.trim().lowercase()
         if (targetOnlineKey.isEmpty()) return
+        markPeerOfflineFromSignaling(targetOnlineKey)
         val now = System.currentTimeMillis()
         val recentAcks = recentlySentOnlineAcks.remove(targetOnlineKey)
         if (!recentAcks.isNullOrEmpty()) {
@@ -2201,6 +2333,16 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 return@launch
             }
 
+            if (envelope.kind.equals(OnlineChatEnvelopeKind.PEER_PRESENCE, ignoreCase = true)) {
+                val peerOnline = envelope.isOnline ?: return@launch
+                recordExplicitPeerPresence(
+                    peerId = primaryPeerId,
+                    isOnline = peerOnline,
+                    extraAliases = listOf(fromOnlineKey, canonicalPeerIdHint)
+                )
+                return@launch
+            }
+
             val localPrivKey = onlineVoiceCallController.getLocalSigningPrivateKeyBase64() ?: return@launch
             val ephPub = envelope.ephemeralPublicKey ?: return@launch
             val iv = envelope.iv ?: return@launch
@@ -2235,6 +2377,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 }
 
                 OnlineChatEnvelopeKind.MESSAGE_SEEN -> {
+                    recordExplicitPeerPresence(
+                        peerId = primaryPeerId,
+                        isOnline = true,
+                        extraAliases = listOf(fromOnlineKey, canonicalPeerIdHint)
+                    )
                     val seenIds = OnlineChatCrypto.decodeAckMsgIdsJson(decryptedJson)
                     if (seenIds.isNotEmpty()) {
                         LayoverFileLogger.log("Online MESSAGE_SEEN received: msgIds=$seenIds")
@@ -2343,6 +2490,11 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
                     LayoverFileLogger.log(
                         "Online CHAT_ENCRYPTED processed: peerId=$routePeerId, msgId=${incomingMsg.id}, insertedKeys=$insertedCount"
+                    )
+                    recordExplicitPeerPresence(
+                        peerId = routePeerId,
+                        isOnline = true,
+                        extraAliases = listOfNotNull(fromOnlineKey, canonicalPeerIdHint, resolvedPeer.handle, payload.senderDeviceId)
                     )
 
                     // Always send MESSAGE_DELIVERED (green tick) — even when muted
@@ -2986,17 +3138,19 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 }
             }
         }
+        val newlyMutedIds: Set<String>
+        val newlyUnmutedIds: Set<String>
         if (sanitizedState.mutedPeerIds != oldState.mutedPeerIds) {
             prefs.edit().putStringSet(KEY_MUTED_PEER_IDS, sanitizedState.mutedPeerIds.toSet()).apply()
-            val newlyMuted = sanitizedState.mutedPeerIds - oldState.mutedPeerIds
-            val newlyUnmuted = oldState.mutedPeerIds - sanitizedState.mutedPeerIds
-            newlyMuted.forEach { mutedId ->
+            newlyMutedIds = sanitizedState.mutedPeerIds - oldState.mutedPeerIds
+            newlyUnmutedIds = oldState.mutedPeerIds - sanitizedState.mutedPeerIds
+            newlyMutedIds.forEach { mutedId ->
                 LayoverNotificationManager.cancelMessageNotification(appContext, mutedId)
                 LayoverNotificationManager.cancelConnectionRequestNotification(appContext, mutedId)
             }
-            if (newlyMuted.isNotEmpty()) {
-                bleTransport.purgePendingSeenAcksForPeer(newlyMuted)
-                val normMuted = newlyMuted
+            if (newlyMutedIds.isNotEmpty()) {
+                bleTransport.purgePendingSeenAcksForPeer(newlyMutedIds)
+                val normMuted = newlyMutedIds
                     .flatMap { id ->
                         val matched = findAllMatchingPeers(sanitizedState.nearbyPeers, id)
                         expandAllKnownAliasesForPeer(id, matched) + listOfNotNull(resolvePeerOnlineKeyForPeer(id, matched))
@@ -3010,7 +3164,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     }
                 }
             }
-            if (newlyUnmuted.isNotEmpty() && _isAppInForeground.value) {
+            if (newlyUnmutedIds.isNotEmpty() && _isAppInForeground.value) {
                 val activeChat = _activeChatPeerId.value
                 if (!activeChat.isNullOrBlank()) {
                     scope.launch {
@@ -3020,6 +3174,9 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     }
                 }
             }
+        } else {
+            newlyMutedIds = emptySet()
+            newlyUnmutedIds = emptySet()
         }
         if (sanitizedState.blockedByPeerIds != oldState.blockedByPeerIds) {
             prefs.edit().putStringSet(KEY_BLOCKED_BY_PEER_IDS, sanitizedState.blockedByPeerIds.toSet()).apply()
@@ -3110,19 +3267,53 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
             persistChatHistory(sanitizedChatMessages)
         }
 
+        val dedupedNearbyPeers = canonicalDeduplicatePeers(updatedNearbyPeers)
         _uiState.update { latest ->
             val mergedMessages = preserveHighestDeliveryStatuses(
                 currentChatMessages = latest.chatMessages,
                 incomingChatMessages = sanitizedChatMessages,
                 highestStatusByMsgId = highestDeliveryStatusByMsgId
             )
+            val updatedPresence = computePeerPresenceMap(
+                peers = dedupedNearbyPeers,
+                existingPresence = latest.peerPresence,
+                mutedPeerIds = sanitizedState.mutedPeerIds,
+                blockedPeerIds = sanitizedState.blockedPeerIds,
+                blockedByPeerIds = sanitizedState.blockedByPeerIds
+            )
             sanitizedState.copy(
-                nearbyPeers = canonicalDeduplicatePeers(updatedNearbyPeers),
+                nearbyPeers = dedupedNearbyPeers,
                 chatMessages = mergedMessages,
+                peerPresence = updatedPresence,
                 unreadCountsByPeerId = unreadTracker.snapshot(),
+                customBackgroundPath = latest.customBackgroundPath,
+                customBackgroundVersion = latest.customBackgroundVersion,
                 transport = bleTransport,
                 diagnostics = bleTransport.diagnosticsTracker.diagnosticsState.value
             )
+        }
+
+        if (newlyMutedIds.isNotEmpty()) {
+            newlyMutedIds
+                .map { mutedId ->
+                    findAllMatchingPeers(dedupedNearbyPeers, mutedId).firstOrNull()?.id?.takeIf { it.isNotBlank() }
+                        ?: mutedId
+                }
+                .distinct()
+                .forEach { canonicalPeerId ->
+                    sendPresenceUpdateToPeer(peerId = canonicalPeerId, isOnline = false)
+                }
+        }
+        if (newlyUnmutedIds.isNotEmpty() && _isAppInForeground.value) {
+            newlyUnmutedIds
+                .map { unmutedId ->
+                    findAllMatchingPeers(dedupedNearbyPeers, unmutedId).firstOrNull()?.id?.takeIf { it.isNotBlank() }
+                        ?: unmutedId
+                }
+                .distinct()
+                .forEach { canonicalPeerId ->
+                    sendPresenceUpdateToPeer(peerId = canonicalPeerId, isOnline = true)
+                }
         }
 
         if (newState.isScanning != oldState.isScanning) {
@@ -3135,6 +3326,48 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 bleTransport.stopDiscovery()
                 BleProximityService.stop(appContext)
             }
+        }
+    }
+
+    fun saveCustomBackground(jpegBytes: ByteArray) {
+        if (jpegBytes.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            val savedFile = writeCustomBackgroundBytes(appContext.filesDir, jpegBytes)
+            if (savedFile != null) {
+                val updatedAt = System.currentTimeMillis()
+                prefs.edit()
+                    .putString(KEY_CUSTOM_BACKGROUND_PATH, savedFile.absolutePath)
+                    .putLong(KEY_CUSTOM_BACKGROUND_UPDATED_AT, updatedAt)
+                    .apply()
+                _uiState.update { current ->
+                    current.copy(
+                        customBackgroundPath = savedFile.absolutePath,
+                        customBackgroundVersion = updatedAt
+                    )
+                }
+                LayoverFileLogger.log(
+                    "Saved custom app background: bytes=${jpegBytes.size}, version=$updatedAt, path=${savedFile.absolutePath}"
+                )
+            } else {
+                LayoverFileLogger.logError("Failed to save custom app background (bytes=${jpegBytes.size})")
+            }
+        }
+    }
+
+    fun clearCustomBackground() {
+        scope.launch(Dispatchers.IO) {
+            deleteCustomBackgroundFile(appContext.filesDir)
+            prefs.edit()
+                .remove(KEY_CUSTOM_BACKGROUND_PATH)
+                .remove(KEY_CUSTOM_BACKGROUND_UPDATED_AT)
+                .apply()
+            _uiState.update { current ->
+                current.copy(
+                    customBackgroundPath = null,
+                    customBackgroundVersion = 0L
+                )
+            }
+            LayoverFileLogger.log("Cleared custom app background; reverted to default theme background.")
         }
     }
 
@@ -3378,12 +3611,295 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     private fun persistKnownPeerToRoom(peer: NearbyPeer) {
         if (peer.id.isBlank()) return
-        val entity = KnownPeerEntity.fromNearbyPeer(peer)
+        val nowMillis = System.currentTimeMillis()
+        recordKnownPeerLastInteraction(peer, nowMillis)
+        val entity = KnownPeerEntity.fromNearbyPeer(peer, lastInteractionMillis = nowMillis)
         scope.launch(Dispatchers.IO) {
             runCatching {
                 knownPeerDao.upsertPeer(entity)
             }.onFailure { err ->
                 LayoverFileLogger.logError("Room: failed to upsert known peer ${peer.id}", err)
+            }
+        }
+    }
+
+    private fun recordKnownPeerLastInteraction(peer: NearbyPeer, timestampMillis: Long) {
+        if (timestampMillis <= 0L) return
+        val keys = listOfNotNull(
+            peer.id.trim().takeIf { it.isNotEmpty() },
+            peer.handle.trim().takeIf { it.isNotEmpty() },
+            peer.onlineKey?.trim()?.takeIf { it.isNotEmpty() }
+        )
+        keys.forEach { key ->
+            knownPeerLastInteractionByAlias.merge(key.lowercase(), timestampMillis) { old, incoming ->
+                maxOf(old, incoming)
+            }
+        }
+    }
+
+    private fun collectPresenceAliases(peer: NearbyPeer): Set<String> {
+        val result = LinkedHashSet<String>()
+        fun add(raw: String?) {
+            val clean = raw?.trim().orEmpty()
+            if (clean.isNotEmpty()) result.add(clean)
+        }
+        add(peer.id)
+        add(peer.handle)
+        add(peer.onlineKey)
+        expandAllKnownAliasesForPeer(peer.id, listOf(peer)).forEach { add(it) }
+        return result
+    }
+
+    private fun computePeerPresenceMap(
+        peers: List<NearbyPeer>,
+        existingPresence: Map<String, PeerPresence>,
+        mutedPeerIds: Set<String> = _uiState.value.mutedPeerIds,
+        blockedPeerIds: Set<String> = _uiState.value.blockedPeerIds,
+        blockedByPeerIds: Set<String> = _uiState.value.blockedByPeerIds,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Map<String, PeerPresence> {
+        val updated = LinkedHashMap<String, PeerPresence>()
+        for (peer in peers) {
+            val canonicalId = peer.id.trim()
+            if (canonicalId.isEmpty()) continue
+            val aliases = collectPresenceAliases(peer)
+            val muteCandidates = LinkedHashSet<String>(aliases).apply {
+                if (peer.displayName.isNotBlank()) add(peer.displayName)
+            }
+            val peerMuted = mutedPeerIds.isNotEmpty() && isPeerMutedByAliases(muteCandidates, mutedPeerIds)
+            val stableIds = PeerAliasRegistry.resolveStableIdentifiers(aliases)
+            val peerBlocked = PeerAliasRegistry.matchesBlocklist(stableIds, blockedPeerIds) ||
+                PeerAliasRegistry.matchesBlocklist(stableIds, blockedByPeerIds)
+
+            val explicitState = aliases
+                .mapNotNull { alias -> explicitPeerPresenceByAlias[alias.lowercase()] }
+                .maxWithOrNull(
+                    compareBy<ExplicitPeerPresenceState> { it.lastPresenceUpdateMillis }
+                        .thenBy { if (it.isExplicitlyOnline) 0 else 1 }
+                )
+            val knownLastInteraction = aliases.mapNotNull { alias ->
+                knownPeerLastInteractionByAlias[alias.lowercase()]
+            }.maxOrNull()
+            val previousForPeer = existingPresence[canonicalId]
+                ?: aliases.firstNotNullOfOrNull { alias ->
+                    existingPresence.entries.firstOrNull { (k, _) ->
+                        k.equals(alias, ignoreCase = true)
+                    }?.value
+                }
+            updated[canonicalId] = resolvePeerPresence(
+                explicitState = explicitState,
+                previousPresence = previousForPeer,
+                knownPeerLastInteractionMillis = knownLastInteraction,
+                nowMillis = nowMillis,
+                isPeerMuted = peerMuted,
+                isPeerBlockedOrBlockedBy = peerBlocked
+            )
+        }
+        return updated
+    }
+
+    private fun recordExplicitPeerPresence(
+        peerId: String,
+        isOnline: Boolean,
+        extraAliases: Collection<String> = emptyList(),
+        receivedAtMillis: Long = System.currentTimeMillis()
+    ) {
+        if (peerId.isBlank() && extraAliases.isEmpty()) return
+        val peersSnapshot = _uiState.value.nearbyPeers
+        val matchedPeers = findAllMatchingPeers(peersSnapshot, peerId) +
+            extraAliases.flatMap { alias -> findAllMatchingPeers(peersSnapshot, alias) }
+        val canonicalId = matchedPeers.firstOrNull()?.id?.takeIf { it.isNotBlank() }
+            ?: peerId.trim().takeIf { it.isNotEmpty() }
+            ?: return
+        val allAliases = LinkedHashSet<String>().apply {
+            add(canonicalId)
+            if (peerId.isNotBlank()) add(peerId.trim())
+            extraAliases.forEach { if (it.isNotBlank()) add(it.trim()) }
+            matchedPeers.forEach { peer ->
+                add(peer.id)
+                if (peer.handle.isNotBlank()) add(peer.handle)
+                peer.onlineKey?.takeIf { it.isNotBlank() }?.let { add(it) }
+            }
+            addAll(expandAllKnownAliasesForPeer(canonicalId, matchedPeers))
+        }
+        val prevLastForeground = allAliases
+            .mapNotNull { explicitPeerPresenceByAlias[it.lowercase()]?.lastForegroundOnlineMillis }
+            .maxOrNull()
+        val updatedLastForeground = maxOf(prevLastForeground ?: 0L, receivedAtMillis)
+        val nextState = ExplicitPeerPresenceState(
+            isExplicitlyOnline = isOnline,
+            lastForegroundOnlineMillis = updatedLastForeground,
+            lastPresenceUpdateMillis = receivedAtMillis
+        )
+        allAliases.forEach { raw ->
+            val norm = raw.trim().lowercase()
+            if (norm.isNotEmpty()) {
+                explicitPeerPresenceByAlias[norm] = nextState
+            }
+        }
+        refreshAllPeerPresence(nowMillis = receivedAtMillis)
+    }
+
+    private fun markPeerOfflineFromSignaling(targetOnlineKey: String) {
+        val normalizedKey = targetOnlineKey.trim().lowercase()
+        if (normalizedKey.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val matchedPeers = _uiState.value.nearbyPeers.filter { peer ->
+            peer.onlineKey.equals(normalizedKey, ignoreCase = true) ||
+                peer.id.equals("peer_online_$normalizedKey", ignoreCase = true) ||
+                peerOnlineKeyByAlias[peer.id.lowercase()].equals(normalizedKey, ignoreCase = true)
+        }
+        val aliasesToUpdate = LinkedHashSet<String>().apply {
+            add(normalizedKey)
+            add("peer_online_$normalizedKey")
+            matchedPeers.forEach { peer ->
+                addAll(collectPresenceAliases(peer).map { it.lowercase() })
+            }
+        }
+        val prevLastForeground = aliasesToUpdate
+            .mapNotNull { explicitPeerPresenceByAlias[it]?.lastForegroundOnlineMillis }
+            .maxOrNull()
+        val offlineState = ExplicitPeerPresenceState(
+            isExplicitlyOnline = false,
+            lastForegroundOnlineMillis = prevLastForeground,
+            lastPresenceUpdateMillis = now
+        )
+        aliasesToUpdate.forEach { alias ->
+            explicitPeerPresenceByAlias[alias] = offlineState
+        }
+        refreshAllPeerPresence(nowMillis = now)
+    }
+
+    private fun collectForegroundPresenceTargetPeerIds(): List<String> {
+        val state = _uiState.value
+        val targets = LinkedHashSet<String>()
+        _activeChatPeerId.value?.trim()?.takeIf { it.isNotEmpty() }?.let { active ->
+            val matched = findAllMatchingPeers(state.nearbyPeers, active)
+            targets.add(matched.firstOrNull()?.id?.takeIf { it.isNotBlank() } ?: active)
+        }
+        openChatRoutePeerId?.trim()?.takeIf { it.isNotEmpty() }?.let { open ->
+            val matched = findAllMatchingPeers(state.nearbyPeers, open)
+            targets.add(matched.firstOrNull()?.id?.takeIf { it.isNotBlank() } ?: open)
+        }
+        state.nearbyPeers.forEach { peer ->
+            val id = peer.id.trim()
+            if (id.isEmpty()) return@forEach
+            val isAcceptedOrConnected = peer.status == ConnectionStatus.ACCEPTED ||
+                isPeerInAcceptedSet(peer.id, peer.handle, peer.onlineKey) ||
+                bleTransport.isBleReadyForPeerChat(id)
+            if (isAcceptedOrConnected) {
+                targets.add(id)
+            }
+        }
+        return targets.toList()
+    }
+
+    private fun sendPresenceUpdateToPeer(peerId: String, isOnline: Boolean) {
+        val clean = peerId.trim()
+        if (clean.isEmpty()) return
+        val state = _uiState.value
+        val matchedPeers = findAllMatchingPeers(state.nearbyPeers, clean)
+        val canonicalId = matchedPeers.firstOrNull()?.id?.takeIf { it.isNotBlank() } ?: clean
+        val peerOnlineKey = resolvePeerOnlineKeyForPeer(canonicalId, matchedPeers)
+        val extraAliases = listOfNotNull(clean, peerOnlineKey)
+        val peerMuted = isPeerMuted(canonicalId, matchedPeers, extraAliases)
+        val peerBlocked = isPeerBlockedOrBlockedBy(canonicalId, matchedPeers, extraAliases)
+
+        if (!shouldSendPresenceUpdate(
+                isOnline = isOnline,
+                isPeerMuted = peerMuted,
+                isPeerBlockedOrBlockedBy = peerBlocked
+            )
+        ) {
+            if (!isOnline) {
+                peersNotifiedOnline.remove(canonicalId)
+            }
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        var sentViaBle = false
+        if (bleTransport.isBleReadyForPeerChat(canonicalId)) {
+            sentViaBle = bleTransport.sendPeerPresence(
+                peerId = canonicalId,
+                isOnline = isOnline,
+                timestampMillis = now
+            )
+        }
+
+        var sentViaSignaling = false
+        if (!sentViaBle && !peerOnlineKey.isNullOrBlank() && onlineVoiceCallController.isSignalingRegistered()) {
+            val localIdentity = onlineVoiceCallController.getLocalOnlineIdentity()
+            sentViaSignaling = onlineVoiceCallController.sendOnlineChatEnvelope(
+                toOnlineKey = peerOnlineKey,
+                kind = OnlineChatEnvelopeKind.PEER_PRESENCE,
+                msgId = "pres_${if (isOnline) "on" else "off"}_$now",
+                senderIdentityPublicKey = localIdentity?.publicKeyBase64,
+                isOnline = isOnline,
+                timestampMillis = now
+            )
+        }
+
+        if (sentViaBle || sentViaSignaling) {
+            if (isOnline) {
+                peersNotifiedOnline.add(canonicalId)
+            } else {
+                peersNotifiedOnline.remove(canonicalId)
+            }
+        } else if (!isOnline) {
+            peersNotifiedOnline.remove(canonicalId)
+        }
+    }
+
+    private fun broadcastForegroundPresenceOnline() {
+        if (!_isAppInForeground.value) return
+        val targets = collectForegroundPresenceTargetPeerIds()
+        targets.forEach { peerId ->
+            sendPresenceUpdateToPeer(peerId = peerId, isOnline = true)
+        }
+    }
+
+    private fun broadcastForegroundPresenceOffline() {
+        val targets = LinkedHashSet<String>().apply {
+            addAll(peersNotifiedOnline)
+            openChatRoutePeerId?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+        }
+        peersNotifiedOnline.clear()
+        targets.forEach { peerId ->
+            sendPresenceUpdateToPeer(peerId = peerId, isOnline = false)
+        }
+    }
+
+    private fun startPresenceHeartbeatJob() {
+        presenceHeartbeatJob?.cancel()
+        presenceHeartbeatJob = scope.launch {
+            while (isActive && _isAppInForeground.value) {
+                delay(PRESENCE_HEARTBEAT_INTERVAL_MS)
+                if (!_isAppInForeground.value) break
+                broadcastForegroundPresenceOnline()
+            }
+        }
+    }
+
+    private fun stopPresenceHeartbeatJob() {
+        presenceHeartbeatJob?.cancel()
+        presenceHeartbeatJob = null
+    }
+
+    private fun refreshAllPeerPresence(nowMillis: Long = System.currentTimeMillis()) {
+        _uiState.update { current ->
+            val nextPresence = computePeerPresenceMap(
+                peers = current.nearbyPeers,
+                existingPresence = current.peerPresence,
+                mutedPeerIds = current.mutedPeerIds,
+                blockedPeerIds = current.blockedPeerIds,
+                blockedByPeerIds = current.blockedByPeerIds,
+                nowMillis = nowMillis
+            )
+            if (nextPresence == current.peerPresence) {
+                current
+            } else {
+                current.copy(peerPresence = nextPresence)
             }
         }
     }
@@ -3449,6 +3965,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                 if (roomPeers.isNotEmpty()) {
                     val hydratedPeers = roomPeers.map { entity ->
                         val base = entity.toNearbyPeer()
+                        recordKnownPeerLastInteraction(base, entity.lastInteractionMillis)
                         base.onlineKey?.let { ok ->
                             peerOnlineKeyByAlias[base.id.lowercase()] = ok
                             if (base.handle.isNotBlank()) peerOnlineKeyByAlias[base.handle.lowercase()] = ok
@@ -3460,7 +3977,17 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     }
                     _uiState.update { current ->
                         val combined = canonicalDeduplicatePeers(current.nearbyPeers + hydratedPeers)
-                        current.copy(nearbyPeers = combined)
+                        val updatedPresence = computePeerPresenceMap(
+                            peers = combined,
+                            existingPresence = current.peerPresence,
+                            mutedPeerIds = current.mutedPeerIds,
+                            blockedPeerIds = current.blockedPeerIds,
+                            blockedByPeerIds = current.blockedByPeerIds
+                        )
+                        current.copy(
+                            nearbyPeers = combined,
+                            peerPresence = updatedPresence
+                        )
                     }
                 }
             }.onFailure { err ->
@@ -4345,11 +4872,38 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     }
                     val merged = canonicalDeduplicatePeers(mergedLive + retainedActivePeers)
                     bleTransport.diagnosticsTracker.updateDiscoveredPeersCount(merged.size)
+                    val updatedPresence = computePeerPresenceMap(
+                        peers = merged,
+                        existingPresence = current.peerPresence,
+                        mutedPeerIds = current.mutedPeerIds,
+                        blockedPeerIds = current.blockedPeerIds,
+                        blockedByPeerIds = current.blockedByPeerIds
+                    )
                     current.copy(
                         nearbyPeers = merged,
+                        peerPresence = updatedPresence,
                         outgoingDeclineCountsByPeerKey = outgoingDeclineTracker.snapshot()
                     )
                 }
+            }
+        }
+
+        scope.launch {
+            gattSessionManager.connectionState.collect {
+                refreshAllPeerPresence()
+            }
+        }
+
+        scope.launch {
+            gattSessionManager.isGattReady.collect {
+                refreshAllPeerPresence()
+            }
+        }
+
+        scope.launch {
+            while (isActive) {
+                delay(PEER_PRESENCE_SWEEP_INTERVAL_MS)
+                refreshAllPeerPresence()
             }
         }
 
@@ -4433,6 +4987,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                     "Runtime UI state updated for incoming CHAT_ENCRYPTED: from=$peerId, " +
                         "matchedPeerId=${matchedPeer?.id}, msgId=${message.id}, keysUpdated=$updatedKeysCount"
                 )
+                if (!message.isOutgoing) {
+                    recordExplicitPeerPresence(
+                        peerId = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId,
+                        isOnline = true,
+                        extraAliases = listOfNotNull(peerId, message.senderId, matchedPeer?.handle)
+                    )
+                }
 
                 val currentState = _uiState.value
                 val routePeerIdForAck = matchedPeer?.id?.takeIf { it.isNotBlank() } ?: peerId
@@ -4835,6 +5396,7 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         scope.launch {
             bleTransport.incomingMessageSeenFlow.collect { (peerId, msgIds) ->
                 LayoverFileLogger.log("Incoming MESSAGE_SEEN in runtime: peerId=$peerId, msgIds=$msgIds")
+                recordExplicitPeerPresence(peerId = peerId, isOnline = true)
                 msgIds.forEach { msgId ->
                     if (msgId.startsWith("photo_", ignoreCase = true)) {
                         wifiPhotoTransferManager.onPhotoPreviewAcknowledged(msgId.substring(6))
@@ -4855,6 +5417,13 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         }
 
         scope.launch {
+            bleTransport.incomingPeerPresenceFlow.collect { (peerId, isOnline, _) ->
+                LayoverFileLogger.log("Incoming BLE PEER_PRESENCE in runtime: peerId=$peerId, isOnline=$isOnline")
+                recordExplicitPeerPresence(peerId = peerId, isOnline = isOnline)
+            }
+        }
+
+        scope.launch {
             bleTransport.incomingPeerBlockStateFlow.collect { (peerId, isBlockedByPeer) ->
                 LayoverFileLogger.log("Incoming peer block state in runtime: peerId=$peerId, isBlockedByPeer=$isBlockedByPeer")
                 _uiState.update { state ->
@@ -4868,7 +5437,17 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
                         isBlockedByPeer = isBlockedByPeer
                     )
                     prefs.edit().putStringSet(KEY_BLOCKED_BY_PEER_IDS, updatedBlockedBy).apply()
-                    state.copy(blockedByPeerIds = updatedBlockedBy)
+                    val updatedPresence = computePeerPresenceMap(
+                        peers = state.nearbyPeers,
+                        existingPresence = state.peerPresence,
+                        mutedPeerIds = state.mutedPeerIds,
+                        blockedPeerIds = state.blockedPeerIds,
+                        blockedByPeerIds = updatedBlockedBy
+                    )
+                    state.copy(
+                        blockedByPeerIds = updatedBlockedBy,
+                        peerPresence = updatedPresence
+                    )
                 }
                 if (isBlockedByPeer) {
                     LayoverNotificationManager.cancelMessageNotification(appContext, peerId)

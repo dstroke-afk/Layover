@@ -4,11 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.media.ExifInterface
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -94,6 +92,7 @@ import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.LayoverUiState
 import com.intj.layover.model.UserProfile
 import com.intj.layover.navigation.LayoverBackground
+import com.intj.layover.ui.components.decodeSampledBitmapFromUri
 import com.intj.layover.ui.theme.LayoverTheme
 import com.intj.layover.wifi.EncryptedPhotoStreamProtocol
 import com.intj.layover.wifi.PhotoSizeValidationResult
@@ -141,75 +140,6 @@ internal fun computeCroppedFullResDimension(
     val minSourceSide = min(srcWidth, srcHeight).coerceAtLeast(128)
     val floorDim = min(safeViewport.roundToInt().coerceAtLeast(128), minSourceSide)
     return nativeCropSide.coerceIn(floorDim, maxDim.coerceAtLeast(floorDim))
-}
-
-private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
-    val matrix = Matrix()
-    when (orientation) {
-        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
-        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
-        ExifInterface.ORIENTATION_TRANSPOSE -> {
-            matrix.postRotate(90f)
-            matrix.preScale(-1f, 1f)
-        }
-        ExifInterface.ORIENTATION_TRANSVERSE -> {
-            matrix.postRotate(270f)
-            matrix.preScale(-1f, 1f)
-        }
-        else -> return bitmap
-    }
-    return runCatching {
-        val transformed = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-        if (transformed != bitmap) {
-            bitmap.recycle()
-        }
-        transformed
-    }.getOrDefault(bitmap)
-}
-
-private fun decodeSampledBitmapFromUri(
-    context: Context,
-    uri: Uri,
-    maxDim: Int = MAX_CROPPED_FULL_RES_DP_DIM
-): Bitmap? {
-    val exifOrientation = runCatching {
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            ExifInterface(stream).getAttributeInt(
-                ExifInterface.TAG_ORIENTATION,
-                ExifInterface.ORIENTATION_NORMAL
-            )
-        }
-    }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
-
-    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-    runCatching {
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, bounds)
-        }
-    }
-    val w = bounds.outWidth
-    val h = bounds.outHeight
-    if (w <= 0 || h <= 0) return null
-
-    var sampleSize = 1
-    while (w / sampleSize > maxDim || h / sampleSize > maxDim) {
-        sampleSize *= 2
-    }
-
-    val decodeOpts = BitmapFactory.Options().apply {
-        inSampleSize = sampleSize
-        inPreferredConfig = Bitmap.Config.ARGB_8888
-    }
-    val rawBitmap = runCatching {
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            BitmapFactory.decodeStream(stream, null, decodeOpts)
-        }
-    }.getOrNull() ?: return null
-
-    return applyExifOrientation(rawBitmap, exifOrientation)
 }
 
 private fun compressJpegWithinByteCap(

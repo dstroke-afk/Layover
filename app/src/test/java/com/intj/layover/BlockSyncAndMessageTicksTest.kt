@@ -13,8 +13,8 @@ import com.intj.layover.model.PhotoAttachment
 import com.intj.layover.model.PhotoTransferState
 import com.intj.layover.p2p.WireFrame
 import com.intj.layover.p2p.WireFrameCodec
-import com.intj.layover.ui.screens.DELIVERED_TICK_GREEN
-import com.intj.layover.ui.screens.SEEN_TICK_RED
+import com.intj.layover.ui.screens.SEEN_TICK_BLUE
+import com.intj.layover.ui.screens.TICK_GRAY
 import com.intj.layover.ui.screens.outgoingDeliveryTickTint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -307,19 +307,16 @@ class BlockSyncAndMessageTicksTest {
     }
 
     @Test
-    fun outgoingDeliveryTickTint_usesGreenForDelivered_redForSeen_andNeutralForSentAndSending() {
-        assertEquals(Color.White.copy(alpha = 0.72f), outgoingDeliveryTickTint(MessageDeliveryStatus.SENDING))
-        assertEquals(Color.White, outgoingDeliveryTickTint(MessageDeliveryStatus.SENT))
-        assertEquals(DELIVERED_TICK_GREEN, outgoingDeliveryTickTint(MessageDeliveryStatus.DELIVERED))
-        assertEquals(SEEN_TICK_RED, outgoingDeliveryTickTint(MessageDeliveryStatus.SEEN))
+    fun outgoingDeliveryTickTint_usesGrayForPendingSentDelivered_andBlueForSeen() {
+        assertEquals(TICK_GRAY, outgoingDeliveryTickTint(MessageDeliveryStatus.SENDING))
+        assertEquals(TICK_GRAY, outgoingDeliveryTickTint(MessageDeliveryStatus.SENT))
+        assertEquals(TICK_GRAY, outgoingDeliveryTickTint(MessageDeliveryStatus.DELIVERED))
+        assertEquals(SEEN_TICK_BLUE, outgoingDeliveryTickTint(MessageDeliveryStatus.SEEN))
+        assertEquals(Color(0xFF667781), outgoingDeliveryTickTint(MessageDeliveryStatus.DELIVERED))
+        assertEquals(Color(0xFF53BDEB), outgoingDeliveryTickTint(MessageDeliveryStatus.SEEN))
         assertFalse(
-            "DELIVERED tick tint must be green and distinct from neutral SENT tick",
-            outgoingDeliveryTickTint(MessageDeliveryStatus.DELIVERED) == Color.White
-        )
-        assertFalse(
-            "SEEN tick tint must be red and distinct from DELIVERED green and SENT neutral ticks",
-            outgoingDeliveryTickTint(MessageDeliveryStatus.SEEN) == DELIVERED_TICK_GREEN ||
-                outgoingDeliveryTickTint(MessageDeliveryStatus.SEEN) == Color.White
+            "SEEN tick tint must be blue and distinct from gray DELIVERED/SENT ticks",
+            outgoingDeliveryTickTint(MessageDeliveryStatus.SEEN) == TICK_GRAY
         )
     }
 

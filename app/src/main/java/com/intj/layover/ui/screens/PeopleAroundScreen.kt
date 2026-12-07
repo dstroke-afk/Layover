@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
@@ -331,6 +332,7 @@ fun PeopleAroundScreen(
         }
     },
     onNavigateToProfile: () -> Unit,
+    onNavigateToSettings: () -> Unit = {},
     onNavigateBack: () -> Unit,
     onOpenAppSettings: (() -> Unit)? = null
 ) {
@@ -621,6 +623,20 @@ fun PeopleAroundScreen(
                                 onClick = {
                                     showMenu = false
                                     onNavigateToProfile()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Settings", color = colors.lightText) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Settings,
+                                        contentDescription = null,
+                                        tint = colors.cyanPrimary
+                                    )
+                                },
+                                onClick = {
+                                    showMenu = false
+                                    onNavigateToSettings()
                                 }
                             )
                             DropdownMenuItem(

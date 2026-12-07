@@ -11,9 +11,11 @@ import androidx.core.graphics.drawable.toDrawable
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -114,8 +116,10 @@ import com.intj.layover.model.ChatMessage
 import com.intj.layover.model.ChatMessageType
 import com.intj.layover.model.MessageDeliveryStatus
 import com.intj.layover.model.NearbyPeer
+import com.intj.layover.model.PeerPresence
 import com.intj.layover.model.PhotoAttachment
 import com.intj.layover.model.PhotoTransferState
+import com.intj.layover.navigation.LayoverBackground
 import com.intj.layover.ui.components.ZoomablePhotoViewerDialog
 import com.intj.layover.ui.components.decodeSampledImageBitmap
 import com.intj.layover.ui.theme.LayoverTheme
@@ -130,14 +134,50 @@ import kotlin.math.abs
 private const val TAG = "LayoverChatTrace"
 private const val ONE_DAY_MILLIS = 24L * 60L * 60L * 1000L
 
-internal val DELIVERED_TICK_GREEN = Color(0xFF4ADE80)
-internal val SEEN_TICK_RED = Color(0xFFEF4444)
+internal val SENT_BUBBLE_BG = Color(0xFFD9FDD3)
+internal val RECEIVED_BUBBLE_BG = Color(0xFFFFFFFF)
+internal val BUBBLE_BORDER_SUBTLE = Color(0x1F000000)
+internal val BUBBLE_TEXT_PRIMARY = Color(0xFF111B21)
+internal val BUBBLE_TIMESTAMP_GRAY = Color(0xFF667781)
+internal val BUBBLE_REPLY_BG = Color(0x14000000)
+internal val TICK_GRAY = Color(0xFF667781)
+internal val SEEN_TICK_BLUE = Color(0xFF53BDEB)
 
 internal fun outgoingDeliveryTickTint(status: MessageDeliveryStatus): Color = when (status) {
-    MessageDeliveryStatus.SENDING -> Color.White.copy(alpha = 0.72f)
-    MessageDeliveryStatus.SENT -> Color.White
-    MessageDeliveryStatus.DELIVERED -> DELIVERED_TICK_GREEN
-    MessageDeliveryStatus.SEEN -> SEEN_TICK_RED
+    MessageDeliveryStatus.SENDING -> TICK_GRAY
+    MessageDeliveryStatus.SENT -> TICK_GRAY
+    MessageDeliveryStatus.DELIVERED -> TICK_GRAY
+    MessageDeliveryStatus.SEEN -> SEEN_TICK_BLUE
+}
+
+/**
+ * Formats a peer's last-seen timestamp in 24-hour local time:
+ * - Same calendar day: `"last seen today at HH:mm"`
+ * - Yesterday: `"last seen yesterday at HH:mm"`
+ * - Older: `"last seen dd MMM at HH:mm"`
+ * - Missing or non-positive (`null` or `<= 0L`): `"offline"`
+ */
+fun formatLastSeen(
+    lastSeenMillis: Long?,
+    nowMillis: Long = System.currentTimeMillis(),
+    zoneId: ZoneId = ZoneId.systemDefault(),
+    locale: Locale = Locale.getDefault()
+): String {
+    if (lastSeenMillis == null || lastSeenMillis <= 0L) return "offline"
+    val safeNowMillis = if (nowMillis > 0L) nowMillis else System.currentTimeMillis()
+    val seenDateTime = Instant.ofEpochMilli(lastSeenMillis).atZone(zoneId)
+    val nowDateTime = Instant.ofEpochMilli(safeNowMillis).atZone(zoneId)
+    val seenDate = seenDateTime.toLocalDate()
+    val nowDate = nowDateTime.toLocalDate()
+    val timeStr = DateTimeFormatter.ofPattern("HH:mm", locale).format(seenDateTime)
+    return when (seenDate) {
+        nowDate -> "last seen today at $timeStr"
+        nowDate.minusDays(1) -> "last seen yesterday at $timeStr"
+        else -> {
+            val dateStr = DateTimeFormatter.ofPattern("dd MMM", locale).format(seenDateTime)
+            "last seen $dateStr at $timeStr"
+        }
+    }
 }
 
 /**
@@ -181,6 +221,7 @@ private class FullScreenPhotoTarget(
 fun ChatScreen(
     peer: NearbyPeer?,
     messages: List<ChatMessage>,
+    presence: PeerPresence? = null,
     isBlocked: Boolean = false,
     isBlockedByPeer: Boolean = false,
     isMuted: Boolean = false,
@@ -398,7 +439,8 @@ fun ChatScreen(
     val statusText = when {
         isBlockedByPeer -> "You've been blocked"
         isBlocked -> "Blocked"
-        else -> "End-to-End Encrypted"
+        presence?.isOnline == true -> "online"
+        else -> formatLastSeen(presence?.lastSeenMillis)
     }
 
     val inputPlaceholderText = when {
@@ -408,11 +450,9 @@ fun ChatScreen(
     }
     chatTrace("ChatScreen:LABELS", "statusText=$statusText, placeholder=$inputPlaceholderText")
 
-    chatTrace("ChatScreen:RENDER_ROOT_BOX", "entering root Box")
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(colors.darkBackground)
+    chatTrace("ChatScreen:RENDER_ROOT_BOX", "entering root LayoverBackground")
+    LayoverBackground(
+        modifier = Modifier.fillMaxSize()
     ) {
         chatTrace("ChatScreen:RENDER_ROOT_COLUMN", "pinning header to top and applying nav+ime insets to bottom bar")
         Column(
@@ -498,19 +538,26 @@ fun ChatScreen(
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = if (isChatLocked) greyDisabledText else colors.cyanAccent,
-                            modifier = Modifier.size(11.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        if (isChatLocked) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = greyDisabledText,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
                         Text(
                             text = statusText,
-                            color = if (isChatLocked) greyDisabledText else colors.cyanAccent,
+                            modifier = Modifier.basicMarquee(iterations = Int.MAX_VALUE),
+                            color = when {
+                                isChatLocked -> greyDisabledText
+                                presence?.isOnline == true -> colors.cyanAccent
+                                else -> colors.mutedText
+                            },
                             fontSize = 11.sp,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            softWrap = false
                         )
                     }
                 }
@@ -1363,7 +1410,6 @@ fun ChatMessageBubble(
         return
     }
     val isOutgoing = message.isOutgoing
-    val outgoingTextColor = if (colors.isDark) colors.darkBackground else Color.White
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -1376,23 +1422,24 @@ fun ChatMessageBubble(
             bottomEnd = if (isOutgoing) 4.dp else 16.dp
         )
         Surface(
-            color = if (isOutgoing) colors.outgoingBubble else colors.incomingBubble,
+            color = if (isOutgoing) SENT_BUBBLE_BG else RECEIVED_BUBBLE_BG,
             shape = bubbleShape,
+            shadowElevation = 1.dp,
+            border = BorderStroke(0.5.dp, BUBBLE_BORDER_SUBTLE),
             modifier = Modifier
                 .widthIn(min = 72.dp, max = 280.dp)
-                .clip(bubbleShape)
-                .border(1.dp, colors.cyanPrimary, bubbleShape)
-                .combinedClickable(
-                    onClick = { onReply() },
-                    onLongClick = { onLongPress() }
-                )
         ) {
             Column(
-                modifier = Modifier.padding(10.dp)
+                modifier = Modifier
+                    .combinedClickable(
+                        onClick = { onReply() },
+                        onLongClick = { onLongPress() }
+                    )
+                    .padding(10.dp)
             ) {
                 if (message.replyToText != null) {
                     Surface(
-                        color = Color.Black.copy(alpha = 0.15f),
+                        color = BUBBLE_REPLY_BG,
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1405,13 +1452,13 @@ fun ChatMessageBubble(
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.Reply,
                                 contentDescription = null,
-                                tint = if (isOutgoing) outgoingTextColor else colors.cyanAccent,
+                                tint = BUBBLE_TIMESTAMP_GRAY,
                                 modifier = Modifier.size(12.dp)
                             )
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = message.replyToText,
-                                color = if (isOutgoing) outgoingTextColor else colors.lightText,
+                                color = BUBBLE_TEXT_PRIMARY,
                                 fontSize = 12.sp,
                                 maxLines = 1
                             )
@@ -1436,7 +1483,7 @@ fun ChatMessageBubble(
                 if (message.text.isNotBlank()) {
                     Text(
                         text = message.text,
-                        color = if (isOutgoing) outgoingTextColor else colors.lightText,
+                        color = BUBBLE_TEXT_PRIMARY,
                         fontSize = 15.sp
                     )
                 }
@@ -1450,7 +1497,7 @@ fun ChatMessageBubble(
                     val formattedTime = formatMessageBubbleTimestamp(message.timestampMillis)
                     Text(
                         text = formattedTime,
-                        color = if (isOutgoing) outgoingTextColor.copy(alpha = 0.75f) else colors.mutedText,
+                        color = BUBBLE_TIMESTAMP_GRAY,
                         fontSize = 10.sp
                     )
                     if (isOutgoing) {

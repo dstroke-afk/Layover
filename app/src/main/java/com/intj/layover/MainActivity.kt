@@ -1144,6 +1144,12 @@ class MainActivity : ComponentActivity() {
                         onPlayOutgoingChatChime = { peerId ->
                             runtime.playOutgoingChatChime(peerId)
                         },
+                        onSaveCustomBackground = { jpegBytes ->
+                            runtime.saveCustomBackground(jpegBytes)
+                        },
+                        onClearCustomBackground = {
+                            runtime.clearCustomBackground()
+                        },
                         hasBlePermissionsState = hasBlePermissions,
                         hasNotificationsEnabledState = hasNotificationsEnabled,
                         isBlePermissionPromptOpen = isBlePermissionPromptVisible,

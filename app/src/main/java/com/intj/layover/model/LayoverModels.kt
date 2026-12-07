@@ -107,6 +107,11 @@ data class NearbyPeer(
     )
 )
 
+data class PeerPresence(
+    val isOnline: Boolean,
+    val lastSeenMillis: Long? = null
+)
+
 fun formatPeerNameWithBadge(
     displayName: String,
     age: Int?,
@@ -286,6 +291,7 @@ data class UserProfile(
 data class LayoverUiState(
     val userProfile: UserProfile = UserProfile(),
     val nearbyPeers: List<NearbyPeer> = emptyList(),
+    val peerPresence: Map<String, PeerPresence> = emptyMap(),
     val chatMessages: Map<String, List<ChatMessage>> = emptyMap(),
     val unreadCountsByPeerId: Map<String, Int> = emptyMap(),
     val outgoingDeclineCountsByPeerKey: Map<String, Int> = emptyMap(),
@@ -298,6 +304,8 @@ data class LayoverUiState(
     val isScanning: Boolean = false,
     val searchQuery: String = "",
     val isSearchActive: Boolean = false,
+    val customBackgroundPath: String? = null,
+    val customBackgroundVersion: Long = 0L,
     val transport: ProximityTransport = NoOpProximityTransport(),
     val diagnostics: Phase1Diagnostics = Phase1Diagnostics()
 )

@@ -85,7 +85,8 @@ fun ScanScreen(
     uiState: LayoverUiState,
     onToggleScan: () -> Unit,
     onNavigateToPeople: (Boolean) -> Unit,
-    onNavigateToProfile: () -> Unit
+    onNavigateToProfile: () -> Unit,
+    onNavigateToSettings: () -> Unit = {}
 ) {
     val colors = LayoverTheme.colors
     var showMenu by remember { mutableStateOf(false) }
@@ -180,6 +181,20 @@ fun ScanScreen(
                                 onClick = {
                                     showMenu = false
                                     onNavigateToProfile()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Settings", color = colors.lightText) },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Settings,
+                                        contentDescription = null,
+                                        tint = colors.cyanPrimary
+                                    )
+                                },
+                                onClick = {
+                                    showMenu = false
+                                    onNavigateToSettings()
                                 }
                             )
                             DropdownMenuItem(

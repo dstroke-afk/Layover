@@ -60,7 +60,9 @@ sealed interface SignalingEvent {
         val senderIdentityPublicKey: String? = null,
         val iv: String? = null,
         val ciphertext: String? = null,
-        val requestReply: Boolean = false
+        val requestReply: Boolean = false,
+        val isOnline: Boolean? = null,
+        val timestampMillis: Long? = null
     ) : SignalingEvent
 
     data class ServerError(
@@ -74,6 +76,7 @@ object OnlineChatEnvelopeKind {
     const val MESSAGE_DELIVERED = "MESSAGE_DELIVERED"
     const val MESSAGE_SEEN = "MESSAGE_SEEN"
     const val ONLINE_KEY_EXCHANGE = "ONLINE_KEY_EXCHANGE"
+    const val PEER_PRESENCE = "PEER_PRESENCE"
 }
 
 object SignalingTypes {
@@ -122,7 +125,9 @@ object SignalingJsonCodec {
         senderIdentityPublicKey: String? = null,
         iv: String? = null,
         ciphertext: String? = null,
-        requestReply: Boolean = false
+        requestReply: Boolean = false,
+        isOnline: Boolean? = null,
+        timestampMillis: Long? = null
     ): String {
         val innerJson = JSONObject().apply {
             put("kind", kind)
@@ -132,6 +137,8 @@ object SignalingJsonCodec {
             if (!iv.isNullOrBlank()) put("iv", iv)
             if (!ciphertext.isNullOrBlank()) put("ct", ciphertext)
             if (requestReply) put("reqReply", true)
+            if (isOnline != null) put("online", isOnline)
+            if (timestampMillis != null && timestampMillis > 0L) put("ts", timestampMillis)
         }.toString()
         val encodedCarrier = ONLINE_CHAT_CARRIER_PREFIX +
             Base64.getUrlEncoder().withoutPadding()
@@ -450,7 +457,9 @@ object SignalingJsonCodec {
             senderIdentityPublicKey = obj.optNonBlankString("idPub"),
             iv = obj.optNonBlankString("iv"),
             ciphertext = obj.optNonBlankString("ct"),
-            requestReply = obj.optBoolean("reqReply", false)
+            requestReply = obj.optBoolean("reqReply", false),
+            isOnline = if (obj.has("online") && !obj.isNull("online")) obj.optBoolean("online") else null,
+            timestampMillis = if (obj.has("ts") && !obj.isNull("ts")) obj.optLong("ts", 0L).takeIf { it > 0L } else null
         )
     }
 

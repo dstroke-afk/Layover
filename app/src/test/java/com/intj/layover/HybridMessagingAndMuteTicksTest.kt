@@ -17,8 +17,8 @@ import com.intj.layover.model.ConnectionStatus
 import com.intj.layover.model.MessageDeliveryStatus
 import com.intj.layover.notifications.NotificationDecisionReason
 import com.intj.layover.notifications.NotificationEligibilityEvaluator
-import com.intj.layover.ui.screens.DELIVERED_TICK_GREEN
-import com.intj.layover.ui.screens.SEEN_TICK_RED
+import com.intj.layover.ui.screens.SEEN_TICK_BLUE
+import com.intj.layover.ui.screens.TICK_GRAY
 import com.intj.layover.ui.screens.outgoingDeliveryTickTint
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
@@ -45,12 +45,12 @@ class HybridMessagingAndMuteTicksTest {
     }
 
     @Test
-    fun tickColorsAndMonotonicProgression_neverDowngradeRedSeenBackToGreenDelivered() {
-        assertEquals(DELIVERED_TICK_GREEN, outgoingDeliveryTickTint(MessageDeliveryStatus.DELIVERED))
-        assertEquals(SEEN_TICK_RED, outgoingDeliveryTickTint(MessageDeliveryStatus.SEEN))
+    fun tickColorsAndMonotonicProgression_neverDowngradeBlueSeenBackToGrayDelivered() {
+        assertEquals(TICK_GRAY, outgoingDeliveryTickTint(MessageDeliveryStatus.DELIVERED))
+        assertEquals(SEEN_TICK_BLUE, outgoingDeliveryTickTint(MessageDeliveryStatus.SEEN))
 
         val msg = ChatMessage(
-            id = "msg_red_tick_1",
+            id = "msg_blue_tick_1",
             senderId = "user",
             text = "Hello",
             isOutgoing = true,
@@ -61,39 +61,39 @@ class HybridMessagingAndMuteTicksTest {
 
         val (afterDelivered, modDel) = LayoverAppRuntime.applyMessageDeliveryStatusUpdate(
             chatMessages = initial,
-            msgIds = listOf("msg_red_tick_1"),
+            msgIds = listOf("msg_blue_tick_1"),
             newStatus = MessageDeliveryStatus.DELIVERED,
             eventTimestampMillis = 1_765_000_001_000L
         )
         assertTrue(modDel)
         assertEquals(
-            DELIVERED_TICK_GREEN,
+            TICK_GRAY,
             outgoingDeliveryTickTint(afterDelivered["dev_peer_1"]!!.single().deliveryStatus)
         )
 
         val (afterSeen, modSeen) = LayoverAppRuntime.applyMessageDeliveryStatusUpdate(
             chatMessages = afterDelivered,
-            msgIds = listOf("msg_red_tick_1"),
+            msgIds = listOf("msg_blue_tick_1"),
             newStatus = MessageDeliveryStatus.SEEN,
             eventTimestampMillis = 1_765_000_002_000L
         )
         assertTrue(modSeen)
         assertEquals(
-            SEEN_TICK_RED,
+            SEEN_TICK_BLUE,
             outgoingDeliveryTickTint(afterSeen["dev_peer_1"]!!.single().deliveryStatus)
         )
 
-        // Late MESSAGE_DELIVERED must never downgrade SEEN (Red) back to DELIVERED (Green)
+        // Late MESSAGE_DELIVERED must never downgrade SEEN (Blue) back to DELIVERED (Gray)
         val (afterLateDelivered, regressed) = LayoverAppRuntime.applyMessageDeliveryStatusUpdate(
             chatMessages = afterSeen,
-            msgIds = listOf("msg_red_tick_1"),
+            msgIds = listOf("msg_blue_tick_1"),
             newStatus = MessageDeliveryStatus.DELIVERED,
             eventTimestampMillis = 1_765_000_003_000L
         )
         assertFalse(regressed)
         assertEquals(MessageDeliveryStatus.SEEN, afterLateDelivered["dev_peer_1"]!!.single().deliveryStatus)
         assertEquals(
-            SEEN_TICK_RED,
+            SEEN_TICK_BLUE,
             outgoingDeliveryTickTint(afterLateDelivered["dev_peer_1"]!!.single().deliveryStatus)
         )
     }

@@ -42,6 +42,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.intj.layover.calling.VoiceCallUiState
+import com.intj.layover.navigation.LayoverBackground
+import com.intj.layover.navigation.LocalCustomBackgroundBitmap
 import com.intj.layover.ui.components.rememberCallPeerAvatarBitmap
 import com.intj.layover.ui.theme.LayoverTheme
 
@@ -71,28 +73,21 @@ fun IncomingCallScreen(
         avatarBytes = callState.remotePeerAvatarBytes
     )
     val isVideoCall = callState.callMediaType.isVideo
+    val hasCustomBackground = LocalCustomBackgroundBitmap.current != null
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        Color(0xFF06111C),
-                        Color(0xFF0D2238),
-                        Color(0xFF06111C)
-                    )
-                )
-            )
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .padding(horizontal = 24.dp, vertical = 28.dp)
-    ) {
-        Column(
-            modifier = Modifier.fillMaxSize(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
+    val incomingCallContent: @Composable () -> Unit = {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 24.dp, vertical = 28.dp)
         ) {
+            Column(
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
             // Top verified E2EE & call type badges
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Surface(
@@ -269,6 +264,31 @@ fun IncomingCallScreen(
                     )
                 }
             }
+        }
+        }
+    }
+
+    if (hasCustomBackground) {
+        LayoverBackground(
+            modifier = Modifier.fillMaxSize(),
+            scrimAlpha = 0.42f,
+            content = incomingCallContent
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color(0xFF06111C),
+                            Color(0xFF0D2238),
+                            Color(0xFF06111C)
+                        )
+                    )
+                )
+        ) {
+            incomingCallContent()
         }
     }
 }

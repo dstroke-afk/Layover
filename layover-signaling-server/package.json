@@ -1,0 +1,17 @@
+{
+  "name": "layover-signaling-server",
+  "version": "1.0.0",
+  "description": "Layover WebSocket signaling relay and MongoDB-backed auth/encrypted backup REST server",
+  "private": true,
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "mongodb": "^6.12.0",
+    "ws": "^8.18.0"
+  }
+}
