@@ -60,6 +60,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.intj.layover.calling.LayoverApiException
+import com.intj.layover.diagnostics.LayoverFileLogger
 import com.intj.layover.model.GenderOption
 import com.intj.layover.navigation.LayoverBackground
 import com.intj.layover.ui.theme.LayoverTheme
@@ -206,6 +207,9 @@ fun AuthScreen(
                         selected = selectedTab == AuthTab.LOGIN,
                         onClick = {
                             if (!loginLoading && !signupLoading) {
+                                if (selectedTab != AuthTab.LOGIN) {
+                                    LayoverFileLogger.log("Auth UI: switched tab to Login")
+                                }
                                 selectedTab = AuthTab.LOGIN
                                 loginError = null
                             }
@@ -217,6 +221,9 @@ fun AuthScreen(
                         selected = selectedTab == AuthTab.SIGN_UP,
                         onClick = {
                             if (!loginLoading && !signupLoading) {
+                                if (selectedTab != AuthTab.SIGN_UP) {
+                                    LayoverFileLogger.log("Auth UI: switched tab to Sign Up")
+                                }
                                 selectedTab = AuthTab.SIGN_UP
                                 signupError = null
                             }
@@ -508,6 +515,27 @@ fun AuthScreen(
                         val isOnlineIdConfirmedAvailable = isOnlineIdFormatValid &&
                             availabilityState == OnlineIdAvailabilityState.AVAILABLE &&
                             checkedOnlineId == trimmedOnlineId
+
+                        LaunchedEffect(usernameError, ageError, showOnlineIdFormatError, passwordTooShort) {
+                            when {
+                                usernameError != null -> LayoverFileLogger.logThrottled(
+                                    "auth_ui_val_username",
+                                    "Auth UI: signup validation blocked -> username invalid ($usernameError)"
+                                )
+                                ageError != null -> LayoverFileLogger.logThrottled(
+                                    "auth_ui_val_age",
+                                    "Auth UI: signup validation blocked -> age invalid ($ageError)"
+                                )
+                                showOnlineIdFormatError -> LayoverFileLogger.logThrottled(
+                                    "auth_ui_val_online_id",
+                                    "Auth UI: signup validation blocked -> invalid Online ID format (len=${trimmedOnlineId.length})"
+                                )
+                                passwordTooShort -> LayoverFileLogger.logThrottled(
+                                    "auth_ui_val_password",
+                                    "Auth UI: signup validation blocked -> password too short (len=${signupPassword.length})"
+                                )
+                            }
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),

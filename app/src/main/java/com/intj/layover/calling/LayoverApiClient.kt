@@ -54,7 +54,12 @@ class LayoverApiException(
     val statusCode: Int,
     val errorCode: String?,
     override val message: String
-) : IOException(message)
+) : IOException(message) {
+    fun toDiagnosticSummary(): String {
+        val codePart = errorCode?.trim()?.takeIf { it.isNotEmpty() }?.let { " $it" }.orEmpty()
+        return "HTTP $statusCode$codePart ($message)"
+    }
+}
 
 /**
  * REST client for Layover backend auth and user lookup endpoints backed by OkHttp + org.json.
@@ -252,6 +257,14 @@ class LayoverApiClient(
             return rawCode to friendly
         }
 
+        fun formatThrowableForDiagnostics(error: Throwable?): String {
+            return when (error) {
+                null -> "unknown error"
+                is LayoverApiException -> error.toDiagnosticSummary()
+                else -> "${error.javaClass.simpleName}: ${error.message ?: "no detail"}"
+            }
+        }
+
         private fun JSONObject.optStringOrNull(key: String): String? {
             if (!has(key) || isNull(key)) return null
             return optString(key, "").trim().takeIf { it.isNotEmpty() }
@@ -263,6 +276,10 @@ class LayoverApiClient(
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
             .build()
+    }
+
+    fun currentHttpBaseUrl(): String {
+        return runCatching { resolveHttpBaseUrl() }.getOrElse { baseUrlProvider().trim() }
     }
 
     private fun resolveHttpBaseUrl(): String {

@@ -154,6 +154,9 @@ function signAuthToken(userDoc) {
 
 function requireMongo(req, res, next) {
   if (!mongoConnected || !usersCol || !chatBackupsCol || !mediaMetaCol) {
+    if (req.path && req.path.startsWith("/api/auth")) {
+      console.warn(`[AUTH] ${req.method} ${req.path} status=503 reason=DATABASE_UNAVAILABLE`);
+    }
     return res.status(503).json({ error: "DATABASE_UNAVAILABLE" });
   }
   return next();
@@ -276,13 +279,19 @@ app.get("/api/auth/generate-id", requireMongo, async (_req, res) => {
 
 // GET /api/auth/check-id/:onlineId
 app.get("/api/auth/check-id/:onlineId", async (req, res) => {
+  const rawId =
+    typeof req.params.onlineId === "string" ? req.params.onlineId.trim() : "";
   try {
-    const rawId =
-      typeof req.params.onlineId === "string" ? req.params.onlineId.trim() : "";
     if (!rawId || !/^[A-Za-z0-9_-]{4,32}$/.test(rawId)) {
+      console.warn(
+        `[AUTH check-id] onlineId=${rawId || "<empty>"} available=false status=400 reason=INVALID_ONLINE_ID`
+      );
       return res.status(400).json({ error: "INVALID_ONLINE_ID", available: false });
     }
     if (!mongoConnected || !usersCol) {
+      console.warn(
+        `[AUTH check-id] onlineId=${rawId} available=false status=503 reason=DATABASE_UNAVAILABLE`
+      );
       return res.status(503).json({ error: "DATABASE_UNAVAILABLE" });
     }
 
@@ -296,24 +305,29 @@ app.get("/api/auth/check-id/:onlineId", async (req, res) => {
       },
       { projection: { _id: 1 } }
     );
+    const available = !exists;
+    console.log(`[AUTH check-id] onlineId=${rawId} available=${available}`);
     return res.status(200).json({
       onlineId: rawId,
-      available: !exists,
+      available,
     });
   } catch (err) {
-    console.error("[api] check-id error:", err);
+    console.error(
+      `[AUTH check-id] onlineId=${rawId || "<empty>"} status=500 reason=INTERNAL_SERVER_ERROR`,
+      err
+    );
     return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
   }
 });
 
 // POST /api/auth/signup
 app.post("/api/auth/signup", jsonParser, requireMongo, async (req, res) => {
+  const body = req.body || {};
+  const onlineId =
+    typeof body.onlineId === "string" ? body.onlineId.trim() : "";
+  const username =
+    typeof body.username === "string" ? body.username.trim() : "";
   try {
-    const body = req.body || {};
-    const onlineId =
-      typeof body.onlineId === "string" ? body.onlineId.trim() : "";
-    const username =
-      typeof body.username === "string" ? body.username.trim() : "";
     const password = typeof body.password === "string" ? body.password : "";
     const age =
       body.age !== undefined && body.age !== null && body.age !== ""
@@ -329,15 +343,27 @@ app.post("/api/auth/signup", jsonParser, requireMongo, async (req, res) => {
         : null;
 
     if (!onlineId || !/^[A-Za-z0-9_-]{4,32}$/.test(onlineId)) {
+      console.warn(
+        `[AUTH signup] onlineId=${onlineId || "<empty>"} username=${username || "<empty>"} status=400 reason=INVALID_ONLINE_ID`
+      );
       return res.status(400).json({ error: "INVALID_ONLINE_ID" });
     }
     if (!username) {
+      console.warn(
+        `[AUTH signup] onlineId=${onlineId} username=<empty> status=400 reason=INVALID_USERNAME`
+      );
       return res.status(400).json({ error: "INVALID_USERNAME" });
     }
     if (!password || password.length < 4) {
+      console.warn(
+        `[AUTH signup] onlineId=${onlineId} username=${username} status=400 reason=INVALID_PASSWORD`
+      );
       return res.status(400).json({ error: "INVALID_PASSWORD" });
     }
     if (age !== null && (!Number.isFinite(age) || age < 13 || age > 120)) {
+      console.warn(
+        `[AUTH signup] onlineId=${onlineId} username=${username} status=400 reason=INVALID_AGE`
+      );
       return res.status(400).json({ error: "INVALID_AGE" });
     }
 
@@ -352,6 +378,9 @@ app.post("/api/auth/signup", jsonParser, requireMongo, async (req, res) => {
       { projection: { _id: 1 } }
     );
     if (existingUser) {
+      console.warn(
+        `[AUTH signup] onlineId=${onlineId} username=${username} status=409 reason=ONLINE_ID_TAKEN`
+      );
       return res.status(409).json({ error: "ONLINE_ID_TAKEN" });
     }
 
@@ -374,32 +403,41 @@ app.post("/api/auth/signup", jsonParser, requireMongo, async (req, res) => {
       await usersCol.insertOne(userDoc);
     } catch (insertErr) {
       if (insertErr && insertErr.code === 11000) {
+        console.warn(
+          `[AUTH signup] onlineId=${onlineId} username=${username} status=409 reason=ONLINE_ID_TAKEN`
+        );
         return res.status(409).json({ error: "ONLINE_ID_TAKEN" });
       }
       throw insertErr;
     }
 
     const token = signAuthToken(userDoc);
+    console.log(
+      `[AUTH signup] onlineId=${onlineId} username=${username} status=201 reason=OK`
+    );
     return res.status(201).json({
       token,
       user: serializeUser(userDoc),
     });
   } catch (err) {
-    console.error("[api] signup error:", err);
+    console.error(
+      `[AUTH signup] onlineId=${onlineId || "<empty>"} username=${username || "<empty>"} status=500 reason=INTERNAL_SERVER_ERROR`,
+      err
+    );
     return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
   }
 });
 
 // POST /api/auth/login
 app.post("/api/auth/login", jsonParser, requireMongo, async (req, res) => {
+  const body = req.body || {};
+  const rawIdentifier =
+    typeof body.onlineId === "string" && body.onlineId.trim()
+      ? body.onlineId.trim()
+      : typeof body.username === "string" && body.username.trim()
+        ? body.username.trim()
+        : "";
   try {
-    const body = req.body || {};
-    const rawIdentifier =
-      typeof body.onlineId === "string" && body.onlineId.trim()
-        ? body.onlineId.trim()
-        : typeof body.username === "string" && body.username.trim()
-          ? body.username.trim()
-          : "";
     const password = typeof body.password === "string" ? body.password : "";
     const onlinePublicKey =
       typeof body.onlinePublicKey === "string" && body.onlinePublicKey.trim()
@@ -407,6 +445,9 @@ app.post("/api/auth/login", jsonParser, requireMongo, async (req, res) => {
         : null;
 
     if (!rawIdentifier || !password) {
+      console.warn(
+        `[AUTH login] onlineId=${rawIdentifier || "<empty>"} status=401 reason=MISSING_CREDENTIALS`
+      );
       return res.status(401).json({ error: "INVALID_CREDENTIALS" });
     }
 
@@ -423,11 +464,17 @@ app.post("/api/auth/login", jsonParser, requireMongo, async (req, res) => {
       });
     }
     if (!userDoc || typeof userDoc.passwordHash !== "string") {
+      console.warn(
+        `[AUTH login] onlineId=${rawIdentifier} status=401 reason=USER_NOT_FOUND`
+      );
       return res.status(401).json({ error: "INVALID_CREDENTIALS" });
     }
 
     const validPassword = await bcrypt.compare(password, userDoc.passwordHash);
     if (!validPassword) {
+      console.warn(
+        `[AUTH login] onlineId=${userDoc.onlineId} status=401 reason=PASSWORD_MISMATCH`
+      );
       return res.status(401).json({ error: "INVALID_CREDENTIALS" });
     }
 
@@ -441,12 +488,18 @@ app.post("/api/auth/login", jsonParser, requireMongo, async (req, res) => {
     }
 
     const token = signAuthToken(userDoc);
+    console.log(
+      `[AUTH login] onlineId=${userDoc.onlineId} status=200 reason=OK`
+    );
     return res.json({
       token,
       user: serializeUser(userDoc),
     });
   } catch (err) {
-    console.error("[api] login error:", err);
+    console.error(
+      `[AUTH login] onlineId=${rawIdentifier || "<empty>"} status=500 reason=INTERNAL_SERVER_ERROR`,
+      err
+    );
     return res.status(500).json({ error: "INTERNAL_SERVER_ERROR" });
   }
 });

@@ -1,6 +1,7 @@
 package com.intj.layover
 
 import com.intj.layover.calling.LayoverApiClient
+import com.intj.layover.calling.LayoverApiException
 import com.intj.layover.calling.OnlineIdVisibilityPolicy
 import com.intj.layover.calling.OnlineIdentityRules
 import com.intj.layover.calling.signalingUrlToHttpBaseUrl
@@ -193,5 +194,20 @@ class LayoverAuthAndLookupTest {
         val (code3, msg3) = LayoverApiClient.parseErrorCodeAndMessage(503, """{"error":"DATABASE_UNAVAILABLE"}""")
         assertEquals("DATABASE_UNAVAILABLE", code3)
         assertTrue(msg3.contains("unavailable", ignoreCase = true))
+
+        val diag401 = LayoverApiClient.formatThrowableForDiagnostics(
+            LayoverApiException(401, "INVALID_CREDENTIALS", msg1)
+        )
+        assertTrue(diag401.startsWith("HTTP 401 INVALID_CREDENTIALS"))
+
+        val diag502 = LayoverApiClient.formatThrowableForDiagnostics(
+            LayoverApiException(502, null, "Server error (HTTP 502). Please try again.")
+        )
+        assertTrue(diag502.startsWith("HTTP 502 ("))
+
+        val diagIo = LayoverApiClient.formatThrowableForDiagnostics(
+            java.io.IOException("Failed to connect")
+        )
+        assertEquals("IOException: Failed to connect", diagIo)
     }
 }

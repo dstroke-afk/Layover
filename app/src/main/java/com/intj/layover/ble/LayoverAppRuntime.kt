@@ -3216,7 +3216,18 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
 
     suspend fun checkOnlineIdAvailability(onlineId: String): Result<Boolean> {
         onlineIdentityManager.loadPersistedState()
-        return apiClient.checkOnlineIdAvailability(onlineId)
+        val cleanId = onlineId.trim()
+        val baseUrl = apiClient.currentHttpBaseUrl()
+        LayoverFileLogger.log("Auth: check-id requested for onlineId=$cleanId (baseUrl=$baseUrl)")
+        val result = apiClient.checkOnlineIdAvailability(cleanId)
+        result.onSuccess { available ->
+            LayoverFileLogger.log("Auth: check-id result for onlineId=$cleanId -> available=$available")
+        }.onFailure { err ->
+            val detail = LayoverApiClient.formatThrowableForDiagnostics(err)
+            Log.w(TAG, "Auth: check-id failed for onlineId=$cleanId -> $detail")
+            LayoverFileLogger.logError("Auth: check-id failed for onlineId=$cleanId -> $detail")
+        }
+        return result
     }
 
     suspend fun signUpWithServer(
@@ -3227,16 +3238,31 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         gender: GenderOption
     ): Result<Unit> {
         onlineIdentityManager.loadPersistedState()
+        val cleanId = onlineId.trim()
+        val cleanUsername = username.trim()
+        val baseUrl = apiClient.currentHttpBaseUrl()
+        LayoverFileLogger.log(
+            "Auth: signup requested for onlineId=$cleanId, username=$cleanUsername, " +
+                "passwordLen=${password.length}, baseUrl=$baseUrl"
+        )
         val localPublicKey = onlineIdentityManager.ensureKeyPairPublicKeyBase64()
         val response = apiClient.signup(
-            onlineId = onlineId,
-            username = username,
+            onlineId = cleanId,
+            username = cleanUsername,
             password = password,
             age = age,
             gender = gender.name,
             onlinePublicKey = localPublicKey
         )
+        response.onFailure { err ->
+            val detail = LayoverApiClient.formatThrowableForDiagnostics(err)
+            Log.w(TAG, "Auth: signup failed for onlineId=$cleanId -> $detail")
+            LayoverFileLogger.logError("Auth: signup failed for onlineId=$cleanId -> $detail")
+        }
         return response.map { auth ->
+            LayoverFileLogger.log(
+                "Auth: signup succeeded for onlineId=${auth.user.onlineId}, username=${auth.user.username}"
+            )
             onlineIdentityManager.saveAuthToken(auth.token)
             val persistedIdentity = onlineIdentityManager.setServerAssignedIdentity(
                 username = auth.user.username,
@@ -3260,13 +3286,26 @@ class LayoverAppRuntime private constructor(private val appContext: Context) {
         password: String
     ): Result<Unit> {
         onlineIdentityManager.loadPersistedState()
+        val cleanId = onlineId.trim()
+        val baseUrl = apiClient.currentHttpBaseUrl()
+        LayoverFileLogger.log(
+            "Auth: login requested for onlineId=$cleanId, passwordLen=${password.length}, baseUrl=$baseUrl"
+        )
         val localPublicKey = onlineIdentityManager.ensureKeyPairPublicKeyBase64()
         val response = apiClient.login(
-            onlineId = onlineId,
+            onlineId = cleanId,
             password = password,
             onlinePublicKey = localPublicKey
         )
+        response.onFailure { err ->
+            val detail = LayoverApiClient.formatThrowableForDiagnostics(err)
+            Log.w(TAG, "Auth: login failed for onlineId=$cleanId -> $detail")
+            LayoverFileLogger.logError("Auth: login failed for onlineId=$cleanId -> $detail")
+        }
         return response.map { auth ->
+            LayoverFileLogger.log(
+                "Auth: login succeeded for onlineId=${auth.user.onlineId}, username=${auth.user.username}"
+            )
             onlineIdentityManager.saveAuthToken(auth.token)
             val persistedIdentity = onlineIdentityManager.setServerAssignedIdentity(
                 username = auth.user.username,
